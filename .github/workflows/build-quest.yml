@@ -1,7 +1,5 @@
 name: Build Quest APK
 
-# Builds on the maintainer's self-hosted Windows runner (Unity 6000.3.30f1 installed locally).
-# Only tag pushes and manual runs trigger it; pull requests never run on this runner.
 on:
   workflow_dispatch:
   push:
@@ -11,57 +9,67 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-quest
-  cancel-in-progress: false
+  group: build-quest-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     name: Quest 3 APK
-    if: github.repository_owner == 'bilili-syy'
-    runs-on: [self-hosted, Windows, X64, unity]
-    timeout-minutes: 150
-    defaults:
-      run:
-        shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
-    env:
-      UNITY_EDITOR: E:\Unity\Editors\6000.3.30f1\Editor\Unity.exe
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
         with:
-          clean: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          tool-cache: false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
       - name: Select Quest profile and enable online bridge
         run: |
           python tools/switch_xr_profile.py quest
-          if ($LASTEXITCODE) { exit 1 }
           python tools/sync_personal_douyin_plugin.py enable
-          if ($LASTEXITCODE) { exit 1 }
-          Remove-Item artifacts\builds -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Cache Library
+        uses: actions/cache@v4
+        with:
+          path: UnityProject/Library
+          key: Library-Android-${{ hashFiles('UnityProject/Packages/manifest.quest.json', 'UnityProject/ProjectSettings/**') }}
+          restore-keys: Library-Android-
 
       - name: Build with Unity
-        run: |
-          $log = Join-Path $env:GITHUB_WORKSPACE 'unity-build.log'
-          $args = @('-batchmode','-quit','-nographics','-buildTarget','Android',
-                    '-projectPath', (Join-Path $env:GITHUB_WORKSPACE 'UnityProject'),
-                    '-executeMethod','PhotonVR.Editor.XRBuildTool.BuildQuestPersonalDouyinPureXrCLI',
-                    '-logFile', $log)
-          $p = Start-Process -FilePath $env:UNITY_EDITOR -ArgumentList $args -Wait -PassThru -NoNewWindow
-          Get-Content $log -Tail 60
-          if ($p.ExitCode -ne 0) { Write-Error "Unity exited with $($p.ExitCode)"; exit 1 }
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: UnityProject
+          unityVersion: 6000.3.30f1
+          targetPlatform: Android
+          buildMethod: PhotonVR.Editor.XRBuildTool.BuildQuestPersonalDouyinPureXrCLI
+          allowDirtyBuild: true
 
       - name: Collect APK
         id: apk
         run: |
-          if ($env:GITHUB_REF_TYPE -eq 'tag') { $v = $env:GITHUB_REF_NAME.TrimStart('v') } else { $v = 'dev-' + $env:GITHUB_SHA.Substring(0,7) }
-          $src = Get-ChildItem artifacts\builds\quest-personal -Filter *.apk | Select-Object -First 1
-          if (-not $src) { Write-Error 'APK not found'; exit 1 }
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Remove-Item dist\* -Force -ErrorAction SilentlyContinue
-          $name = "Lumi-$v.apk"
-          Copy-Item $src.FullName "dist\$name"
-          $h = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLower()
-          [IO.File]::WriteAllText("$pwd\dist\SHA256SUMS.txt", "$h  $name`n")
-          "version=$v" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          VERSION="${GITHUB_REF_NAME#v}"
+          [ "${GITHUB_REF_TYPE}" = "tag" ] || VERSION="dev-${GITHUB_SHA::7}"
+          mkdir -p dist
+          SRC=$(sudo find artifacts/builds/quest-personal -name '*.apk' | head -n1)
+          test -n "$SRC"
+          sudo cp "$SRC" "dist/Lumi-${VERSION}.apk"
+          sudo chown -R "$(id -u)":"$(id -g)" dist
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:

@@ -146,12 +146,12 @@ $UNITY = "<Unity 安装目录>\Editor\Unity.exe"
 
 ### GitHub Actions 自动构建
 
-`.github/workflows/build-quest.yml` 在维护者的自托管 Windows Runner 上调用本机 Unity 构建 Quest APK：
+`.github/workflows/build-quest.yml` 使用 [GameCI](https://game.ci/) 在 GitHub 云端（Ubuntu）构建 Quest APK：
 
-- 推送 `v*` 标签（如 `git tag v1.0.1 && git push origin v1.0.1`）→ 自动构建并发布到 Releases
+- 推送 `v*` 标签（如 `git tag v1.0.1 && git push origin v1.0.1`）→ 构建并发布到 Releases
 - 也可在 Actions 页面手动运行，APK 作为构建产物下载
 
-Fork 后如需自动构建，可以注册自己的 Runner（标签 `self-hosted, Windows, X64, unity`）并改 `UNITY_EDITOR` 路径，或直接按上面的步骤本地构建。
+Fork 后需要在仓库 **Settings → Secrets and variables → Actions** 中添加 `UNITY_LICENSE`（`.ulf` 文件内容）、`UNITY_EMAIL`、`UNITY_PASSWORD`，获取方法见 [GameCI 文档](https://game.ci/docs/github/activation)。
 
 ### 测试
 

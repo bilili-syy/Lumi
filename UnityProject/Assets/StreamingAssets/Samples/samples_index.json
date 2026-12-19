@@ -1,0 +1,44 @@
+{
+  "samples": [
+    {
+      "file": "sample_01_vertical_1080x1920.mp4",
+      "role": "基线竖屏 9:16（左红右蓝溢光/方向/圆形/声画同步）",
+      "bundledInM1": true,
+      "sizeBytes": 486474,
+      "sha256": "5c24fd1a0d9803c3b4c8341119667585ae8a963138567027165159db4dce2207",
+      "video": "h264/yuv420p 1080x1920 @ 30/1fps",
+      "audio": "aac 48000Hz 2ch",
+      "rotation": "0°"
+    },
+    {
+      "file": "sample_02_horizontal_1920x1080.mp4",
+      "role": "基线横屏 16:9（左绿右橙溢光/切集清色/声画同步）",
+      "bundledInM1": true,
+      "sizeBytes": 503783,
+      "sha256": "b08139752cce95320f9253a14665eada3e1963b3079cfcd71fcf68844dd1475f",
+      "video": "h264/yuv420p 1920x1080 @ 30/1fps",
+      "audio": "aac 48000Hz 2ch",
+      "rotation": "0°"
+    },
+    {
+      "file": "sample_03_square_1080x1080.mp4",
+      "role": "补充方形 1:1（比例自适应与圆形不畸变）",
+      "bundledInM1": true,
+      "sizeBytes": 375718,
+      "sha256": "240b27257c25fe2b2be78be3f8761f8c377507ab9875ed260eed272b68e11f62",
+      "video": "h264/yuv420p 1080x1080 @ 30/1fps",
+      "audio": "aac 48000Hz 2ch",
+      "rotation": "0°"
+    },
+    {
+      "file": "sample_05_bw_flash.mp4",
+      "role": "补充黑白交替（1s 白 / 1s 黑，测溢光黑场衰减与抗闪烁）",
+      "bundledInM1": true,
+      "sizeBytes": 95148,
+      "sha256": "6279fd37c6926e8597572a7ff7aae94c79f1ccccd18f20c895024efa42c13b8c",
+      "video": "h264/yuv420p 1080x1920 @ 30/1fps",
+      "audio": "aac 48000Hz 2ch",
+      "rotation": "0°"
+    }
+  ]
+}

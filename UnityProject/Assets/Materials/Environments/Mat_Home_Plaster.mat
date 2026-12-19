@@ -1,0 +1,61 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Mat_Home_Plaster
+  m_Shader: {fileID: 4800000, guid: ca92b3e097aae8d4a88a77a4534b0a1a, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords: []
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: 2000
+  stringTagMap: {}
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs:
+    - _BaseMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _BumpMap:
+        m_Texture: {fileID: 2800000, guid: f380dd6a50c76244b8015fbed3ff95c1, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _RoughMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    m_Ints: []
+    m_Floats:
+    - _BumpScale: 0
+    - _EnvAlpha: 1
+    - _Metallic: 0
+    - _Roughness: 0.94
+    - _SnowCap: 0
+    - _VideoBounce: 0.05
+    m_Colors:
+    - _AmbientGround: {r: 0.068, g: 0.058, b: 0.05, a: 1}
+    - _AmbientSky: {r: 0.12, g: 0.124, b: 0.14, a: 1}
+    - _BaseColor: {r: 0.56, g: 0.53, b: 0.49, a: 1}
+    - _CoveColor: {r: 1, g: 0.56, b: 0.19999996, a: 1}
+    - _CoveParams: {r: 0, g: 0, b: 0, a: 0}
+    - _EmissiveColor: {r: 0, g: 0, b: 0, a: 1}
+    - _KeyLightColor: {r: 0.8, g: 0.85, b: 1, a: 1}
+    - _KeyLightDir: {r: 0.2, g: 0.55, b: -0.6, a: 0.16}
+    - _PointColorA: {r: 1, g: 0.74, b: 0.44, a: 2.6}
+    - _PointColorB: {r: 0.62, g: 0.68, b: 0.86, a: 0.85}
+    - _PointLightA: {r: -2.55, g: 0.7, b: 3, a: 6}
+    - _PointLightB: {r: 0, g: 1.45, b: 3.3, a: 5.2}
+    - _UvScale: {r: 1, g: 1, b: 0, a: 0}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1

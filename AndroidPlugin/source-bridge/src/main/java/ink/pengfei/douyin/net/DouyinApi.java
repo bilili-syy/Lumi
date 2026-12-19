@@ -1,0 +1,3006 @@
+package ink.pengfei.douyin.net;
+
+import ink.pengfei.douyin.model.Aweme;
+import ink.pengfei.douyin.model.CommentItem;
+import ink.pengfei.douyin.model.Friend;
+import ink.pengfei.douyin.model.LiveRoom;
+import ink.pengfei.douyin.model.UserProfile;
+import ink.pengfei.douyin.util.Diag;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public final class DouyinApi {
+    private static final String HOST = "https://www.douyin.com";
+    /** Passport calls must use the same origin as the web client, or the phone flow will not bind the QR token. */
+    private static final String LOGIN_HOST = HOST;
+    private static final String LIVE_HOST = "https://live.douyin.com";
+    private static final String MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    private static final Pattern SHARE_PAGE_DATA = Pattern.compile(
+            "window\\._ROUTER_DATA\\s*=\\s*(\\{.*?\\})\\s*;?\\s*</script>", Pattern.DOTALL);
+
+    /** Webmssdk environment fingerprint; without it the passport QR poll is risk-blocked (4031). */
+    private static final String ACCOUNT_SDK_INFO = decodeXor5("7e276d64776172647760466a6b66707777606b667c273f3437292772606761776c736077273f63646976602927666d776a686061776c736077273f63646976602927766d60696961776c736077273f63646976602927756970626c6b76273f3029276c6b6b60774d606c626d71273f32323529276c6b6b6077526c61716d273f3437323729276a707160774d606c626d71273f3529276a70716077526c61716d273f3529277260676269273f7e2773606b616a77273f27426a6a626960254c6b662b252d486c66776a766a63712c27292777606b6160776077273f27444b424940252d486c66776a766a63712925486c66776a766a6371254764766c662557606b6160772541776c736077252d357d3535353535353d462c25416c77606671364134342573765a305a352575765a305a35292541364134342c277829276470716a6864716c6a6b273f7e2776273f27353535353535353527292766273f273535353427292775273f27353535353535352729277634273f2735353535353535352729276634273f27353535352729277534273f273527782927756077636a7768646b6660273f7e27716c68604a776c626c6b273f34323c31333031313334333d3d2b322927707660614f564d606475566c7f60273f34313c34363333303129276b64736c6264716c6a6b516c686c6b62273f7e276160666a616061476a617c566c7f60273f3c343c3235362927606b71777c517c7560273f276b64736c6264716c6a6b2729276c6b6c716c64716a77517c7560273f276b64736c6264716c6a6b2729276b646860273f276d717175763f2a2a7272722b616a707c6c6b2b666a682a27292777606b61607747696a666e6c6b62567164717076273f276b6a6b2867696a666e6c6b62272927766077736077516c686c6b62273f2766616b286664666d602960616260296a776c626c6b296c6b6b60772971715a646272272927627069605671647771273f3d31362b3029276270696041707764716c6a6b273f34372b307878292767776a72766077273f7e2771273f27373d303c3231313033313c3234272927676c715a75776a716a666a69273f276364697660272927676c715a6d6069756077273f63646976607878");
+
+    private final CookieStore cookies;
+    private final TicketGuard ticketGuard;
+    private final java.util.concurrent.atomic.AtomicLong likeRevision = new java.util.concurrent.atomic.AtomicLong();
+    private final Map<String, Boolean> likedInSession =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong collectRevision = new java.util.concurrent.atomic.AtomicLong();
+    private final Map<String, Boolean> collectedInSession =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile String lastLikeError = "";
+    private volatile boolean lastLikeAuthError = false;
+    private volatile String lastCollectError = "";
+    private volatile boolean lastCollectAuthError = false;
+    private final java.util.concurrent.atomic.AtomicLong followRevision = new java.util.concurrent.atomic.AtomicLong();
+    private final Map<String, Boolean> followedInSession =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile String lastFollowError = "";
+    private volatile boolean lastFollowAuthError = false;
+    private final Object feedPaceLock = new Object();
+    private long lastFeedReqAt = 0L;
+    private final Set<String> reportedWatchIds = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final Object watchReportLock = new Object();
+    private volatile boolean watchReportDisabled = false;
+    private final AtomicInteger watchReportFailures = new AtomicInteger();
+    private String watchReportSessionId;
+    private int watchReportSessionVersion;
+    private int refreshIndex = 1;
+    private final java.util.LinkedHashSet<String> recentGids = new java.util.LinkedHashSet<>();
+    private final Object liveOffsetLock = new Object();
+    private int liveFeedOffset = 0;
+    private int liveFollowOffset = 0;
+    private volatile String cachedCsrfToken = "";
+    private volatile long cachedCsrfAt = 0L;
+    private volatile int cachedCsrfSession = -1;
+    private volatile long initializedAt;
+    private final java.util.concurrent.locks.ReentrantLock bootstrapLock =
+            new java.util.concurrent.locks.ReentrantLock();
+    private volatile JSONObject cachedSelfUser;
+    private volatile long selfUserAt;
+    private volatile boolean addingAccount;
+
+    public boolean isAddingAccount() {
+        return addingAccount;
+    }
+
+    public void setAddingAccount(boolean value) {
+        addingAccount = value;
+    }
+
+    public DouyinApi(CookieStore cookies) {
+        this.cookies = cookies;
+        ticketGuard = new TicketGuard(cookies);
+        String ms = cookies.get("msToken");
+        msTokenCaptured = cookies.isMsCaptured() || (ms != null && ms.length() > 120);
+    }
+
+    public CookieStore cookies() {
+        return cookies;
+    }
+
+    public void bootstrap() throws IOException {
+        bootstrap(false);
+    }
+
+    public void bootstrap(boolean force) throws IOException {
+        bootstrap(force, 8000L);
+    }
+
+    /**
+     * 登录页使用：后台心跳线程可能正在 bootstrap，最多等 2 秒；
+     * 拿不到锁就直接继续，二维码请求不能再被别的线程无限期卡住。
+     */
+    public void bootstrapQuick() throws IOException {
+        bootstrap(false, 2000L);
+    }
+
+    private void bootstrap(boolean force, long maxWaitMs) throws IOException {
+        if (!force && isBootstrapFresh()) return;
+        boolean locked;
+        try {
+            locked = bootstrapLock.tryLock(Math.max(0L, maxWaitMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+        if (!locked) {
+            android.util.Log.d("dytvlogin", "bootstrap busy, continue without waiting");
+            return;
+        }
+        try {
+            doBootstrap(force);
+        } finally {
+            bootstrapLock.unlock();
+        }
+    }
+
+    private boolean isBootstrapFresh() {
+        return initializedAt != 0
+                && android.os.SystemClock.elapsedRealtime() - initializedAt < 60000L
+                && cookies.lastWebBootstrapMs() != 0L
+                && System.currentTimeMillis() - cookies.lastWebBootstrapMs() <= 30 * 60 * 1000L;
+    }
+
+    private void doBootstrap(boolean force) throws IOException {
+        long wall = System.currentTimeMillis();
+        boolean staleWeb = cookies.lastWebBootstrapMs() == 0L
+                || wall - cookies.lastWebBootstrapMs() > 30 * 60 * 1000L;
+
+        if (force || staleWeb || !cookies.has("__ac_nonce") || !msTokenCaptured) {
+            try {
+                Http.Resp home = Http.get(HOST + "/",
+                        Http.map("Accept", "text/html,application/xhtml+xml"), cookies);
+                captureResponseMeta(home);
+                cookies.markWebBootstrap();
+            } catch (Exception ignored) {
+            }
+        }
+        boolean staleTtwid = cookies.lastTtwidMs() == 0L
+                || wall - cookies.lastTtwidMs() > 12 * 3600 * 1000L;
+        if (force || !cookies.has("ttwid") || staleTtwid) {
+            registerTtwid();
+        }
+        if (!cookies.has("msToken")) cookies.put("msToken", rand(107));
+        if (!cookies.has("UIFID_TEMP")) cookies.put("UIFID_TEMP", hex(80));
+        if (!cookies.has("s_v_web_id")) cookies.put("s_v_web_id", verifyFp());
+        if (cookies.get("webid") == null || cookies.get("webid").isEmpty()) fetchWebId();
+        initializedAt = android.os.SystemClock.elapsedRealtime();
+    }
+
+    /** 网页端每个请求都会带 webid/uifid；写操作（点赞等）缺 webid 会被静默拒绝。 */
+    private void fetchWebId() {
+        try {
+            String body = "{\"app_id\":6383,\"url\":\"" + HOST + "/\",\"user_agent\":\""
+                    + Http.UA + "\",\"referer\":\"\",\"user_unique_id\":\"\"}";
+            Map<String, String> h = Http.map("Content-Type", "application/json");
+            Http.Resp r = Http.postForm("https://mcs.zijieapi.com/webid", h, body, null);
+            JSONObject o = json(r);
+            String id = o == null ? "" : o.optString("web_id", "");
+            if (id.matches("[0-9]{6,25}")) cookies.put("webid", id);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void registerTtwid() {
+        try {
+            String body = "{\"aid\":10006,\"service\":\"sso.douyin.com\",\"needFid\":false,"
+                    + "\"union\":true,\"unionHost\":\"https://ttwid.bytedance.com\",\"migrate_info\":null,\"fid\":\"\"}";
+            Map<String, String> h = Http.map("Content-Type", "application/json",
+                    "Accept", "application/json, text/plain, */*");
+            Http.Resp r = Http.postForm("https://ttwid.bytedance.com/ttwid/union/register/", h, body, cookies);
+            JSONObject o = json(r);
+            String redirect = o == null ? "" : o.optString("redirect_url", "");
+            if (redirect.startsWith("http")) {
+                Http.get(redirect, Http.map("Accept", "application/json, text/plain, */*"), cookies);
+            }
+            if (cookies.has("ttwid")) cookies.markTtwid();
+        } catch (Exception ignored) {
+        }
+    }
+
+    public boolean loggedIn() {
+        return loginSessionVersion() != 0;
+    }
+
+    /** A process-local identifier for the current login, or zero while signed out. */
+    public int loginSessionVersion() {
+        synchronized (watchReportLock) {
+            String sid = cookies.get("sessionid");
+            if (sid == null || sid.isEmpty()) sid = cookies.get("sessionid_ss");
+            if (sid != null && (sid.isEmpty() || sid.equals(cookies.readInvalidSession()))) sid = null;
+            if (!java.util.Objects.equals(watchReportSessionId, sid)) resetWatchReports(sid);
+            return sid == null ? 0 : watchReportSessionVersion;
+        }
+    }
+
+    private void resetWatchReports(String sessionId) {
+        watchReportSessionId = sessionId;
+        watchReportSessionVersion++;
+        reportedWatchIds.clear();
+        watchReportDisabled = false;
+        watchReportFailures.set(0);
+    }
+
+    private Map<String, String> base() {
+        Map<String, String> p = new LinkedHashMap<>();
+        p.put("device_platform", "webapp");
+        p.put("aid", "6383");
+        p.put("channel", "channel_pc_web");
+        p.put("pc_client_type", "1");
+        p.put("version_code", "190500");
+        p.put("version_name", "19.5.0");
+        p.put("cookie_enabled", "true");
+        p.put("screen_width", "1536");
+        p.put("screen_height", "864");
+        p.put("browser_language", "zh-CN");
+        p.put("browser_platform", "Win32");
+        p.put("browser_name", "Chrome");
+        p.put("browser_version", "131.0.0.0");
+        p.put("browser_online", "true");
+        p.put("engine_name", "Blink");
+        p.put("engine_version", "131.0.0.0");
+        p.put("os_name", "Windows");
+        p.put("os_version", "10");
+        p.put("cpu_core_num", "16");
+        p.put("device_memory", "8");
+        p.put("platform", "PC");
+        p.put("downlink", "10");
+        p.put("effective_type", "4g");
+        p.put("round_trip_time", "50");
+        String webid = cookies.get("webid");
+        if (webid != null && !webid.isEmpty()) p.put("webid", webid);
+        String uifid = cookies.get("UIFID");
+        if (uifid == null || uifid.isEmpty()) uifid = cookies.get("UIFID_TEMP");
+        if (uifid != null && !uifid.isEmpty()) p.put("uifid", uifid);
+        return p;
+    }
+
+    private Map<String, String> headers(String referer, boolean argus) {
+        Map<String, String> h = new LinkedHashMap<>();
+        h.put("Accept", "application/json, text/plain, */*");
+        h.put("Referer", referer);
+        h.put("Origin", referer.startsWith(LIVE_HOST) ? LIVE_HOST : HOST);
+        if (argus) {
+            h.put("x-tt-argus", "1");
+            String uifid = cookies.get("UIFID");
+            if (uifid == null) uifid = cookies.get("UIFID_TEMP");
+            if (uifid != null && !uifid.isEmpty()) h.put("uifid", uifid);
+        }
+        return h;
+    }
+
+    private Http.Resp getJson(String host, String path, Map<String, String> params, String referer, boolean argus) throws IOException {
+        String qs = Http.query(params);
+        String full = path + "?" + qs + "&a_bogus=" + Http.enc(Abogus.sign(qs));
+        Http.Resp r = Http.get(host + full, headers(referer, argus), cookies);
+        captureResponseMeta(r);
+        return r;
+    }
+
+    /** GET for protected endpoints: adds ticket-guard signature and session dTrait. */
+    private Http.Resp getAuthedJson(String host, String path, Map<String, String> params, String referer) throws IOException {
+        String qs = Http.query(params);
+        String full = path + "?" + qs + "&a_bogus=" + Http.enc(Abogus.sign(qs));
+        Map<String, String> h = headers(referer, true);
+        try {
+            h.putAll(ticketGuard.headers(path));
+        } catch (Exception e) {
+            try { h.putAll(ticketGuard.publicHeaders()); } catch (Exception ignored) {}
+        }
+        if (sessionDtrait == null) sessionDtrait = Dtrait.build();
+        h.put("x-tt-session-dtrait", sessionDtrait);
+        Http.Resp r = Http.get(host + full, h, cookies);
+        captureResponseMeta(r);
+        return r;
+    }
+
+    private JSONObject json(Http.Resp r) {
+        if (r == null || r.text == null) return null;
+        try {
+            return new JSONObject(r.text);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static final class SearchPageResult {
+        public final List<Aweme> items = new ArrayList<>();
+        public int nextOffset;
+        public boolean hasMore;
+        public String searchId = "";
+        public String backtrace = "";
+        public boolean verificationRequired;
+        public int httpStatus;
+        public int statusCode;
+        public String debugNote = "";
+    }
+
+    public SearchPageResult searchVideos(String keyword, int offset, String searchId) throws IOException {
+        return searchVideos(keyword, offset, searchId, "");
+    }
+
+    private static final Object SEARCH_LOCK = new Object();
+    /** 搜索是风控最敏感的接口：3.2~4.4 秒拟人间隔 + 10 分钟本地缓存 + 命中风控立即熔断冷却。 */
+    private static final long SEARCH_MIN_GAP_MS = 3200L;
+    private static final long SEARCH_JITTER_MS = 1200L;
+    private static final long SEARCH_CACHE_MS = 600_000L;
+    private static long searchLastAt;
+    private static long searchBlockedUntil;
+    private static int searchBlockStreak;
+
+    public long searchCooldownRemainingSec() {
+        synchronized (SEARCH_LOCK) {
+            long rem = searchBlockedUntil - System.currentTimeMillis();
+            return rem > 0 ? Math.max(1L, (rem + 999L) / 1000L) : 0L;
+        }
+    }
+
+    private static final class CachedSearch {
+        final SearchPageResult result;
+        final long at;
+
+        CachedSearch(SearchPageResult result) {
+            this.result = result;
+            this.at = System.currentTimeMillis();
+        }
+    }
+
+    private static final LinkedHashMap<String, CachedSearch> SEARCH_CACHE =
+            new LinkedHashMap<String, CachedSearch>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, CachedSearch> eldest) {
+                    return size() > 24;
+                }
+            };
+
+    public SearchPageResult searchVideos(String keyword, int offset, String searchId, String backtrace) throws IOException {
+        SearchPageResult res = new SearchPageResult();
+        res.nextOffset = offset;
+        if (keyword == null) return res;
+        String kw = keyword.trim();
+        if (kw.isEmpty()) return res;
+        bootstrap();
+
+        final String cacheKey = loginSessionVersion() + ":" + kw + "|" + offset + "|" + (searchId == null ? "" : searchId);
+        synchronized (SEARCH_LOCK) {
+            long now = System.currentTimeMillis();
+            CachedSearch cached = SEARCH_CACHE.get(cacheKey);
+            if (cached != null && now - cached.at < SEARCH_CACHE_MS) return cached.result;
+            if (now < searchBlockedUntil) {
+                res.verificationRequired = true;
+                res.debugNote = "风控冷却中，剩余 " + Math.max(1L, (searchBlockedUntil - now + 999L) / 1000L) + " 秒";
+                return res;
+            }
+            long jitter = (long) (Math.random() * SEARCH_JITTER_MS);
+            long wait = searchLastAt + SEARCH_MIN_GAP_MS + jitter - now;
+            if (wait > 0) {
+                try {
+                    Thread.sleep(wait);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            searchLastAt = System.currentTimeMillis();
+        }
+
+        String encodedKw = Http.enc(kw);
+
+        // 实测确认：登录态携带 bd-ticket-guard + dTrait 走 general/search/single 最稳；
+        // search/item 垂类接口极易直接触发 X-Vc-Bdturing-Parameters 滑块，不再混打。
+        querySearchEndpoint("/aweme/v1/web/general/search/single/", "aweme_general", "normal_search",
+                kw, offset, searchId, backtrace,
+                HOST + "/search/" + encodedKw + "?type=general", true, res);
+        rememberSearchResult(cacheKey, res);
+        return res;
+    }
+
+    /** 实时抖音热搜榜（免风控，用于搜索页推荐词展示）。 */
+    public List<String> hotSearchWords(int limit) {
+        List<String> out = new ArrayList<>();
+        try {
+            bootstrap();
+            Map<String, String> p = base();
+            p.put("detail_list", "1");
+            p.put("source", "6");
+            Http.Resp r = getJson(HOST, "/aweme/v1/web/hot/search/list/", p, HOST + "/", false);
+            JSONObject o = json(r);
+            if (o == null) return out;
+            JSONObject data = o.optJSONObject("data");
+            JSONArray list = data != null ? data.optJSONArray("word_list") : o.optJSONArray("word_list");
+            if (list == null) return out;
+            for (int i = 0; i < list.length() && out.size() < limit; i++) {
+                JSONObject row = list.optJSONObject(i);
+                if (row == null) continue;
+                String w = row.optString("word", "").trim();
+                if (!w.isEmpty() && w.length() <= 14) out.add(w);
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private void sleepQuietly(long ms) {
+        if (ms <= 0) return;
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void rotateVerifyFp() {
+        String freshFp = verifyFp();
+        cookies.put("s_v_web_id", freshFp);
+    }
+
+    private void rememberSearchResult(String cacheKey, SearchPageResult res) {
+        synchronized (SEARCH_LOCK) {
+            long now = System.currentTimeMillis();
+            if (res.verificationRequired) {
+                searchBlockStreak = Math.min(searchBlockStreak + 1, 3);
+                long cooldown = searchBlockStreak * 60_000L; // 60s -> 120s -> 180s
+                searchBlockedUntil = now + cooldown;
+                // 登录态保持 s_v_web_id 指纹稳定，避免与 sessionid / ticket-guard 失配；仅游客态轮换
+                if (!loggedIn()) rotateVerifyFp();
+                Diag.w("search", "risk-control triggered, cooldown " + (cooldown / 1000L) + "s (" + res.debugNote + ")");
+            } else if (!res.items.isEmpty()) {
+                searchBlockStreak = 0;
+                SEARCH_CACHE.put(cacheKey, new CachedSearch(res));
+            }
+        }
+    }
+
+    private boolean querySearchEndpoint(String path, String channel, String source,
+                                        String keyword, int offset, String searchId, String backtrace,
+                                        String referer, boolean argus, SearchPageResult out) throws IOException {
+        Map<String, String> p = base();
+        p.put("search_channel", channel);
+        p.put("enable_history", "1");
+        p.put("keyword", keyword);
+        p.put("search_source", source);
+        p.put("query_correct_type", "1");
+        p.put("is_filter_search", "0");
+        p.put("from_group_id", "");
+        p.put("offset", String.valueOf(Math.max(0, offset)));
+        p.put("count", "12");
+        p.put("need_filter_settings", offset == 0 ? "1" : "0");
+        p.put("list_type", "single");
+        p.put("disable_rs", "0");
+        p.put("sort_type", "0");
+        p.put("publish_time", "0");
+        if ("aweme_general".equals(channel)) {
+            p.put("pc_search_top_1_params", "{\"enable_ai_search_top_1\":1}");
+        }
+        String fp = cookies.get("s_v_web_id");
+        if (fp == null || fp.isEmpty()) {
+            fp = verifyFp();
+            cookies.put("s_v_web_id", fp);
+        }
+        p.put("verifyFp", fp);
+        p.put("fp", fp);
+        if (searchId != null && !searchId.isEmpty()) p.put("search_id", searchId);
+        if (backtrace != null && !backtrace.isEmpty()) p.put("backtrace", backtrace);
+        String ms = cookies.get("msToken");
+        if (ms != null && !ms.isEmpty()) p.put("msToken", ms);
+
+        Http.Resp r = loggedIn()
+                ? getAuthedJson(HOST, path, p, referer)
+                : getJson(HOST, path, p, referer, argus);
+        out.httpStatus = r == null ? -1 : r.status;
+        if (r != null) {
+            String turing = r.header("X-Vc-Bdturing-Parameters");
+            if (r.status == 403 || (turing != null && !turing.isEmpty())) {
+                out.verificationRequired = true;
+                out.debugNote = "waf status=" + r.status;
+                Diag.w("search", out.debugNote);
+                return false;
+            }
+            if (r.text == null || r.text.trim().isEmpty()) {
+                // 抖音 Web 搜索静默风控常见返回 HTTP 200 + 空响应体，立刻熔断避免连打触发更长封禁
+                out.verificationRequired = true;
+                out.debugNote = "empty-body status=" + r.status;
+                Diag.w("search", out.debugNote);
+                return false;
+            }
+        }
+        JSONObject o = json(r);
+        if (o == null) {
+            out.verificationRequired = true;
+            out.debugNote = "null-json status=" + out.httpStatus;
+            Diag.w("search", out.debugNote);
+            return false;
+        }
+        JSONObject nilInfo = o.optJSONObject("search_nil_info");
+        String nilType = nilInfo == null ? "" : nilInfo.optString("search_nil_type", "");
+        int sc = o.optInt("status_code", 0);
+        if ("verify_check".equals(nilType) || "verify_code".equals(nilType)
+                || "risk_control".equals(nilType) || "captcha".equals(nilType)
+                || sc == 2154 || sc == 10000 || sc == 8) {
+            out.verificationRequired = true;
+        }
+        JSONObject biz = o.optJSONObject("business_config");
+        JSONObject nextPage = biz != null ? biz.optJSONObject("next_page") : null;
+        if (nextPage != null) {
+            String sid = nextPage.optString("search_id", "");
+            if (!sid.isEmpty()) out.searchId = sid;
+            String bt = nextPage.optString("backtrace", "");
+            if (!bt.isEmpty()) out.backtrace = bt;
+        }
+        if (out.searchId.isEmpty()) {
+            JSONObject logPb = o.optJSONObject("log_pb");
+            if (logPb != null && !logPb.optString("impr_id", "").isEmpty()) {
+                out.searchId = logPb.optString("impr_id", "");
+            } else {
+                JSONObject extra = o.optJSONObject("extra");
+                if (extra != null && !extra.optString("logid", "").isEmpty()) {
+                    out.searchId = extra.optString("logid", "");
+                }
+            }
+        }
+        int cursor = nextPage != null && nextPage.optInt("cursor", 0) > 0 ? nextPage.optInt("cursor")
+                : (nextPage != null && nextPage.optInt("offset", 0) > 0 ? nextPage.optInt("offset")
+                : o.optInt("cursor", offset + 20));
+        out.nextOffset = cursor > offset ? cursor : offset + 20;
+        int hasMoreVal = biz != null && biz.has("has_more") ? biz.optInt("has_more", 0) : o.optInt("has_more", 0);
+        out.hasMore = hasMoreVal != 0 || o.optBoolean("has_more", false);
+
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (Aweme existing : out.items) seen.add(existing.id);
+        int rawCount = 0;
+        for (String arrKey : new String[]{"data", "search_item_list", "aweme_list"}) {
+            JSONArray data = o.optJSONArray(arrKey);
+            if (data == null) continue;
+            rawCount += data.length();
+            for (int i = 0; i < data.length(); i++) {
+                JSONObject row = data.optJSONObject(i);
+                if (row == null) continue;
+                collectSearchAweme(row.optJSONObject("aweme_info"), seen, out.items);
+                if (row.has("aweme_id")) collectSearchAweme(row, seen, out.items);
+                JSONArray nested = row.optJSONArray("aweme_list");
+                if (nested != null) {
+                    for (int j = 0; j < nested.length(); j++) {
+                        collectSearchAweme(nested.optJSONObject(j), seen, out.items);
+                    }
+                }
+            }
+        }
+        int statusCode = o.optInt("status_code", 0);
+        out.debugNote = "ch=" + channel + " sc=" + statusCode + " raw=" + rawCount
+                + " playable=" + out.items.size();
+        out.statusCode = statusCode;
+        Diag.i("search", "offset=" + offset + " " + out.debugNote + " more=" + out.hasMore);
+        return !out.items.isEmpty();
+    }
+
+    private void collectSearchAweme(JSONObject info, java.util.Set<String> seen, List<Aweme> dest) {
+        if (info == null) return;
+        Aweme a = Aweme.from(info);
+        if (a != null && !a.id.isEmpty() && !a.isAd && !a.images && a.playable() && seen.add(a.id)) {
+            applyKnownInteractions(a);
+            dest.add(a);
+        }
+    }
+
+    public List<Aweme> feed(int count) throws IOException {
+        return feed(count, null, true, this::nextRefreshIndex);
+    }
+
+    public interface FeedRefreshIndex {
+        int next();
+    }
+
+    private synchronized int nextRefreshIndex() {
+        int next = refreshIndex;
+        refreshIndex = next == 9999 ? 1 : next + 1;
+        return next;
+    }
+
+    public void rememberRecentGid(String awemeId) {
+        if (awemeId == null || !awemeId.matches("[0-9]{6,22}")) return;
+        synchronized (recentGids) {
+            recentGids.remove(awemeId);
+            recentGids.add(awemeId);
+            while (recentGids.size() > 30) {
+                java.util.Iterator<String> it = recentGids.iterator();
+                it.next();
+                it.remove();
+            }
+        }
+    }
+
+    public void seedRecentGids(java.util.Collection<String> ids) {
+        if (ids == null || ids.isEmpty()) return;
+        for (String id : ids) rememberRecentGid(id);
+    }
+
+    private String formatRecentGids(int maxCount) {
+        synchronized (recentGids) {
+            if (recentGids.isEmpty() || maxCount <= 0) return "";
+            List<String> list = new ArrayList<>(recentGids);
+            int from = Math.max(0, list.size() - maxCount);
+            StringBuilder sb = new StringBuilder();
+            for (int i = from; i < list.size(); i++) {
+                if (sb.length() > 0) sb.append(',');
+                sb.append(list.get(i));
+            }
+            return sb.toString();
+        }
+    }
+
+    private static long normalizeCreateTimeMs(long raw) {
+        if (raw <= 0L) return 0L;
+        return raw < 10_000_000_000L ? raw * 1000L : raw;
+    }
+
+    private static boolean isOlderThanCutoff(Aweme a, long minCreateMs) {
+        if (minCreateMs <= 0L || a == null || a.createTime <= 0L) return false;
+        return normalizeCreateTimeMs(a.createTime) < minCreateMs;
+    }
+
+    public List<Aweme> feed(int count, Set<String> excludeIds, boolean firstPage,
+                            FeedRefreshIndex refreshIndices) throws IOException {
+        synchronized (feedPaceLock) {
+            long now = System.currentTimeMillis();
+            long minGap = 650L + (long) (Math.random() * 300L);
+            long wait = lastFeedReqAt + minGap - now;
+            if (wait > 0 && wait < 2000L) sleepQuietly(wait);
+            lastFeedReqAt = System.currentTimeMillis();
+        }
+        bootstrap();
+        List<Aweme> out = new ArrayList<>();
+        List<Aweme> unseenOlderFallback = new ArrayList<>();
+        List<Aweme> lastPlayableFallback = Collections.emptyList();
+        Set<String> batchSeen = new HashSet<>();
+        int reqCount = Math.max(count, 18);
+        // Fast cold-start on page 1 (6 items), fuller batches on subsequent background pages (10 items)
+        // so continuous swiping rarely hits feed pagination stalls!
+        int targetMin = firstPage ? Math.min(count, 2) : Math.min(count, 10); // R18: start playing after the first page
+        int maxAgeDays = 0;
+        if (ink.pengfei.douyin.App.get() != null && ink.pengfei.douyin.App.get().store() != null) {
+            maxAgeDays = ink.pengfei.douyin.App.get().store().feedMaxAgeDays();
+        }
+        long minCreateMs = maxAgeDays > 0
+                ? (System.currentTimeMillis() - maxAgeDays * 86_400_000L) : 0L;
+        int maxAttempts = minCreateMs > 0L ? 6 : 8;
+
+        for (int attempt = 0; attempt < maxAttempts && out.size() < targetMin; attempt++) {
+            if (!firstPage && attempt >= 5 && !out.isEmpty()) break;
+            if (minCreateMs > 0L && attempt >= 3 && out.size() >= 3) break;
+            if (attempt >= 3) {
+                android.os.SystemClock.sleep(100L);
+            }
+            int refreshIdx = refreshIndices.next();
+            String pullType = firstPage && attempt == 0 ? "0" : "2";
+            Map<String, String> p = base();
+            p.put("count", String.valueOf(reqCount));
+            p.put("offset", "0");
+            p.put("type", "0");
+            p.put("max_cursor", "0");
+            p.put("min_cursor", "0");
+            p.put("refresh_index", String.valueOf(refreshIdx));
+            p.put("video_type_select", "1");
+            p.put("aweme_publish_time", "0");
+            p.put("pull_type", pullType);
+            p.put("tag_id", "");
+            p.put("music_id", "");
+            p.put("aweme_pc_rec_raw_data",
+                    "{\"is_client\":false,\"ff_danmaku_status\":1,\"danmaku_switch_status\":1,\"is_auto_play\":1,\"is_full_screen\":1}");
+            String gids = formatRecentGids(20);
+            if (!gids.isEmpty()) p.put("recent_gid", gids);
+            String svid = ensureVerifyFp();
+            p.put("verifyFp", svid);
+            p.put("fp", svid);
+            p.put("msToken", cookies.get("msToken"));
+            String attemptInfo = "attempt=" + (attempt + 1) + " pullType=" + pullType
+                    + " refreshIdx=" + refreshIdx;
+            JSONObject o = null;
+            boolean usedAuthed = false;
+            try {
+                if (loggedIn()) {
+                    o = json(getAuthedJson(HOST, "/aweme/v1/web/tab/feed/", p, HOST + "/?recommend=1"));
+                    if (o != null && o.optJSONArray("aweme_list") != null
+                            && o.optJSONArray("aweme_list").length() > 0) {
+                        usedAuthed = true;
+                    } else {
+                        o = null;
+                    }
+                }
+                if (o == null) {
+                    o = json(getJson(HOST, "/aweme/v1/web/tab/feed/", p, HOST + "/?recommend=1", true));
+                }
+                if (o == null) {
+                    o = json(getJson(HOST, "/aweme/v1/web/tab/feed/", p, HOST + "/", false));
+                }
+            } catch (IOException e) {
+                Diag.i("feed", attemptInfo + " raw=0 filteredDup=0 filteredOld=0 fresh=0 error="
+                        + e.getClass().getSimpleName());
+                if (out.isEmpty() && unseenOlderFallback.isEmpty()
+                        && (!firstPage || lastPlayableFallback.isEmpty())) {
+                    throw e;
+                }
+                break;
+            }
+            JSONArray arr = o == null ? null : o.optJSONArray("aweme_list");
+            int raw = arr == null ? 0 : arr.length();
+            int filteredDup = 0;
+            int filteredOld = 0;
+            int before = out.size();
+            List<Aweme> playable = new ArrayList<>();
+            Set<String> responseIds = new HashSet<>();
+            for (Aweme a : Aweme.list(arr)) {
+                if (!a.playable() || a.images) continue;
+                if (responseIds.add(a.id)) playable.add(a);
+                rememberRecentGid(a.id);
+                if (!batchSeen.add(a.id) || (excludeIds != null && excludeIds.contains(a.id))) {
+                    filteredDup++;
+                } else if (isOlderThanCutoff(a, minCreateMs)) {
+                    filteredOld++;
+                    unseenOlderFallback.add(a);
+                } else {
+                    out.add(a);
+                }
+            }
+            if (!playable.isEmpty()) lastPlayableFallback = playable;
+            Diag.i("feed", attemptInfo + " authed=" + usedAuthed + " raw=" + raw
+                    + " filteredDup=" + filteredDup + " filteredOld=" + filteredOld
+                    + " fresh=" + (out.size() - before));
+            if (raw == 0) break;
+        }
+        if (out.isEmpty() && !unseenOlderFallback.isEmpty()) {
+            Collections.sort(unseenOlderFallback, (a, b) ->
+                    Long.compare(normalizeCreateTimeMs(b.createTime), normalizeCreateTimeMs(a.createTime)));
+            int take = Math.min(3, unseenOlderFallback.size());
+            Diag.w("feed", "no items within " + maxAgeDays + "d across attempts, taking "
+                    + take + " newest unseen fallback items");
+            return new ArrayList<>(unseenOlderFallback.subList(0, take));
+        }
+        if (firstPage && out.isEmpty() && !lastPlayableFallback.isEmpty()) {
+            // 极端兜底：全部命中已看时只取 1 条垫底并立刻触发后续续页，绝不再把整批重复旧视频塞进列表
+            Diag.w("feed", "all attempts filtered by seen cache, single fallback from raw=" + lastPlayableFallback.size());
+            return Collections.singletonList(lastPlayableFallback.get(0));
+        }
+        return out;
+    }
+
+    public List<LiveRoom> liveFeed(int count) throws IOException {
+        return liveList("/webcast/feed/", count, true);
+    }
+
+    public List<LiveRoom> liveFollowing(int count) throws IOException {
+        FollowingLivePage page = followingLivePage(liveFollowOffset, count, false);
+        liveFollowOffset = page.nextOffset;
+        return page.rooms;
+    }
+
+    public void resetLiveOffsets() {
+        synchronized (liveOffsetLock) {
+            liveFeedOffset = 0;
+            liveFollowOffset = 0;
+        }
+    }
+
+    private List<LiveRoom> liveList(String path, int count, boolean recommend) throws IOException {
+        int currentOffset;
+        synchronized (liveOffsetLock) {
+            currentOffset = recommend ? liveFeedOffset : liveFollowOffset;
+        }
+        Map<String, String> p = new LinkedHashMap<>();
+        p.put("aid", "6383");
+        p.put("app_name", "douyin_web");
+        p.put("live_id", "1");
+        p.put("device_platform", "web");
+        p.put("language", "zh-CN");
+        p.put("enter_from", "web_live");
+        p.put("cookie_enabled", "true");
+        p.put("screen_width", "1536");
+        p.put("screen_height", "864");
+        p.put("browser_language", "zh-CN");
+        p.put("browser_platform", "Win32");
+        p.put("browser_name", "Chrome");
+        p.put("browser_version", "131.0.0.0");
+        p.put("webcast_sdk_version", "1.0.14");
+        p.put("count", String.valueOf(count));
+        p.put("offset", String.valueOf(currentOffset));
+        p.put("msToken", cookies.get("msToken"));
+        Http.Resp r = getJson(LIVE_HOST, path, p, LIVE_HOST + "/", false);
+        JSONObject o = json(r);
+        if (o == null) return new ArrayList<>();
+        List<LiveRoom> list = LiveRoom.list(o.optJSONArray("data"));
+        if (!list.isEmpty()) {
+            synchronized (liveOffsetLock) {
+                if (recommend) liveFeedOffset += list.size();
+                else liveFollowOffset += list.size();
+            }
+        }
+        return list;
+    }
+
+    private Map<String, String> liveParams() {
+        Map<String, String> p = new LinkedHashMap<>();
+        p.put("aid", "6383");
+        p.put("app_name", "douyin_web");
+        p.put("live_id", "1");
+        p.put("device_platform", "web");
+        p.put("language", "zh-CN");
+        p.put("enter_from", "web_live");
+        p.put("cookie_enabled", "true");
+        p.put("screen_width", "1536");
+        p.put("screen_height", "864");
+        p.put("browser_language", "zh-CN");
+        p.put("browser_platform", "Win32");
+        p.put("browser_name", "Chrome");
+        p.put("browser_version", "131.0.0.0");
+        p.put("webcast_sdk_version", "1.0.14");
+        p.put("msToken", cookies.get("msToken"));
+        return p;
+    }
+
+    public static final class FollowingLivePage {
+        public final List<LiveRoom> rooms;
+        public final int nextOffset;
+        public final boolean hasMore;
+        public final boolean hadUnrecognizedRooms;
+
+        private FollowingLivePage(List<LiveRoom> rooms, int nextOffset, boolean hasMore,
+                                  boolean hadUnrecognizedRooms) {
+            this.rooms = rooms;
+            this.nextOffset = nextOffset;
+            this.hasMore = hasMore;
+            this.hadUnrecognizedRooms = hadUnrecognizedRooms;
+        }
+    }
+
+    public static final class FollowingLiveException extends IOException {
+        private FollowingLiveException(String message) {
+            super(message);
+        }
+    }
+
+    /** Independent pagination for the room picker and the recommendation feed. */
+    public FollowingLivePage followingLivePage(int offset) throws IOException {
+        return followingLivePage(offset, 20, true);
+    }
+
+    private FollowingLivePage followingLivePage(int offset, int count, boolean allowLookup) throws IOException {
+        if (!loggedIn()) throw new FollowingLiveException("请先扫码登录");
+        Map<String, String> p = base();
+        p.put("scene", "aweme_pc_follow_top");
+        p.put("version_code", "170400");
+        p.put("version_name", "17.4.0");
+        p.put("update_version_code", "170400");
+        p.put("pc_libra_divert", "Windows");
+        p.put("verifyFp", cookies.get("s_v_web_id"));
+        p.put("fp", cookies.get("s_v_web_id"));
+        p.put("msToken", cookies.get("msToken"));
+        p.put("count", String.valueOf(count));
+        p.put("offset", String.valueOf(offset));
+        Http.Resp response = getJson(HOST, "/webcast/web/feed/follow/", p, HOST + "/?recommend=1", true);
+        JSONObject o = json(response);
+        int code = o == null ? -1 : o.optInt("status_code", -1);
+        if (response.status != 200 || code != 0) {
+            Diag.w("follow-live", "http=" + response.status + " code=" + code);
+            if (code == 20003) throw new FollowingLiveException("抖音要求登录后查看关注直播");
+            String detail = response.status != 200 ? "HTTP " + response.status
+                    : (code == -1 ? "响应格式异常" : "接口状态 " + code);
+            throw new FollowingLiveException("关注直播加载失败（" + detail + "）");
+        }
+        JSONArray data = o.optJSONArray("data");
+        JSONObject page = o.optJSONObject("data");
+        if (page != null) data = page.optJSONArray("data");
+        else page = o;
+        int received = data == null ? 0 : data.length();
+        List<LiveRoom> rooms = LiveRoom.list(data, allowLookup);
+        Diag.i("follow-live", "http=200 code=0 offset=" + offset + " received=" + received
+                + " rooms=" + rooms.size());
+        boolean unrecognized = allowLookup && received > 0 && rooms.isEmpty();
+        if (unrecognized) {
+            for (int i = 0; i < Math.min(received, 2); i++) {
+                JSONObject row = data.optJSONObject(i);
+                if (row == null) continue;
+                JSONObject room = row.optJSONObject("room");
+                JSONObject nested = row.optJSONObject("data");
+                Diag.w("follow-live", "entry=" + structuralKeys(row)
+                        + " room=" + structuralKeys(room) + " nested=" + structuralKeys(nested)
+                        + " roomStatus=" + (room == null ? -1 : room.optInt("status", -1)));
+            }
+        }
+        int next = page.optInt("offset", offset);
+        if (next <= offset) next = offset + received;
+        JSONObject extra = o.optJSONObject("extra");
+        JSONObject pagination = !page.has("has_more") && extra != null && extra.has("has_more") ? extra : page;
+        boolean more = pagination.has("has_more")
+                ? pagination.optBoolean("has_more") || pagination.optInt("has_more") == 1 : received >= count;
+        return new FollowingLivePage(rooms, next, more && received != 0, unrecognized);
+    }
+
+    private static String structuralKeys(JSONObject object) {
+        if (object == null) return "-";
+        List<String> keys = new ArrayList<>();
+        java.util.Iterator<String> it = object.keys();
+        while (it.hasNext() && keys.size() < 20) {
+            String key = it.next();
+            if (key.matches("[a-z_]{1,32}")) keys.add(key);
+        }
+        return keys.toString();
+    }
+
+    public LiveRoom liveRoom(String webRid) throws IOException {
+        if (webRid == null || !webRid.matches("[0-9]{1,22}")) throw new IOException("直播间号格式有误");
+        Map<String, String> p = liveParams();
+        p.put("web_rid", webRid);
+        p.put("is_need_double_stream", "false");
+        JSONObject o = json(getJson(LIVE_HOST, "/webcast/room/web/enter/", p,
+                LIVE_HOST + "/" + webRid, false));
+        if (o == null || o.optInt("status_code", 0) != 0) throw new IOException("直播间加载失败");
+        JSONObject data = o.optJSONObject("data");
+        JSONArray list = data == null ? null : data.optJSONArray("data");
+        JSONObject payload = list == null ? null : list.optJSONObject(0);
+        if (payload == null || payload.optInt("status", 2) != 2) return null;
+        LiveRoom room = LiveRoom.from(payload);
+        if (room.id.isEmpty() || !room.playable()) return null;
+        room.webRid = webRid;
+        JSONObject owner = data.optJSONObject("user");
+        if (owner != null && room.nick.isEmpty()) room.nick = owner.optString("nickname", "");
+        return room;
+    }
+
+    public static final class FollowingPage {
+        public final List<Friend> authors;
+        public final long nextCursor;
+        public final boolean hasMore;
+
+        private FollowingPage(List<Friend> authors, long nextCursor, boolean hasMore) {
+            this.authors = authors;
+            this.nextCursor = nextCursor;
+            this.hasMore = hasMore;
+        }
+    }
+
+    public FollowingPage followingPage(long cursor) throws IOException {
+        return connectionsPage(cursor, false);
+    }
+
+    public FollowingPage connectionsPage(long cursor, boolean followers) throws IOException {
+        if (!loggedIn()) throw new IOException("请先扫码登录");
+        String secUid = selfSecUid();
+        if (secUid == null) throw new IOException("未取得抖音账号信息");
+        long maxTime = cursor == 0L ? System.currentTimeMillis() / 1000L : cursor;
+        Map<String, String> p = base();
+        p.put("user_id", selfUid());
+        p.put("sec_user_id", secUid);
+        p.put("max_time", String.valueOf(maxTime));
+        p.put("min_time", "0");
+        p.put("offset", "0");
+        p.put("count", "20");
+        p.put("source_type", "1");
+        p.put("is_top", "1");
+        p.put("verifyFp", cookies.get("s_v_web_id"));
+        p.put("fp", cookies.get("s_v_web_id"));
+        p.put("msToken", cookies.get("msToken"));
+        String path = followers ? "/aweme/v1/web/user/follower/list/" : "/aweme/v1/web/user/following/list/";
+        JSONObject o = json(getAuthedJson(HOST, path, p, HOST + "/user/" + Http.enc(secUid)));
+        if (o == null || o.optInt("status_code", 0) != 0) throw new IOException("用户列表加载失败");
+        String key = followers ? "followers" : "followings";
+        if (!o.has(key)) throw new IOException("抖音未返回用户列表");
+        JSONArray data = o.optJSONArray(key);
+        List<Friend> authors = new ArrayList<>();
+        if (data != null) {
+            for (int i = 0; i < data.length(); i++) {
+                JSONObject u = data.optJSONObject(i);
+                if (u == null) continue;
+                Friend author = new Friend();
+                author.secUid = u.optString("sec_uid", "");
+                if (author.secUid.isEmpty()) continue;
+                author.id = Aweme.optId(u, "uid");
+                author.name = u.optString("nickname", "");
+                author.uniqueId = u.optString("unique_id", "");
+                if (author.uniqueId.isEmpty()) {
+                    String shortId = Aweme.optId(u, "short_id");
+                    if (!"0".equals(shortId)) author.uniqueId = shortId;
+                }
+                author.avatar = Aweme.firstUrl(u.optJSONObject("avatar_thumb"));
+                if (author.avatar.isEmpty()) author.avatar = Aweme.firstUrl(u.optJSONObject("avatar_small"));
+                authors.add(author);
+            }
+        }
+        long next = o.optLong("min_time");
+        boolean more = o.optBoolean("has_more") || o.optInt("has_more") == 1;
+        return new FollowingPage(authors, next, more && next > 0L && next != maxTime);
+    }
+
+
+    public UserProfile profile(String secUid) throws IOException {
+        Map<String, String> p = base();
+        p.put("sec_user_id", secUid);
+        p.put("publish_video_strategy_type", "2");
+        p.put("personal_center_strategy", "1");
+        p.put("msToken", cookies.get("msToken"));
+        JSONObject o = json(getJson(HOST, "/aweme/v1/web/user/profile/other/", p, HOST + "/user/" + secUid, false));
+        if (o == null) return null;
+        return UserProfile.from(o.optJSONObject("user"));
+    }
+
+    public List<Aweme> posts(String secUid, long maxCursor) throws IOException {
+        return postPage(secUid, maxCursor).items;
+    }
+
+    public AwemePage postPage(String secUid, long maxCursor) throws IOException {
+        Map<String, String> p = base();
+        p.put("sec_user_id", secUid);
+        p.put("count", "18");
+        p.put("max_cursor", String.valueOf(maxCursor));
+        p.put("locate_query", "false");
+        p.put("publish_video_strategy_type", "2");
+        p.put("msToken", cookies.get("msToken"));
+        JSONObject o = json(getJson(HOST, "/aweme/v1/web/aweme/post/", p, HOST + "/user/" + secUid, true));
+        return new AwemePage(o, "max_cursor", false);
+    }
+
+    public Aweme detail(String awemeId) {
+        if (awemeId == null || !awemeId.matches("[0-9]{6,22}")) return null;
+        try {
+            Map<String, String> p = base();
+            p.put("aweme_id", awemeId);
+            p.put("msToken", cookies.get("msToken"));
+            p.put("verifyFp", cookies.get("s_v_web_id"));
+            p.put("fp", cookies.get("s_v_web_id"));
+            JSONObject o = json(getJson(HOST, "/aweme/v1/web/aweme/detail/", p, HOST + "/video/" + awemeId, true));
+            if (o != null) {
+                Aweme a = Aweme.from(o.optJSONObject("aweme_detail"));
+                if (a != null && awemeId.equals(a.id) && a.playable() && !a.images) return a;
+            }
+        } catch (Exception ignored) {
+        }
+        return resolveSharePage(awemeId);
+    }
+
+    public static final class DanmakuEntry implements Comparable<DanmakuEntry> {
+        public final String id;
+        public final long offsetMs;
+        public final String text;
+
+        public DanmakuEntry(String id, long offsetMs, String text) {
+            this.id = id == null ? "" : id;
+            this.offsetMs = Math.max(0L, offsetMs);
+            this.text = text == null ? "" : text;
+        }
+
+        @Override
+        public int compareTo(DanmakuEntry other) {
+            return Long.compare(this.offsetMs, other.offsetMs);
+        }
+    }
+
+    public static final class DanmakuSegment {
+        public final long startMs;
+        public final long endMs;
+        public final long total;
+        public final List<DanmakuEntry> entries = new ArrayList<>();
+
+        public DanmakuSegment(long startMs, long endMs, long total) {
+            this.startMs = startMs;
+            this.endMs = endMs;
+            this.total = total;
+        }
+    }
+
+    /**
+     * 拉取抖音原生时间轴弹幕分段（/aweme/v1/web/danmaku/get_v2/，服务端按 32 秒分片返回 offset_time 毫秒时间戳）。
+     * 返回 null 表示请求或解析失败；成功但无弹幕时返回 total=0 的空分段。
+     */
+    public DanmakuSegment danmakuSegment(String awemeId, long durationMs, long startMs, long endMs) {
+        if (awemeId == null || !awemeId.matches("[0-9]{6,22}")) return null;
+        try {
+            long cleanStart = Math.max(0L, startMs);
+            long cleanDur = Math.max(cleanStart + 32000L, durationMs > 0 ? durationMs : 60000L);
+            long cleanEnd = Math.max(cleanStart + 1000L, Math.min(cleanDur, endMs));
+            Map<String, String> p = base();
+            p.put("app_id", "1128");
+            p.put("format", "json");
+            p.put("group_id", awemeId);
+            p.put("item_id", awemeId);
+            p.put("duration", String.valueOf(cleanDur));
+            p.put("start_time", String.valueOf(cleanStart));
+            p.put("end_time", String.valueOf(cleanEnd));
+            String ms = cookies.get("msToken");
+            if (ms != null && !ms.isEmpty()) p.put("msToken", ms);
+            JSONObject o = json(getJson(HOST, "/aweme/v1/web/danmaku/get_v2/", p, HOST + "/video/" + awemeId, false));
+            if (o == null || o.optInt("status_code", -1) != 0) return null;
+            long respStart = o.optLong("start_time", cleanStart);
+            long respEnd = o.optLong("end_time", cleanEnd);
+            long total = o.optLong("total", 0L);
+            DanmakuSegment seg = new DanmakuSegment(respStart, respEnd, total);
+            JSONArray arr = o.optJSONArray("danmaku_list");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject item = arr.optJSONObject(i);
+                    if (item == null || item.optBoolean("is_ad", false)) continue;
+                    String text = item.optString("text", "").trim();
+                    if (text.isEmpty()) continue;
+                    String id = Aweme.optId(item, "danmaku_id");
+                    long offset = item.optLong("offset_time", 0L);
+                    seg.entries.add(new DanmakuEntry(id, offset, text));
+                }
+                Collections.sort(seg.entries);
+            }
+            return seg;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public static final class CommentPage {
+        public final List<CommentItem> items = new ArrayList<>();
+        public final long nextCursor;
+        public final boolean hasMore;
+        public final long total;
+
+        public CommentPage(long nextCursor, boolean hasMore, long total) {
+            this.nextCursor = nextCursor;
+            this.hasMore = hasMore;
+            this.total = total;
+        }
+    }
+
+    /** 分页获取视频一级热门评论列表。 */
+    public CommentPage commentPage(String awemeId, String authorUid, String authorSecUid,
+                                   long cursor, int count) throws IOException {
+        if (awemeId == null || !awemeId.matches("[0-9]{6,22}")) {
+            return new CommentPage(0L, false, 0L);
+        }
+        Map<String, String> p = base();
+        p.put("aweme_id", awemeId);
+        p.put("cursor", String.valueOf(Math.max(0L, cursor)));
+        p.put("count", String.valueOf(Math.max(10, Math.min(30, count))));
+        p.put("item_type", "0");
+        p.put("insert_ids", "");
+        p.put("whale_cut_token", "");
+        p.put("cut_version", "1");
+        p.put("rcFT", "");
+        String svid = ensureVerifyFp();
+        p.put("verifyFp", svid);
+        p.put("fp", svid);
+        String ms = cookies.get("msToken");
+        if (ms != null && !ms.isEmpty()) p.put("msToken", ms);
+
+        String referer = HOST + "/video/" + awemeId;
+        Http.Resp r = getJson(HOST, "/aweme/v1/web/comment/list/", p, referer, true);
+        JSONObject o = json(r);
+        if (o == null) {
+            r = getJson(HOST, "/aweme/v1/web/comment/list/", p, referer, false);
+            o = json(r);
+        }
+        if (o == null || o.optInt("status_code", -1) != 0) {
+            throw new IOException("评论加载失败");
+        }
+        long next = o.optLong("cursor", 0L);
+        boolean more = (o.optInt("has_more", 0) == 1 || o.optBoolean("has_more", false)) && next > cursor;
+        long total = Math.max(0L, o.optLong("total", 0L));
+        CommentPage page = new CommentPage(next, more, total);
+        JSONArray arr = o.optJSONArray("comments");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                CommentItem item = CommentItem.from(arr.optJSONObject(i), authorUid, authorSecUid);
+                if (item != null) page.items.add(item);
+            }
+        }
+        return page;
+    }
+
+    /** 分页获取某条一级评论下的二级回复列表。 */
+    public CommentPage commentReplies(String awemeId, String commentId,
+                                      String authorUid, String authorSecUid,
+                                      long cursor, int count) throws IOException {
+        if (awemeId == null || !awemeId.matches("[0-9]{6,22}")
+                || commentId == null || !commentId.matches("[0-9]{4,24}")) {
+            return new CommentPage(0L, false, 0L);
+        }
+        Map<String, String> p = base();
+        p.put("item_id", awemeId);
+        p.put("comment_id", commentId);
+        p.put("cut_version", "1");
+        p.put("cursor", String.valueOf(Math.max(0L, cursor)));
+        p.put("count", String.valueOf(Math.max(5, Math.min(20, count))));
+        p.put("item_type", "0");
+        String svid = ensureVerifyFp();
+        p.put("verifyFp", svid);
+        p.put("fp", svid);
+        String ms = cookies.get("msToken");
+        if (ms != null && !ms.isEmpty()) p.put("msToken", ms);
+
+        String referer = HOST + "/video/" + awemeId;
+        Http.Resp r = getJson(HOST, "/aweme/v1/web/comment/list/reply/", p, referer, true);
+        JSONObject o = json(r);
+        if (o == null) {
+            r = getJson(HOST, "/aweme/v1/web/comment/list/reply/", p, referer, false);
+            o = json(r);
+        }
+        if (o == null || o.optInt("status_code", -1) != 0) {
+            throw new IOException("回复加载失败");
+        }
+        long next = o.optLong("cursor", 0L);
+        boolean more = (o.optInt("has_more", 0) == 1 || o.optBoolean("has_more", false)) && next > cursor;
+        long total = Math.max(0L, o.optLong("total", 0L));
+        CommentPage page = new CommentPage(next, more, total);
+        JSONArray arr = o.optJSONArray("comments");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                CommentItem item = CommentItem.from(arr.optJSONObject(i), authorUid, authorSecUid);
+                if (item != null) page.items.add(item);
+            }
+        }
+        return page;
+    }
+
+    public List<String> comments(String awemeId, int count) {
+        List<String> out = new ArrayList<>();
+        if (awemeId == null || awemeId.isEmpty()) return out;
+        try {
+            Map<String, String> p = base();
+            p.put("aweme_id", awemeId);
+            p.put("cursor", "0");
+            p.put("count", String.valueOf(Math.max(10, Math.min(50, count))));
+            p.put("item_type", "0");
+            p.put("insert_ids", "");
+            p.put("whale_cut_token", "");
+            p.put("cut_version", "1");
+            p.put("msToken", cookies.get("msToken"));
+            JSONObject o = json(getJson(HOST, "/aweme/v1/web/comment/list/", p, HOST + "/video/" + awemeId, false));
+            if (o != null) {
+                JSONArray arr = o.optJSONArray("comments");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject c = arr.optJSONObject(i);
+                        if (c == null) continue;
+                        String text = c.optString("text", "");
+                        if (!text.isEmpty()) out.add(text);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    /** Fallback: public iesdouyin share page, no signature required. */
+    private Aweme resolveSharePage(String awemeId) {
+        try {
+            Map<String, String> h = Http.map("User-Agent", MOBILE_UA,
+                    "Accept", "text/html,application/xhtml+xml", "Referer", HOST + "/");
+            Http.Resp r = Http.get("https://www.iesdouyin.com/share/video/" + awemeId + "/", h, null);
+            if (r.text == null) return null;
+            Matcher m = SHARE_PAGE_DATA.matcher(r.text);
+            if (!m.find()) return null;
+            JSONObject root = new JSONObject(m.group(1));
+            JSONObject item = findItem(root.optJSONObject("loaderData"), awemeId);
+            if (item == null) return null;
+            Aweme a = Aweme.from(item);
+            return a != null && a.playable() && !a.images ? a : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private JSONObject findItem(Object node, String awemeId) {
+        if (node instanceof JSONObject) {
+            JSONObject o = (JSONObject) node;
+            if (awemeId.equals(Aweme.optId(o, "aweme_id")) && o.optJSONObject("video") != null) {
+                return o;
+            }
+            java.util.Iterator<String> it = o.keys();
+            while (it.hasNext()) {
+                JSONObject r = findItem(o.opt(it.next()), awemeId);
+                if (r != null) return r;
+            }
+        } else if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject r = findItem(arr.opt(i), awemeId);
+                if (r != null) return r;
+            }
+        }
+        return null;
+    }
+
+    private Map<String, String> minimalWebParams(boolean includeWebId) {
+        Map<String, String> p = new LinkedHashMap<>();
+        p.put("device_platform", "webapp");
+        p.put("aid", "6383");
+        p.put("channel", "channel_pc_web");
+        p.put("version_code", "170400");
+        p.put("version_name", "17.4.0");
+        if (includeWebId) {
+            String webid = cookies.get("webid");
+            if (webid != null && !webid.isEmpty()) p.put("webid", webid);
+        }
+        String uifid = cookies.get("UIFID");
+        if (uifid == null || uifid.isEmpty()) uifid = cookies.get("UIFID_TEMP");
+        if (uifid != null && !uifid.isEmpty()) p.put("uifid", uifid);
+        return p;
+    }
+
+    private String ensureVerifyFp() {
+        String svid = cookies.get("s_v_web_id");
+        if (svid == null || svid.isEmpty()) {
+            svid = verifyFp();
+            cookies.put("s_v_web_id", svid);
+        }
+        return svid;
+    }
+
+    private Http.Resp postSignedForm(String path, Map<String, String> p, String form, String referer)
+            throws IOException {
+        return postSignedForm(path, p, form, referer, true);
+    }
+
+    private Http.Resp postSignedForm(String path, Map<String, String> p, String form, String referer,
+                                     boolean includeClientData) throws IOException {
+        String qs = Http.query(p);
+        String url = HOST + path + "?" + qs + "&a_bogus=" + Http.enc(Abogus.sign(qs));
+        Map<String, String> h = headers(referer, true);
+        String uifid = cookies.get("UIFID");
+        if (uifid == null || uifid.isEmpty()) uifid = cookies.get("UIFID_TEMP");
+        if (uifid != null && !uifid.isEmpty()) h.put("uifid", uifid);
+        if (includeClientData) {
+            try {
+                h.putAll(ticketGuard.headers(path));
+            } catch (Exception e) {
+                android.util.Log.d("dytv-actions", "ticketGuard.headers fallback: " + e);
+                h.putAll(ticketGuard.publicHeaders());
+            }
+        } else {
+            h.putAll(ticketGuard.publicHeaders());
+        }
+        if (sessionDtrait == null) sessionDtrait = Dtrait.build();
+        h.put("x-tt-session-dtrait", sessionDtrait);
+        String csrf = webCsrf(referer);
+        if (!csrf.isEmpty()) h.put("x-secsdk-csrf-token", csrf);
+        h.put("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+        Http.Resp r = Http.postFormNoRedirect(url, h, form, cookies);
+        captureResponseMeta(r);
+        return r;
+    }
+
+    public String lastLikeError() { return lastLikeError; }
+    public boolean lastLikeAuthError() { return lastLikeAuthError; }
+
+    public boolean like(String awemeId, boolean like) {
+        lastLikeError = "";
+        lastLikeAuthError = false;
+        if (!loggedIn()) {
+            lastLikeAuthError = true;
+            lastLikeError = "请先扫码登录";
+            return false;
+        }
+        if (awemeId == null || !awemeId.matches("[0-9]{6,22}")) return false;
+        try {
+            boolean ok = like ? commitDigg(awemeId, true, 2)
+                    : (cancelDiggMulti(awemeId) || commitDigg(awemeId, false, 2));
+            if (ok) {
+                lastLikeError = "";
+                lastLikeAuthError = false;
+                likedInSession.put(awemeId, like);
+                likeRevision.incrementAndGet();
+            }
+            return ok;
+        } catch (Exception e) {
+            android.util.Log.d("dytv-actions", (like ? "like" : "unlike") + " error " + e);
+            lastLikeError = e.getMessage() == null ? "网络异常" : e.getMessage();
+            return false;
+        }
+    }
+
+    private boolean commitDigg(String awemeId, boolean like, int retriesLeft) throws IOException {
+        Map<String, String> p = base();
+        String svid = ensureVerifyFp();
+        p.put("verifyFp", svid);
+        p.put("fp", svid);
+        p.put("msToken", cookies.get("msToken"));
+        String form = Http.query(Http.map("aweme_id", awemeId, "item_type", "0", "type", like ? "1" : "0"));
+        Http.Resp r = postSignedForm("/aweme/v1/web/commit/item/digg/", p, form,
+                HOST + "/?recommend=1", true);
+        JSONObject o = json(r);
+        int code = o == null ? -1 : o.optInt("status_code", -1);
+        boolean ok = o != null && code == 0;
+        String bdt = r.header("X-Vc-Bdturing-Parameters");
+        String tgRes = r.header("Bd-Ticket-Guard-Result");
+        String tgKey = r.header("Bd-Ticket-Guard-Key-Sign-Result");
+        android.util.Log.d("dytv-actions", (like ? "like" : "unlike-commit")
+                + " HTTP " + r.status + ", code=" + code
+                + ", bdt=" + (bdt != null) + ", tg=" + tgRes + "/" + tgKey
+                + ", body=" + (r.text == null ? "null" : r.text.substring(0, Math.min(200, r.text.length()))));
+        if (!ok && retriesLeft > 0 && bdt != null) {
+            // bdturing 滑块拦截会绑定旧 s_v_web_id；轮换并短暂停顿后重试即可自动恢复点赞。
+            cookies.put("s_v_web_id", verifyFp());
+            try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+            return commitDigg(awemeId, like, retriesLeft - 1);
+        }
+        if (!ok && retriesLeft > 0 && code == 8) {
+            bootstrap(true);
+            return commitDigg(awemeId, like, retriesLeft - 1);
+        }
+        if (!ok) {
+            if (code == 8) {
+                lastLikeAuthError = true;
+                lastLikeError = "登录会话已失效，请重新扫码";
+            } else if (bdt != null) {
+                lastLikeError = "触发安全验证，请稍后再试";
+            } else if (r.status == 403 || "1104".equals(tgRes)) {
+                lastLikeError = "请求签名校验未通过（" + r.status + "）";
+            } else if (o != null && !o.optString("status_msg").isEmpty()) {
+                lastLikeError = o.optString("status_msg");
+            }
+        }
+        return ok;
+    }
+
+    private boolean cancelDiggMulti(String awemeId) throws IOException {
+        Map<String, String> p = minimalWebParams(true);
+        String svid = ensureVerifyFp();
+        p.put("verifyFp", svid);
+        p.put("fp", svid);
+        p.put("msToken", cookies.get("msToken"));
+        String itemTypeMap = "{\"" + awemeId + "\":0}";
+        String form = Http.query(Http.map("aweme_ids", awemeId, "item_type_map", itemTypeMap));
+        Http.Resp r = postSignedForm("/aweme/v1/web/cancel/item/digg/multi/", p, form,
+                HOST + "/user/self?showTab=like", true);
+        JSONObject o = json(r);
+        int code = o == null ? -1 : o.optInt("status_code", -1);
+        boolean ok = o != null && code == 0;
+        String tgRes = r.header("Bd-Ticket-Guard-Result");
+        android.util.Log.d("dytv-actions", "unlike-multi HTTP " + r.status
+                + ", code=" + code + ", tg=" + tgRes
+                + ", body=" + (r.text == null ? "null" : r.text.substring(0, Math.min(200, r.text.length()))));
+        if (!ok && code == 8) {
+            lastLikeAuthError = true;
+            lastLikeError = "登录会话已失效，请重新扫码";
+        }
+        return ok;
+    }
+
+    public long likeRevision() { return likeRevision.get(); }
+
+    public long collectRevision() { return collectRevision.get(); }
+
+    public String lastCollectError() { return lastCollectError; }
+
+    public boolean lastCollectAuthError() { return lastCollectAuthError; }
+
+    public boolean collect(String awemeId, boolean collect) {
+        lastCollectError = "";
+        lastCollectAuthError = false;
+        if (!loggedIn()) {
+            lastCollectAuthError = true;
+            lastCollectError = "请先扫码登录";
+            return false;
+        }
+        if (awemeId == null || !awemeId.matches("[0-9]{6,22}")) return false;
+        try {
+            boolean ok = commitCollect(awemeId, collect, 2);
+            if (ok) {
+                lastCollectError = "";
+                lastCollectAuthError = false;
+                collectedInSession.put(awemeId, collect);
+                collectRevision.incrementAndGet();
+            }
+            return ok;
+        } catch (Exception e) {
+            android.util.Log.d("dytv-actions", (collect ? "collect" : "uncollect") + " error " + e);
+            lastCollectError = e.getMessage() == null ? "网络异常" : e.getMessage();
+            return false;
+        }
+    }
+
+    private boolean commitCollect(String awemeId, boolean collect, int retriesLeft) throws IOException {
+        Map<String, String> p = base();
+        String svid = ensureVerifyFp();
+        p.put("verifyFp", svid);
+        p.put("fp", svid);
+        p.put("msToken", cookies.get("msToken"));
+        String form = Http.query(Http.map(
+                "action", collect ? "1" : "0",
+                "aweme_id", awemeId,
+                "aweme_type", "0"));
+        Http.Resp r = postSignedForm("/aweme/v1/web/aweme/collect/", p, form,
+                HOST + "/?recommend=1", true);
+        JSONObject o = json(r);
+        int code = o == null ? -1 : o.optInt("status_code", -1);
+        boolean ok = o != null && code == 0;
+        String bdt = r.header("X-Vc-Bdturing-Parameters");
+        String tgRes = r.header("Bd-Ticket-Guard-Result");
+        android.util.Log.d("dytv-actions", (collect ? "collect" : "uncollect")
+                + " HTTP " + r.status + ", code=" + code + ", bdt=" + (bdt != null)
+                + ", tg=" + tgRes
+                + ", body=" + (r.text == null ? "null" : r.text.substring(0, Math.min(200, r.text.length()))));
+        if (!ok && retriesLeft > 0 && bdt != null) {
+            cookies.put("s_v_web_id", verifyFp());
+            try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+            return commitCollect(awemeId, collect, retriesLeft - 1);
+        }
+        if (!ok && retriesLeft > 0 && code == 8) {
+            bootstrap(true);
+            return commitCollect(awemeId, collect, retriesLeft - 1);
+        }
+        if (!ok) {
+            if (code == 8) {
+                lastCollectAuthError = true;
+                lastCollectError = "登录会话已失效，请重新扫码";
+            } else if (bdt != null) {
+                lastCollectError = "触发安全验证，请稍后再试";
+            } else if (r.status == 403 || "1104".equals(tgRes)) {
+                lastCollectError = "请求签名校验未通过（" + r.status + "）";
+            } else if (o != null && !o.optString("status_msg").isEmpty()) {
+                lastCollectError = o.optString("status_msg");
+            }
+        }
+        return ok;
+    }
+
+    public void applyKnownLike(Aweme item) {
+        applyKnownInteractions(item);
+    }
+
+    public void applyKnownInteractions(Aweme item) {
+        if (item == null || item.id == null) return;
+        Boolean liked = likedInSession.get(item.id);
+        if (liked != null) {
+            boolean wasLiked = item.userDigged == 1;
+            item.userDigged = liked ? 1 : 0;
+            if (wasLiked != liked) {
+                item.diggCount = Math.max(0L, item.diggCount + (liked ? 1L : -1L));
+            }
+        }
+        Boolean collected = collectedInSession.get(item.id);
+        if (collected != null) {
+            boolean wasCollected = item.userCollected == 1;
+            item.userCollected = collected ? 1 : 0;
+            if (wasCollected != collected) {
+                item.collectCount = Math.max(0L, item.collectCount + (collected ? 1L : -1L));
+            }
+        }
+    }
+
+    public String lastFollowError() { return lastFollowError; }
+    public boolean lastFollowAuthError() { return lastFollowAuthError; }
+    public long followRevision() { return followRevision.get(); }
+
+    public boolean isFollowed(String secUid, boolean fallback) {
+        if (secUid != null && !secUid.isEmpty()) {
+            Boolean cached = followedInSession.get(secUid);
+            if (cached != null) return cached;
+        }
+        return fallback;
+    }
+
+    public boolean follow(String secUid, String uid, boolean follow) {
+        lastFollowError = "";
+        lastFollowAuthError = false;
+        if (!loggedIn()) {
+            lastFollowAuthError = true;
+            lastFollowError = "请先扫码登录";
+            return false;
+        }
+        String cleanSec = secUid == null ? "" : secUid.trim();
+        String cleanUid = uid == null ? "" : uid.trim();
+        if (cleanSec.isEmpty() && cleanUid.isEmpty()) {
+            lastFollowError = "缺少作者标识";
+            return false;
+        }
+        try {
+            boolean ok = commitFollow(cleanSec, cleanUid, follow, 2);
+            if (ok) {
+                lastFollowError = "";
+                lastFollowAuthError = false;
+                if (!cleanSec.isEmpty()) followedInSession.put(cleanSec, follow);
+                followRevision.incrementAndGet();
+            }
+            return ok;
+        } catch (Exception e) {
+            android.util.Log.d("dytv-actions", (follow ? "follow" : "unfollow") + " error " + e);
+            lastFollowError = e.getMessage() == null ? "网络异常" : e.getMessage();
+            return false;
+        }
+    }
+
+    private boolean commitFollow(String secUid, String uid, boolean follow, int retriesLeft) throws IOException {
+        Map<String, String> p = base();
+        String svid = ensureVerifyFp();
+        p.put("verifyFp", svid);
+        p.put("fp", svid);
+        p.put("msToken", cookies.get("msToken"));
+        Map<String, String> bodyMap = new LinkedHashMap<>();
+        if (!uid.isEmpty()) bodyMap.put("user_id", uid);
+        if (!secUid.isEmpty()) bodyMap.put("sec_user_id", secUid);
+        bodyMap.put("type", follow ? "1" : "0");
+        bodyMap.put("from", "19");
+        bodyMap.put("from_pre", "0");
+        bodyMap.put("channel_id", "0");
+        String referer = !secUid.isEmpty() ? HOST + "/user/" + Http.enc(secUid) : HOST + "/?recommend=1";
+        Http.Resp r = postSignedForm("/aweme/v1/web/commit/follow/user/", p, Http.query(bodyMap), referer, true);
+        JSONObject o = json(r);
+        int code = o == null ? -1 : o.optInt("status_code", -1);
+        boolean ok = o != null && code == 0;
+        String bdt = r.header("X-Vc-Bdturing-Parameters");
+        String tgRes = r.header("Bd-Ticket-Guard-Result");
+        String tgKey = r.header("Bd-Ticket-Guard-Key-Sign-Result");
+        android.util.Log.d("dytv-actions", (follow ? "follow" : "unfollow")
+                + " HTTP " + r.status + ", code=" + code
+                + ", bdt=" + (bdt != null) + ", tg=" + tgRes + "/" + tgKey
+                + ", hasTicket=" + ticketGuard.hasTicket()
+                + ", body=" + (r.text == null ? "null" : r.text.substring(0, Math.min(200, r.text.length()))));
+        if (!ok && r.status == 403) {
+            Map<String, String> p2 = base();
+            p2.putAll(bodyMap);
+            p2.put("verifyFp", svid);
+            p2.put("fp", svid);
+            p2.put("msToken", cookies.get("msToken"));
+            Http.Resp r2 = postSignedForm("/aweme/v1/web/commit/follow/user/", p2, "", referer, true);
+            JSONObject o2 = json(r2);
+            int code2 = o2 == null ? -1 : o2.optInt("status_code", -1);
+            boolean ok2 = o2 != null && code2 == 0;
+            String bdt2 = r2.header("X-Vc-Bdturing-Parameters");
+            String tgRes2 = r2.header("Bd-Ticket-Guard-Result");
+            String tgKey2 = r2.header("Bd-Ticket-Guard-Key-Sign-Result");
+            android.util.Log.d("dytv-actions", (follow ? "follow-qs" : "unfollow-qs")
+                    + " HTTP " + r2.status + ", code=" + code2
+                    + ", bdt=" + (bdt2 != null) + ", tg=" + tgRes2 + "/" + tgKey2
+                    + ", hasTicket=" + ticketGuard.hasTicket()
+                    + ", body=" + (r2.text == null ? "null" : r2.text.substring(0, Math.min(200, r2.text.length()))));
+            if (ok2 || r2.status != 403) {
+                r = r2;
+                o = o2;
+                code = code2;
+                ok = ok2;
+                bdt = bdt2;
+                tgRes = tgRes2;
+            }
+        }
+        if (!ok && retriesLeft > 0 && bdt != null) {
+            cookies.put("s_v_web_id", verifyFp());
+            try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+            return commitFollow(secUid, uid, follow, retriesLeft - 1);
+        }
+        if (!ok && retriesLeft > 0 && code == 8) {
+            bootstrap(true);
+            return commitFollow(secUid, uid, follow, retriesLeft - 1);
+        }
+        if (!ok) {
+            if (code == 8) {
+                lastFollowAuthError = true;
+                lastFollowError = "登录会话已失效，请重新扫码";
+            } else if (bdt != null) {
+                lastFollowError = "触发安全验证，请稍后再试";
+            } else if ((r.status == 403 || "1104".equals(tgRes)) && !ticketGuard.hasTicket()) {
+                lastFollowAuthError = true;
+                lastFollowError = "当前登录凭证不完整，请到「我的」重新扫码登录";
+            } else if (r.status == 403 || "1104".equals(tgRes)) {
+                lastFollowError = "请求签名校验未通过（" + r.status + "）";
+            } else if (o != null && !o.optString("status_msg").isEmpty()) {
+                lastFollowError = o.optString("status_msg");
+            } else {
+                lastFollowError = "操作失败（" + code + "）";
+            }
+        }
+        return ok;
+    }
+
+    /** 关注页视频流：已关注创作者发布的视频（分页），不可用时回退朋友流。 */
+    public FamiliarPage followFeedPage(long cursor) throws IOException {
+        if (!loggedIn()) throw new IOException("请先扫码登录");
+        Map<String, String> p = base();
+        p.put("cursor", String.valueOf(cursor));
+        p.put("level", "1");
+        p.put("count", "20");
+        p.put("pull_type", cursor == 0 ? "1" : "2");
+        p.put("refresh_type", cursor == 0 ? "1" : "0");
+        p.put("feed_style", "0");
+        p.put("filter_warn", "0");
+        String svid = ensureVerifyFp();
+        p.put("verifyFp", svid);
+        p.put("fp", svid);
+        p.put("msToken", cookies.get("msToken"));
+        try {
+            Http.Resp r = getAuthedJson(HOST, "/aweme/v1/web/follow/feed/", p, HOST + "/follow");
+            JSONObject o = json(r);
+            int sc = o == null ? -1 : o.optInt("status_code", -1);
+            if (o != null && sc == 0) {
+                FamiliarPage page = new FamiliarPage();
+                JSONArray arr = o.optJSONArray("data");
+                if (arr == null || arr.length() == 0) arr = o.optJSONArray("aweme_list");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject row = arr.optJSONObject(i);
+                        if (row == null) continue;
+                        JSONObject aw = row.optJSONObject("aweme");
+                        if (aw == null) aw = row;
+                        Aweme a = Aweme.from(aw);
+                        if (a != null && !a.id.isEmpty() && !a.images) {
+                            a.authorFollowStatus = 1;
+                            page.items.add(a);
+                        }
+                    }
+                }
+                long next = o.optLong("cursor", 0L);
+                if (next <= 0L) next = o.optLong("max_cursor", 0L);
+                if (next <= 0L) next = o.optLong("min_time", 0L);
+                page.nextCursor = next > 0L ? next : cursor;
+                boolean moreFlag = o.optInt("has_more", 0) == 1 || o.optBoolean("has_more");
+                page.hasMore = moreFlag && !page.items.isEmpty() && (next > 0L && next != cursor);
+                Diag.i("follow-feed", "cursor=" + cursor + " items=" + page.items.size()
+                        + " next=" + page.nextCursor + " hasMore=" + page.hasMore);
+                if (!page.items.isEmpty() || cursor > 0) return page;
+            } else {
+                Diag.w("follow-feed", "http=" + r.status + " sc=" + sc);
+            }
+        } catch (Exception e) {
+            Diag.w("follow-feed", "err=" + e.getMessage());
+        }
+        return familiarPage(20, cursor);
+    }
+
+
+    private String webCsrf(String referer) {
+        int curSession = loginSessionVersion();
+        long now = System.currentTimeMillis();
+        String cached = cachedCsrfToken;
+        if (!cached.isEmpty() && cachedCsrfSession == curSession && now - cachedCsrfAt < 10 * 60 * 1000L) {
+            return cached;
+        }
+        try {
+            Http.Resp response = Http.request("HEAD", HOST + "/service/2/abtest_config/",
+                    Http.map("Referer", referer, "x-secsdk-csrf-request", "1", "x-secsdk-csrf-version", "1.2.22"),
+                    (String) null, cookies, false, false);
+            String raw = response.header("X-Ware-Csrf-Token");
+            if (raw != null) {
+                String[] parts = raw.split(",", -1);
+                if (parts.length > 1) {
+                    String token = parts[1].trim();
+                    if (!token.isEmpty()) {
+                        cachedCsrfToken = token;
+                        cachedCsrfAt = now;
+                        cachedCsrfSession = curSession;
+                        return token;
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        return "";
+    }
+
+    public String selfSecUid() {
+        JSONObject u = selfUser();
+        if (u == null) return null;
+        String sec = u.optString("sec_uid", "");
+        return sec.isEmpty() ? null : sec;
+    }
+
+    public AwemePage likedPage(String secUid, long maxCursor) throws IOException {
+        // 喜欢列表需要 base() 浏览器参数 + uifid + verifyFp/fp（不能带 webid）且始终保留 x-tt-argus=1。
+        Map<String, String> p = base();
+        p.put("sec_user_id", secUid);
+        p.put("max_cursor", String.valueOf(maxCursor));
+        p.put("min_cursor", "0");
+        p.put("count", "18");
+        p.put("msToken", cookies.get("msToken"));
+        String svid = ensureVerifyFp();
+        p.put("verifyFp", svid);
+        p.put("fp", svid);
+        p.remove("webid");
+        String path = "/aweme/v1/web/aweme/favorite/";
+        String referer = HOST + "/user/" + Http.enc(secUid) + "?showTab=like";
+        Http.Resp response = getJson(HOST, path, p, referer, true);
+        JSONObject o = json(response);
+        int[] waits = {500, 800, 1200, 1500};
+        for (int attempt = 0; attempt < waits.length && o == null && response.status == 200; attempt++) {
+            // Douyin /aweme/favorite/ 对短时连续请求容易返回 200 空响应(bdt)；保持原 s_v_web_id 退避重试。
+            android.os.SystemClock.sleep(waits[attempt]);
+            if (attempt % 2 == 0) {
+                p.put("msToken", "");
+            } else {
+                String tok = cookies.get("msToken");
+                p.put("msToken", tok == null ? "" : tok);
+            }
+            response = getJson(HOST, path, p, referer, true);
+            o = json(response);
+        }
+        int status = o == null ? -1 : o.optInt("status_code", -1);
+        if (status != 0) {
+            android.util.Log.d("dytv-actions", "Liked list HTTP " + response.status + ", status=" + status
+                    + ", bdt=" + (response.header("X-Vc-Bdturing-Parameters") != null)
+                    + ", body=" + (response.text == null ? "null"
+                    : response.text.substring(0, Math.min(200, response.text.length()))));
+            throw new IOException("喜欢列表加载失败");
+        }
+        return new AwemePage(o, "max_cursor", true);
+    }
+
+    public List<Aweme> collections(int count) throws IOException {
+        return collectionPage(count, 0).items;
+    }
+
+    public AwemePage collectionPage(int count, long cursor) throws IOException {
+        Map<String, String> p = base();
+        p.put("count", String.valueOf(count));
+        p.put("cursor", String.valueOf(cursor));
+        p.put("publish_video_strategy_type", "2");
+        p.put("msToken", cookies.get("msToken"));
+        String qs = Http.query(p);
+        String url = HOST + "/aweme/v1/web/aweme/listcollection/?" + qs
+                + "&a_bogus=" + Http.enc(Abogus.signForm(qs, "{}"));
+        Map<String, String> h = headers(HOST + "/user/self", true);
+        h.put("Content-Type", "application/json");
+        Http.Resp r = Http.postForm(url, h, "{}", cookies);
+        JSONObject o = json(r);
+        return new AwemePage(o, "cursor", false, true);
+    }
+
+    public static final class AwemePage {
+        public final List<Aweme> items = new ArrayList<>();
+        public final long nextCursor;
+        public final boolean hasMore;
+
+        private AwemePage(JSONObject response, String cursorField, boolean liked) throws IOException {
+            this(response, cursorField, liked, false);
+        }
+
+        private AwemePage(JSONObject response, String cursorField, boolean liked, boolean collected) throws IOException {
+            if (response == null || response.optInt("status_code", 0) != 0) {
+                throw new IOException("抖音未返回作品列表");
+            }
+            nextCursor = response.optLong(cursorField);
+            hasMore = response.optBoolean("has_more") || response.optInt("has_more") == 1;
+            for (Aweme item : Aweme.list(response.optJSONArray("aweme_list"))) {
+                if (item.images) continue;
+                if (liked) item.userDigged = 1;
+                if (collected) item.userCollected = 1;
+                items.add(item);
+            }
+        }
+    }
+
+    /** 抖音好友（互关 + 最近私信），按最近互动排序。 */
+    public List<Friend> contacts() throws IOException {
+        Map<String, String> p = base();
+        p.put("count", "50");
+        p.put("source", "coldup");
+        p.put("max_time", "0");
+        p.put("min_time", "0");
+        p.put("need_remove_share_panel", "true");
+        p.put("need_sorted_info", "true");
+        p.put("with_fstatus", "1");
+        p.put("msToken", cookies.get("msToken"));
+        JSONObject o = json(getJson(HOST, "/aweme/v1/web/im/spotlight/relation/", p, HOST + "/", false));
+        List<Friend> out = new ArrayList<>();
+        if (o == null) return out;
+        Map<String, Long> recent = new HashMap<>();
+        JSONArray shares = o.optJSONArray("single_recent_share_users");
+        if (shares != null) {
+            for (int i = 0; i < shares.length(); i++) {
+                JSONObject s = shares.optJSONObject(i);
+                if (s == null) continue;
+                recent.put(s.optString("uid", ""), s.optLong("timestamp"));
+            }
+        }
+        JSONArray arr = o.optJSONArray("followings");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject u = arr.optJSONObject(i);
+                if (u == null) continue;
+                Friend f = new Friend();
+                f.id = u.optString("uid", "");
+                f.name = u.optString("nickname", "");
+                f.secUid = u.optString("sec_uid", "");
+                f.uniqueId = u.optString("unique_id", "");
+                f.avatar = Aweme.firstUrl(u.optJSONObject("avatar_small"));
+                if (f.avatar.isEmpty()) f.avatar = Aweme.firstUrl(u.optJSONObject("avatar_thumb"));
+                Long t = recent.get(f.id);
+                if (t != null) f.lastActive = t;
+                if (f.id.isEmpty()) f.id = f.secUid.isEmpty() ? f.name : f.secUid;
+                if (!f.name.isEmpty()) out.add(f);
+            }
+        }
+        Collections.sort(out, (a, b) -> Long.compare(b.lastActive, a.lastActive));
+        return out;
+    }
+
+    /** 朋友页信息流：好友发布 / 分享的视频（分页）。 */
+    public FamiliarPage familiarPage(int count, long cursor) throws IOException {
+        Map<String, String> p = base();
+        p.put("count", String.valueOf(count));
+        p.put("cursor", String.valueOf(cursor));
+        p.put("msToken", cookies.get("msToken"));
+        JSONObject o = json(getJson(HOST, "/aweme/v1/web/familiar/feed/", p, HOST + "/", true));
+        FamiliarPage page = new FamiliarPage();
+        if (o == null || o.optInt("status_code", 0) != 0) {
+            throw new IOException("朋友分享加载失败");
+        }
+        JSONArray arr = o.optJSONArray("data");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item == null) continue;
+                Aweme a = Aweme.from(item.optJSONObject("aweme"));
+                if (a != null && !a.id.isEmpty() && !a.images) page.items.add(a);
+            }
+        }
+        page.nextCursor = o.optLong("cursor");
+        page.hasMore = !page.items.isEmpty();
+        return page;
+    }
+
+    public static final class FamiliarPage {
+        public final List<Aweme> items = new ArrayList<>();
+        public long nextCursor;
+        public boolean hasMore;
+    }
+
+    /** 朋友页信息流：好友发布 / 分享的视频。 */
+    public List<Aweme> familiarFeed(int count) throws IOException {
+        Map<String, String> p = base();
+        p.put("count", String.valueOf(count));
+        p.put("cursor", "0");
+        p.put("msToken", cookies.get("msToken"));
+        JSONObject o = json(getJson(HOST, "/aweme/v1/web/familiar/feed/", p, HOST + "/", true));
+        List<Aweme> out = new ArrayList<>();
+        if (o == null) return out;
+        JSONArray arr = o.optJSONArray("data");
+        if (arr == null) return out;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject item = arr.optJSONObject(i);
+            if (item == null) continue;
+            Aweme a = Aweme.from(item.optJSONObject("aweme"));
+            if (a != null && !a.id.isEmpty() && !a.images) out.add(a);
+        }
+        return out;
+    }
+
+    private JSONObject fetchHistoryPage(long cursor) throws IOException {
+        Map<String, String> p = base();
+        p.put("max_cursor", String.valueOf(Math.max(0L, cursor)));
+        p.put("count", "20");
+        p.put("directory", "0");
+        p.put("category", "0");
+        p.put("status", "-1");
+        String svid = ensureVerifyFp();
+        p.put("verifyFp", svid);
+        p.put("fp", svid);
+        p.put("msToken", cookies.get("msToken"));
+        String path = "/aweme/v1/web/history/read/";
+        String referer = HOST + "/user/self?from_tab_name=main&showTab=record";
+        Http.Resp r = getAuthedJson(HOST, path, p, referer);
+        JSONObject o = json(r);
+        if (o == null || o.optInt("status_code", -1) != 0) {
+            r = getJson(HOST, path, p, referer, true);
+            JSONObject fallback = json(r);
+            if (fallback != null) o = fallback;
+        }
+        return o;
+    }
+
+    public AwemePage historyPage(long cursor) throws IOException {
+        return new AwemePage(fetchHistoryPage(cursor), "max_cursor", false);
+    }
+
+    public List<Aweme> history() throws IOException {
+        JSONObject o = fetchHistoryPage(0L);
+        List<Aweme> out = new ArrayList<>();
+        if (o != null) {
+            for (Aweme a : Aweme.list(o.optJSONArray("aweme_list"))) {
+                if (!a.images) out.add(a);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 连续分页拉取云端观看历史中的 aweme_id（用于跨端手机/平板/电视去重同步）。
+     * 按旧->新顺序返回 LinkedHashSet，写入 LRU 去重表时最新看过的排在队尾最不易被淘汰。
+     */
+    public java.util.LinkedHashSet<String> historyIds(int maxPages) {
+        List<String> newestFirst = new ArrayList<>();
+        long cursor = 0L;
+        int pages = Math.max(1, Math.min(18, maxPages));
+        for (int page = 0; page < pages; page++) {
+            try {
+                if (page >= 3) {
+                    android.os.SystemClock.sleep(110L);
+                }
+                JSONObject o = fetchHistoryPage(cursor);
+                int code = o == null ? -1 : o.optInt("status_code", -1);
+                if (o == null || code != 0) {
+                    Diag.w("feed", "history/read page=" + page + " status_code=" + code);
+                    break;
+                }
+                int before = newestFirst.size();
+                JSONArray arr = o.optJSONArray("aweme_list");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject item = arr.optJSONObject(i);
+                        if (item == null) continue;
+                        String id = Aweme.optId(item, "aweme_id");
+                        if (!id.isEmpty()) newestFirst.add(id);
+                    }
+                }
+                JSONObject dateMap = o.optJSONObject("aweme_date");
+                if (dateMap != null) {
+                    java.util.Iterator<String> keys = dateMap.keys();
+                    while (keys.hasNext()) {
+                        String id = keys.next();
+                        if (id != null && id.matches("[0-9]{6,22}") && !newestFirst.contains(id)) {
+                            newestFirst.add(id);
+                        }
+                    }
+                }
+                if (newestFirst.size() == before) break;
+                boolean more = o.optInt("has_more", 0) == 1 || o.optBoolean("has_more", false);
+                long next = o.optLong("max_cursor", 0L);
+                if (!more || next <= 0L || next == cursor) break;
+                cursor = next;
+            } catch (Exception e) {
+                Diag.w("feed", "history/read page=" + page + " err=" + e.getClass().getSimpleName());
+                break;
+            }
+        }
+        java.util.LinkedHashSet<String> oldestFirst = new java.util.LinkedHashSet<>();
+        for (int i = newestFirst.size() - 1; i >= 0; i--) {
+            oldestFirst.add(newestFirst.get(i));
+        }
+        return oldestFirst;
+    }
+
+    public void writeHistory(Aweme a, long progressMs) {
+        reportWatch(a, progressMs, null, false);
+    }
+
+    public void reportWatch(Aweme a, long progressMs, String prevAwemeId, boolean prevSeen) {
+        if (a == null || a.id == null || !a.id.matches("[0-9]{6,22}")) return;
+        rememberRecentGid(a.id);
+        try {
+            final int session;
+            synchronized (watchReportLock) {
+                session = loginSessionVersion();
+                if (session == 0 || watchReportDisabled || !reportedWatchIds.add(a.id)) return;
+            }
+            Map<String, String> p = base();
+            String fp = ensureVerifyFp();
+            p.put("verifyFp", fp);
+            p.put("fp", fp);
+            p.put("msToken", cookies.get("msToken"));
+
+            String authorId = a.authorUid;
+            if (authorId == null || authorId.isEmpty()) authorId = a.authorSecUid;
+            Map<String, String> history = Http.map("aweme_id", a.id, "item_id", a.id,
+                    "author_id", authorId == null ? "" : authorId,
+                    "play_progress", Math.max(0, progressMs), "duration", Math.max(0, a.durationMs));
+            if (prevAwemeId != null && !prevAwemeId.isEmpty()) {
+                history.put("pre_item_id", prevAwemeId);
+                history.put("pre_item_seen", String.valueOf(prevSeen));
+            }
+            String result = "history=" + postWatchForm("/aweme/v1/web/history/write/", p, history,
+                    HOST + "/video/" + a.id, session);
+            // 只上报观看历史；/aweme/v1/web/aweme/stats/ 属于播放埋点，按条上报很容易被判定异常，
+            // 对功能又没有收益，这里不再发送，降低整机风控概率。
+            Diag.i("watch", "id=" + a.id + " " + result);
+        } catch (Exception e) {
+            Diag.i("watch", "id=" + a.id + " error=" + e.getClass().getSimpleName());
+        }
+    }
+
+    private String postWatchForm(String path, Map<String, String> query, Map<String, String> form,
+                                 String referer, int session) {
+        if (loginSessionVersion() != session || watchReportDisabled) return "skipped";
+        try {
+            Http.Resp response = postSignedForm(path, query, Http.query(form), referer);
+            JSONObject body = json(response);
+            int code = body == null ? -1 : body.optInt("status_code", -1);
+            boolean blocked = response.header("X-Vc-Bdturing-Parameters") != null;
+            synchronized (watchReportLock) {
+                if (loginSessionVersion() == session && !watchReportDisabled) {
+                    if (blocked) {
+                        watchReportDisabled = true;
+                        Diag.w("watch", "reporting disabled after risk-control response");
+                    } else if (response.status == 403 || code == 8) {
+                        if (watchReportFailures.incrementAndGet() >= 3) {
+                            watchReportDisabled = true;
+                            Diag.w("watch", "reporting disabled after 3 authorization failures");
+                        }
+                    } else if (code == 0) {
+                        watchReportFailures.set(0);
+                    }
+                }
+            }
+            return response.status + "/" + code;
+        } catch (Exception e) {
+            return e.getClass().getSimpleName();
+        }
+    }
+
+    // ---------- QR login ----------
+
+    private static final String PASSPORT_APP_KEY = "163e7ce78d58971a41f5b969996d85c2";
+    private String passportTraceId = hex(4);
+    private String verifyPortrait = java.util.UUID.randomUUID().toString() + ".login";
+    private String sessionDtrait;
+    private volatile boolean msTokenCaptured;
+
+    private void startLoginSession() {
+        synchronized (watchReportLock) {
+            resetWatchReports(watchReportSessionId);
+        }
+        passportTraceId = hex(4);
+        verifyPortrait = java.util.UUID.randomUUID().toString() + ".login";
+        sessionDtrait = Dtrait.build();
+        cookies.put("biz_trace_id", passportTraceId);
+    }
+
+    private enum PassportRequest { STRATEGY, QR, STATUS }
+
+    /** Common parameters for the three steps of a QR login session. */
+    private Map<String, String> passportBase(PassportRequest request) {
+        Map<String, String> p = new LinkedHashMap<>();
+        p.put("passport_jssdk_version", "3.4.13");
+        p.put("passport_jssdk_type", "normal");
+        p.put("is_from_ttaccountsdk", "1");
+        p.put("aid", "6383");
+        p.put("language", "zh");
+        p.put("account_app_language", "zh-CN");
+        p.put("ts", dayTs());
+        if (request == PassportRequest.QR) {
+            p.put("next", HOST);
+            p.put("need_short_url", "true");
+            p.put("need_logo", "false");
+            p.put("is_new_login", "1");
+        }
+        if (request != PassportRequest.STRATEGY) {
+            p.put("is_from_iesaccountsaas", "1");
+            p.put("p_ui", "2.4.15");
+            p.put("p_ca", "4.0.26");
+            p.put("p_ca_real", "1.0.0.1013");
+            String fp = cookies.get("s_v_web_id");
+            if (fp == null || fp.isEmpty()) {
+                fp = verifyFp();
+                cookies.put("s_v_web_id", fp);
+            }
+            p.put("fp", fp);
+            p.put("verifyFp", fp);
+        }
+        p.put("account_sdk_source", "web");
+        // The hex-encoded value participates in sign as well as in the transmitted query.
+        p.put("account_sdk_source_info", x5(dynamicAccountSdkInfo()));
+        p.put("p_js_v", "3.4.13");
+        p.put("p_js_t", "pro");
+        p.put("p_zt", "3.3.34-beta.10");
+        p.put("p_ver", "1.1.4-beta.5");
+        p.put("p_ver_real", "0");
+        // The web client sends request_host already URL-encoded, then encodes it again.
+        p.put("request_host", "https%3A%2F%2Fwww.douyin.com");
+        p.put("p_bd", "1.0.1.19-fix.01");
+        String pTs = String.valueOf(System.currentTimeMillis());
+        p.put("p_ts", pTs);
+        p.put("p_no", pNo(pTs, p.containsKey("p_ca") ? p.get("p_ca") : "0"));
+        p.put("biz_trace_id", passportTraceId);
+        p.put("device_platform", "web_app");
+        return p;
+    }
+
+    private static String pNo(String pTs, String pCa) {
+        String raw = "p_bd=1.0.1.19-fix.01"
+                + "&p_ca=" + pCa
+                + "&p_ts=" + pTs
+                + "&p_ver=1.1.4-beta.5"
+                + "&p_zt=3.3.34-beta.10"
+                + "&passport_jssdk_version=3.4.13";
+        return sha256Hex(raw);
+    }
+
+    private static String dayTs() {
+        java.util.Calendar c = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"));
+        c.set(java.util.Calendar.HOUR_OF_DAY, 0);
+        c.set(java.util.Calendar.MINUTE, 0);
+        c.set(java.util.Calendar.SECOND, 0);
+        c.set(java.util.Calendar.MILLISECOND, 0);
+        c.add(java.util.Calendar.HOUR_OF_DAY, 12);
+        return String.valueOf(c.getTimeInMillis() / 1000L);
+    }
+
+    private static String sha256Hex(String raw) {
+        try {
+            byte[] d = java.security.MessageDigest.getInstance("SHA-256").digest(raw.getBytes("UTF-8"));
+            return toHex(d);
+        } catch (Exception e) {
+            return hex(32);
+        }
+    }
+
+    private static String decodeXor5(String h) {
+        int n = h.length() / 2;
+        byte[] b = new byte[n];
+        for (int i = 0; i < n; i++) {
+            b[i] = (byte) (Integer.parseInt(h.substring(i * 2, i * 2 + 2), 16) ^ 0x05);
+        }
+        try {
+            return new String(b, "UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static byte[] hmacSha256(byte[] key, byte[] data) throws Exception {
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"));
+        return mac.doFinal(data);
+    }
+
+    private static byte[] hkdf(byte[] prk, int length) throws Exception {
+        byte[] out = new byte[length];
+        byte[] block = new byte[0];
+        int offset = 0;
+        int counter = 1;
+        while (offset < length) {
+            byte[] input = new byte[block.length + 1];
+            System.arraycopy(block, 0, input, 0, block.length);
+            input[block.length] = (byte) counter;
+            block = hmacSha256(prk, input);
+            int n = Math.min(block.length, length - offset);
+            System.arraycopy(block, 0, out, offset, n);
+            offset += n;
+            counter++;
+        }
+        return out;
+    }
+
+    /** x-tt-passport-aid-sign: HMAC-SHA256(HKDF(HMAC-SHA256(ts, appKey)), aid&path&ts). */
+    private static String aidSign(String path) {
+        try {
+            String ts = dayTs();
+            byte[] prk = hmacSha256(ts.getBytes("UTF-8"), PASSPORT_APP_KEY.getBytes("UTF-8"));
+            byte[] okm = hkdf(prk, 32);
+            byte[] msg = ("aid=6383&path=" + path + "&ts=" + ts).getBytes("UTF-8");
+            return toHex(hmacSha256(okm, msg));
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String toHex(byte[] data) {
+        StringBuilder sb = new StringBuilder(data.length * 2);
+        for (byte b : data) sb.append(String.format(java.util.Locale.US, "%02x", b & 0xff));
+        return sb.toString();
+    }
+
+    /** enc(s) = hex(utf8(s) XOR 0x05), used for qs and body fields. */
+    private static String x5(String text) {
+        try {
+            byte[] b = text.getBytes("UTF-8");
+            StringBuilder sb = new StringBuilder(b.length * 2);
+            for (byte v : b) sb.append(String.format(java.util.Locale.US, "%02x", (v ^ 0x05) & 0xff));
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** encodeURIComponent-compatible percent encoding (space -> %20). */
+    private static String encComponent(String s) {
+        try {
+            byte[] b = s.getBytes("UTF-8");
+            StringBuilder sb = new StringBuilder(b.length);
+            for (byte v : b) {
+                int c = v & 0xff;
+                boolean plain = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                        || c == '-' || c == '_' || c == '.' || c == '!' || c == '~'
+                        || c == '*' || c == '\'' || c == '(' || c == ')';
+                if (plain) {
+                    sb.append((char) c);
+                } else {
+                    sb.append('%')
+                            .append(Character.toUpperCase(Character.forDigit((c >> 4) & 0xf, 16)))
+                            .append(Character.toUpperCase(Character.forDigit(c & 0xf, 16)));
+                }
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String joinSorted(Map<String, String> map) {
+        List<String> keys = new ArrayList<>(map.keySet());
+        Collections.sort(keys);
+        StringBuilder sb = new StringBuilder();
+        for (String k : keys) {
+            if (sb.length() > 0) sb.append('&');
+            sb.append(k).append('=').append(map.get(k));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Adds sign/qs (and captured msToken) to the params, serialises the query and
+     * appends a_bogus signed over the wire query and form.
+     */
+    private String signedQuery(Map<String, String> params, Map<String, String> body) {
+        List<String> keys = new ArrayList<>(params.keySet());
+        Collections.sort(keys);
+        List<String> first = keys.subList(0, Math.min(10, keys.size()));
+        StringBuilder raw = new StringBuilder();
+        for (String k : first) {
+            if (raw.length() > 0) raw.append('&');
+            raw.append(k).append('=').append(params.get(k));
+        }
+        raw.append('&').append(joinSorted(body)).append("&app_key=").append(PASSPORT_APP_KEY);
+        params.put("sign", sha256Hex(raw.toString()));
+        StringBuilder qs = new StringBuilder();
+        for (String k : first) {
+            if (qs.length() > 0) qs.append(',');
+            qs.append(k);
+        }
+        params.put("qs", x5(qs.toString()));
+        if (msTokenCaptured) {
+            String ms = cookies.get("msToken");
+            if (ms != null && !ms.isEmpty()) params.put("msToken", ms);
+        }
+        StringBuilder query = new StringBuilder();
+        for (Map.Entry<String, String> e : params.entrySet()) {
+            if (query.length() > 0) query.append('&');
+            query.append(e.getKey()).append('=').append(encComponent(e.getValue() == null ? "" : e.getValue()));
+        }
+        String rawQuery = query.toString();
+        return rawQuery + "&a_bogus=" + encComponent(Abogus.signForm(rawQuery, Http.query(body)));
+    }
+
+    private Map<String, String> passportHeaders(String path, boolean post) {
+        Map<String, String> h = new LinkedHashMap<>();
+        h.put("Accept", "application/json, text/javascript");
+        h.put("Origin", HOST);
+        h.put("Referer", HOST + "/");
+        h.put("web-sdk-version", "1");
+        if (sessionDtrait == null) sessionDtrait = Dtrait.build();
+        h.put("x-tt-session-dtrait", sessionDtrait);
+        h.put("x-tt-passport-aid-sign", aidSign(path));
+        String csrf = cookies.get("passport_csrf_token");
+        if (csrf == null || csrf.isEmpty()) csrf = cookies.get("passport_csrf_token_default");
+        if (csrf != null && !csrf.isEmpty()) h.put("x-tt-passport-csrf-token", csrf);
+        h.put("x-tt-passport-trace-id", passportTraceId);
+        h.put("x-tt-passport-verify-portrait", verifyPortrait);
+        if (post) {
+            h.put("Content-Type", "application/x-www-form-urlencoded");
+            h.put("x-secsdk-csrf-token", "DOWNGRADE");
+        }
+        return h;
+    }
+
+    private static String dynamicAccountSdkInfo() {
+        String origin = String.format(java.util.Locale.US, "%.1f", System.currentTimeMillis() - 1250.3);
+        return ACCOUNT_SDK_INFO.replaceFirst("\"timeOrigin\":[0-9.]+", "\"timeOrigin\":" + origin);
+    }
+
+    private void captureResponseMeta(Http.Resp r) {
+        if (r == null) return;
+        captureMsToken(r);
+        ticketGuard.capture(r);
+    }
+
+    private void captureMsToken(Http.Resp r) {
+        if (r == null) return;
+        String v = r.header("X-Ms-Token");
+        if (v != null && !v.isEmpty()) {
+            cookies.put("msToken", v);
+            cookies.setMsCaptured(true);
+            msTokenCaptured = true;
+        }
+    }
+
+    public JSONObject getQrCode() throws Exception {
+        startLoginSession();
+        ticketGuard.prepareLogin();
+        prepareQrLogin();
+        Map<String, String> p = passportBase(PassportRequest.QR);
+        String query = signedQuery(p, new LinkedHashMap<String, String>());
+        Http.Resp r = Http.get(LOGIN_HOST + "/passport/web/get_qrcode/?" + query,
+                passportHeaders("/passport/web/get_qrcode/", false), cookies);
+        captureMsToken(r);
+        ticketGuard.capture(r);
+        JSONObject o = json(r);
+        JSONObject data = o == null ? null : o.optJSONObject("data");
+        android.util.Log.d("dytvlogin", "QR HTTP " + r.status + ", ready="
+                + (data != null && !data.optString("qrcode").isEmpty()));
+        return data == null ? o : data;
+    }
+
+    private void prepareQrLogin() {
+        String path = "/passport/general/login_guiding_strategy/";
+        try {
+            String query = signedQuery(passportBase(PassportRequest.STRATEGY), Collections.emptyMap());
+            Map<String, String> headers = passportHeaders(path, false);
+            headers.remove("web-sdk-version");
+            headers.remove("x-tt-session-dtrait");
+            headers.remove("x-tt-passport-verify-portrait");
+            captureMsToken(Http.getNoRedirect(LOGIN_HOST + path + "?" + query, headers, cookies));
+        } catch (IOException e) {
+            android.util.Log.d("dytvlogin", "Login strategy request failed");
+        }
+    }
+
+    public JSONObject checkQr(String token, String verifyTicket, String stdVerifyWay)
+            throws Exception {
+        Map<String, String> p = passportBase(PassportRequest.STATUS);
+        Map<String, String> body = new LinkedHashMap<>();
+        body.put("need_logo", "false");
+        // 原生端通过 HTTP 接收扫码确认，避免等待网页 WebSocket 推送。
+        body.put("is_frontier", "false");
+        body.put("token", token);
+        body.put("is_new_login", "1");
+        body.put("next", HOST);
+        body.put("need_short_url", "true");
+        if (verifyTicket != null && !verifyTicket.isEmpty()) {
+            body.put("verify_ticket", verifyTicket);
+            body.put("std_verify_way", stdVerifyWay == null ? "mobile_sms_verify" : stdVerifyWay);
+        }
+        String query = signedQuery(p, body);
+        Http.Resp r = Http.postFormNoRedirect(LOGIN_HOST + "/passport/web/check_qrconnect/?" + query,
+                passportHeaders("/passport/web/check_qrconnect/", true), Http.query(body), cookies);
+        captureMsToken(r);
+        ticketGuard.capture(r);
+        String location = r.header("Location");
+        if (location != null && !location.isEmpty()) {
+            JSONObject d = new JSONObject();
+            d.put("redirect_url", location);
+            d.put("status", "3");
+            return d;
+        }
+        JSONObject o = json(r);
+        if (o == null) return null;
+        JSONObject data = o.optJSONObject("data");
+        if (data == null) data = o;
+        String[] promoted = {"redirect_url", "redirect_uri", "login_url", "scan_url", "url",
+                "status", "status_code", "error_code", "description"};
+        for (String k : promoted) {
+            if (!data.has(k) && o.has(k)) data.put(k, o.opt(k));
+        }
+        String status = data.optString("status", "");
+        android.util.Log.d("dytvlogin", "Poll HTTP " + r.status + ", code="
+                + data.optInt("error_code", 0) + ", state="
+                + (status.matches("[a-zA-Z_0-9]{1,20}") ? status : "?"));
+        return data;
+    }
+
+    public synchronized void logout() {
+        resetRuntimeSessionState();
+        ticketGuard.clear();
+        cookies.clear();
+        loginSessionVersion();
+        if (ink.pengfei.douyin.App.get() != null && ink.pengfei.douyin.App.get().store() != null) {
+            ink.pengfei.douyin.App.get().store().clearRecent();
+            ink.pengfei.douyin.App.get().store().setAccountName("");
+            ink.pengfei.douyin.App.get().store().setAccountAvatar("");
+        }
+    }
+
+    /** 准备添加新账号的干净扫码环境（不删除旧账号已保存在 AccountVault 中的数据）。 */
+    public synchronized void prepareForAddAccount() {
+        addingAccount = true;
+        resetRuntimeSessionState();
+        ticketGuard.reloadFromCookies();
+        cookies.clearForNewAccount();
+        loginSessionVersion();
+    }
+
+    /** 从 AccountVault 快照无损切换/恢复目标账号运行时会话。 */
+    public synchronized void restoreAccountSnapshot(JSONObject snapshot) {
+        addingAccount = false;
+        resetRuntimeSessionState();
+        cookies.importSnapshot(snapshot);
+        ticketGuard.reloadFromCookies();
+        String ms = cookies.get("msToken");
+        msTokenCaptured = cookies.isMsCaptured() || (ms != null && ms.length() > 120);
+        if (cookies.lastWebBootstrapMs() > 0L
+                && System.currentTimeMillis() - cookies.lastWebBootstrapMs() <= 25 * 60 * 1000L) {
+            initializedAt = android.os.SystemClock.elapsedRealtime();
+        }
+        loginSessionVersion();
+    }
+
+    private void resetRuntimeSessionState() {
+        synchronized (selfUserLock) {
+            cachedSelfUser = null;
+            selfUserAt = 0L;
+        }
+        likedInSession.clear();
+        likeRevision.incrementAndGet();
+        collectedInSession.clear();
+        followedInSession.clear();
+        collectRevision.incrementAndGet();
+        synchronized (recentGids) {
+            recentGids.clear();
+        }
+        synchronized (SEARCH_LOCK) {
+            SEARCH_CACHE.clear();
+        }
+        resetLiveOffsets();
+        cachedCsrfToken = "";
+        cachedCsrfAt = 0L;
+        cachedCsrfSession = -1;
+        sessionDtrait = Dtrait.build();
+        initializedAt = 0L;
+        msTokenCaptured = false;
+    }
+
+    // ---------- Direct SMS Login (convenience for VR headsets; may require CAPTCHA on some networks) ----------
+
+    /**
+     * Sends a Douyin web passport SMS login code to a China mobile number (+86).
+     * Returns JSONObject with ok / riskBlocked / error fields. Does NOT attempt to bypass CAPTCHA.
+     */
+    public JSONObject sendSmsLoginCode(String rawMobile) throws Exception {
+        String digits = rawMobile == null ? "" : rawMobile.replaceAll("[^0-9]", "");
+        if (digits.length() == 11) {
+            digits = "+86 " + digits;
+        } else if (digits.startsWith("86") && digits.length() == 13) {
+            digits = "+86 " + digits.substring(2);
+        } else if (digits.isEmpty()) {
+            throw new IOException("请输入有效手机号");
+        }
+
+        startLoginSession();
+        ticketGuard.prepareLogin();
+        Map<String, String> p = passportBase(PassportRequest.STATUS);
+        Map<String, String> body = new LinkedHashMap<>();
+        body.put("mobile", xor5Hex(digits));
+        body.put("type", xor5Hex("24"));
+        body.put("mix_mode", "1");
+        body.put("auto_read", "0");
+        body.put("is6Digits", "1");
+        body.put("aid", "6383");
+
+        String path = "/passport/web/send_code/";
+        String query = signedQuery(p, body);
+        Http.Resp r = Http.postForm(LOGIN_HOST + path + "?" + query, passportHeaders(path, true), Http.query(body), cookies);
+        captureResponseMeta(r);
+        JSONObject o = json(r);
+        JSONObject data = o != null ? o.optJSONObject("data") : null;
+        int err = data != null ? data.optInt("error_code", 0) : (o != null ? o.optInt("error_code", -1) : -1);
+        String desc = data != null ? data.optString("description", "") : (o != null ? o.optString("description", "") : "");
+
+        JSONObject res = new JSONObject();
+        res.put("ok", err == 0);
+        res.put("errorCode", err);
+        res.put("riskBlocked", err == 1105 || err == 1104 || err == 4031 || (data != null && data.has("verify_center_decision_conf")));
+        res.put("message", err == 0 ? "验证码已发送，请查收短信" : (desc.isEmpty() ? "发送失败 (" + err + ")" : desc));
+        return res;
+    }
+
+    /**
+     * Completes Douyin web passport SMS login with mobile number + 6-digit SMS code.
+     */
+    public JSONObject submitSmsLogin(String rawMobile, String rawCode) throws Exception {
+        String digits = rawMobile == null ? "" : rawMobile.replaceAll("[^0-9]", "");
+        if (digits.length() == 11) {
+            digits = "+86 " + digits;
+        } else if (digits.startsWith("86") && digits.length() == 13) {
+            digits = "+86 " + digits.substring(2);
+        }
+        String code = rawCode == null ? "" : rawCode.trim();
+        if (digits.isEmpty() || code.isEmpty()) {
+            throw new IOException("手机号和验证码不能为空");
+        }
+
+        Map<String, String> p = passportBase(PassportRequest.STATUS);
+        Map<String, String> body = new LinkedHashMap<>();
+        body.put("mobile", xor5Hex(digits));
+        body.put("code", xor5Hex(code));
+        body.put("mix_mode", "1");
+        body.put("aid", "6383");
+
+        String path = "/passport/web/sms_login/";
+        String query = signedQuery(p, body);
+        Http.Resp r = Http.postForm(LOGIN_HOST + path + "?" + query, passportHeaders(path, true), Http.query(body), cookies);
+        captureResponseMeta(r);
+        JSONObject o = json(r);
+        JSONObject data = o != null ? o.optJSONObject("data") : null;
+        int err = data != null ? data.optInt("error_code", 0) : (o != null ? o.optInt("error_code", -1) : -1);
+        String desc = data != null ? data.optString("description", "") : (o != null ? o.optString("description", "") : "");
+
+        boolean ok = err == 0 && (loggedIn() || (data != null && !data.optString("user_id_str", "").isEmpty()));
+        if (ok) {
+            cookies.saveInvalidSession(null);
+            cachedSelfUser = null;
+            selfUserAt = 0;
+        }
+        JSONObject res = new JSONObject();
+        res.put("ok", ok);
+        res.put("loggedIn", ok || loggedIn());
+        res.put("errorCode", err);
+        res.put("riskBlocked", err == 1105 || err == 1104 || err == 4031 || (data != null && data.has("verify_center_decision_conf")));
+        res.put("nickname", ok ? selfName() : "");
+        res.put("message", ok ? "短信登录成功" : (desc.isEmpty() ? "登录失败 (" + err + ")" : desc));
+        return res;
+    }
+
+    // ---------- SMS secondary verification (account_flow=verify) ----------
+
+    public static boolean mfaNeedsSms(JSONObject data) {
+        return smsWay(data) != null;
+    }
+
+    public static String mfaMobile(JSONObject data) {
+        JSONObject way = smsWay(data);
+        String mobile = way == null ? "" : way.optString("mobile", "");
+        if (mobile.length() == 11) return mobile.substring(0, 3) + "****" + mobile.substring(7);
+        return mobile;
+    }
+
+    private static JSONObject smsWay(JSONObject data) {
+        if (data == null) return null;
+        JSONArray ways = data.optJSONArray("verify_ways");
+        if (ways == null) return null;
+        for (int i = 0; i < ways.length(); i++) {
+            JSONObject w = ways.optJSONObject(i);
+            if (w != null && "mobile_sms_verify".equals(w.optString("verify_way"))) return w;
+        }
+        return null;
+    }
+
+    public void sendMfaCode(JSONObject mfa) throws Exception {
+        mfaRequest("/passport/web/send_code/", mfaForm(mfa, null));
+    }
+
+    /** Returns the verify ticket that must accompany the following check_qrconnect calls. */
+    public String validateMfaCode(JSONObject mfa, String code) throws Exception {
+        JSONObject data = mfaRequest("/passport/web/validate_code/", mfaForm(mfa, code));
+        String ticket = data.optString("ticket", "");
+        if (ticket.isEmpty() && data.optJSONObject("data") != null) {
+            ticket = data.optJSONObject("data").optString("ticket", "");
+        }
+        if (ticket.isEmpty()) throw new IOException("验证成功但未返回登录票据");
+        return ticket;
+    }
+
+    private Map<String, String> mfaForm(JSONObject data, String code) {
+        Map<String, String> f = new LinkedHashMap<>();
+        f.put("encrypt_uid", data.optString("encrypt_uid", ""));
+        f.put("verify_ticket", data.optString("verify_ticket", ""));
+        JSONObject common = data.optJSONObject("common_params");
+        if (common != null) {
+            java.util.Iterator<String> it = common.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                f.put(k, String.valueOf(common.opt(k)));
+            }
+        }
+        String actType = "22";
+        JSONObject way = smsWay(data);
+        if (way != null) {
+            String at = way.optString("act_type", "");
+            if (!at.isEmpty()) actType = at;
+        }
+        f.put("type", xor5Hex(actType));
+        f.put("aid", "6383");
+        f.put("std_verify_way", "mobile_sms_verify");
+        f.put("new_authn_sdk_version", "1.0.0.413");
+        f.put("mix_mode", "1");
+        if (code != null && !code.isEmpty()) f.put("code", xor5Hex(code));
+        return f;
+    }
+
+    private JSONObject mfaRequest(String path, Map<String, String> form) throws Exception {
+        Map<String, String> q = new LinkedHashMap<>();
+        q.put("passport_jssdk_version", "5.1.2");
+        q.put("passport_jssdk_type", "lite");
+        q.put("is_from_ttaccountsdk", "1");
+        q.put("aid", "6383");
+        q.put("language", "zh");
+        q.put("account_app_language", "zh-CN");
+        q.put("new_authn_sdk_version", "1.0.0.413");
+        StringBuilder payload = new StringBuilder();
+        for (Map.Entry<String, String> e : form.entrySet()) {
+            if (payload.length() > 0) payload.append('&');
+            payload.append(e.getKey()).append('=').append(encComponent(e.getValue()));
+        }
+        Http.Resp r = Http.postForm(LOGIN_HOST + path + "?" + Http.query(q),
+                Http.map("Accept", "application/json, text/javascript",
+                        "Origin", HOST, "Referer", HOST + "/",
+                        "Content-Type", "application/x-www-form-urlencoded"),
+                payload.toString(), cookies);
+        JSONObject o = json(r);
+        if (o == null) throw new IOException("验证服务无响应");
+        JSONObject data = o.optJSONObject("data");
+        int err = data != null ? data.optInt("error_code", 0) : o.optInt("error_code", 0);
+        if (err != 0) {
+            String desc = data != null ? data.optString("description", "") : o.optString("description", "");
+            throw new IOException(desc.isEmpty() ? "验证服务返回错误 (" + err + ")" : desc);
+        }
+        return data == null ? new JSONObject() : data;
+    }
+
+    private static String xor5Hex(String value) {
+        byte[] raw = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        for (int i = 0; i < raw.length; i++) raw[i] ^= 5;
+        return toHex(raw);
+    }
+
+    /** Follows the confirmed redirect chain, merging session cookies. */
+    public boolean completeLogin(String redirectUrl) {
+        cookies.saveInvalidSession(null);
+        cachedSelfUser = null;
+        selfUserAt = 0;
+        try {
+            java.net.URL url = new java.net.URL(new java.net.URL(HOST), redirectUrl);
+            for (int i = 0; i < 6 && !redirectUrl.isEmpty() && isDouyinHttps(url); i++) {
+                Http.Resp r = Http.getNoRedirect(url.toString(),
+                        Http.map("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                                "Referer", HOST + "/"),
+                        cookies);
+                captureResponseMeta(r);
+                String loc = r.header("Location");
+                if (r.status >= 300 && r.status < 400 && loc != null) {
+                    url = new java.net.URL(url, loc);
+                } else {
+                    break;
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        if (!loggedIn() || !ticketGuard.hasPendingTicket() || !msTokenCaptured) {
+            // Ensure homepage hop runs so fresh msToken / server_data / __ac_nonce settle on the new session.
+            try {
+                Http.Resp home = Http.getNoRedirect(HOST + "/",
+                        Http.map("Accept", "text/html,application/xhtml+xml"), cookies);
+                captureResponseMeta(home);
+                cookies.markWebBootstrap();
+            } catch (Exception ignored) {
+            }
+        }
+        boolean ready = loggedIn();
+        if (ready) {
+            cookies.saveInvalidSession(null);
+            android.util.Log.d("dytvlogin", "Session ready, private-message ticket="
+                    + ticketGuard.finishLogin());
+        }
+        return ready;
+    }
+
+    private static boolean isDouyinHttps(java.net.URL url) {
+        String host = url.getHost().toLowerCase(java.util.Locale.ROOT);
+        return "https".equals(url.getProtocol())
+                && (host.equals("douyin.com") || host.endsWith(".douyin.com")
+                || host.equals("snssdk.com") || host.endsWith(".snssdk.com"));
+    }
+
+    public String selfName() {
+        JSONObject u = selfUser();
+        if (u != null && !u.optString("nickname", "").isEmpty()) return u.optString("nickname");
+        return "已登录";
+    }
+
+    public String selfUid() throws IOException {
+        JSONObject user = selfUser();
+        String uid = user == null ? "" : Aweme.optId(user, "uid");
+        if (uid.isEmpty() && user != null) uid = Aweme.optId(user, "user_id");
+        if (!uid.matches("[0-9]+")) throw new IOException("未取得抖音账号信息");
+        return uid;
+    }
+
+    Map<String, String> imIdentity() throws Exception {
+        String path = "/passport/safe/get_identity_security_token/";
+        String trace = hex(4);
+        String query = Http.query(Http.map("passport_jssdk_version", "4.2.3",
+                "passport_jssdk_type", "lite", "is_from_ttaccountsdk", "1", "aid", "6383",
+                "language", "zh", "scene", "web_im", "auto_retry_req", "0",
+                "skip_verify", "false", "identity_token_force_get_tag", "0",
+                "biz_trace_id", trace, "id_token_version", "1.2.10",
+                "msToken", cookies.get("msToken")));
+        Map<String, String> headers = passportHeaders(path, false);
+        headers.putAll(imSignedHeaders(path));
+        headers.put("Referer", HOST + "/chat?isPopup=1");
+        headers.put("x-tt-passport-trace-id", trace);
+        JSONObject response = json(Http.getNoRedirect(HOST + path + "?" + query
+                + "&a_bogus=" + Http.enc(Abogus.sign(query)), headers, cookies));
+        JSONObject data = response == null ? null : response.optJSONObject("data");
+        String token = data == null ? "" : data.optString("identity_security_token", "");
+        String did = data == null ? "" : data.optString("device_id", "");
+        android.util.Log.d("dytv-im", "imIdentity tokenLen=" + token.length()
+                + " didLen=" + did.length());
+        if (token.isEmpty()) throw new IOException("抖音未授权当前会话发送私信");
+        return Http.map("identity_security_token", new JSONObject().put("token", token).toString(),
+                "identity_security_device_id", did);
+    }
+
+    /** 换取 ticket-guard 客户端证书与服务器证书（ECDH 密钥协商材料），结果缓存在 ticket 数据里。 */
+    private void ensureTicketCert() {
+        try {
+            if (!ticketGuard.needsCert() || !loggedIn()) return;
+            String csrB64 = ticketGuard.csrBase64();
+            String body = "csr=" + Http.enc(csrB64) + "&server_data=1&aid=6383";
+            Http.Resp r = Http.postForm(LOGIN_HOST + "/passport/ticket_guard/get_client_cert/"
+                    + "?aid=6383&is_from_ttaccountsdk=1",
+                    Http.map("Accept", "application/json", "Content-Type", "application/x-www-form-urlencoded",
+                            "Referer", HOST + "/", "Origin", HOST), body, cookies);
+            JSONObject o = json(r);
+            JSONObject data = o == null ? null : o.optJSONObject("data");
+            String serverPem = data == null ? "" : data.optString("server_cert", "");
+            String clientPem = data == null ? "" : data.optString("cert", "");
+            android.util.Log.d("dytv-actions", "ticket cert HTTP " + r.status
+                    + ", server=" + serverPem.length() + ", client=" + clientPem.length());
+            if (!serverPem.isEmpty() || !clientPem.isEmpty()) {
+                ticketGuard.setCertBundle(serverPem, clientPem);
+            }
+        } catch (Exception e) {
+            android.util.Log.d("dytv-actions", "ticket cert error " + e);
+        }
+    }
+
+    Map<String, String> imSignedHeaders(String path) throws Exception {
+        Map<String, String> headers = ticketGuard.headers(path);
+        if (sessionDtrait == null) sessionDtrait = Dtrait.build();
+        headers.put("x-tt-session-dtrait", sessionDtrait);
+        headers.put("x-tt-argus", "1");
+        String uifid = cookies.get("UIFID");
+        if (uifid == null || uifid.isEmpty()) uifid = cookies.get("UIFID_TEMP");
+        if (uifid != null && !uifid.isEmpty()) headers.put("uifid", uifid);
+        if ("/v1/message/send".equals(path)) {
+            String csrf = webCsrf(HOST + "/");
+            if (!csrf.isEmpty()) headers.put("x-secsdk-csrf-token", csrf);
+        }
+        return headers;
+    }
+
+    private final Object selfUserLock = new Object();
+
+    public JSONObject selfUser() {
+        JSONObject cached = cachedSelfUser;
+        if (cached != null && android.os.SystemClock.elapsedRealtime() - selfUserAt < 120000L) {
+            return cached;
+        }
+        synchronized (selfUserLock) {
+            cached = cachedSelfUser;
+            if (cached != null && android.os.SystemClock.elapsedRealtime() - selfUserAt < 120000L) {
+                return cached;
+            }
+            try {
+                bootstrap(false);
+            } catch (Exception ignored) {
+            }
+            boolean sawNotLogged = false;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (attempt == 1) {
+                    try {
+                        bootstrap(true);
+                    } catch (Exception ignored) {
+                    }
+                }
+                JSONObject o = querySelfProfile(attempt == 1 && ticketGuard.hasTicket());
+                if (o == null) continue;
+                int sc = o.optInt("status_code", 0);
+                if (sc == 8 || o.optString("status_msg", "").contains("未登录")) {
+                    sawNotLogged = true;
+                    continue;
+                }
+                JSONObject u = extractSelfUser(o);
+                if (u != null && !u.optString("nickname", "").isEmpty()) {
+                    cookies.saveInvalidSession(null);
+                    cachedSelfUser = u;
+                    selfUserAt = android.os.SystemClock.elapsedRealtime();
+                    UserProfile up = UserProfile.from(u);
+                    if (up != null && ink.pengfei.douyin.App.get() != null) {
+                        if (ink.pengfei.douyin.App.get().store() != null) {
+                            if (!up.nickname.isEmpty()) ink.pengfei.douyin.App.get().store().setAccountName(up.nickname);
+                            if (!up.avatar.isEmpty()) ink.pengfei.douyin.App.get().store().setAccountAvatar(up.avatar);
+                        }
+                        if (ink.pengfei.douyin.App.get().accounts() != null) {
+                            ink.pengfei.douyin.App.get().accounts().updateActiveProfile(up);
+                        }
+                    }
+                    return u;
+                }
+            }
+            if (sawNotLogged && confirmPassportExpired()) {
+                String sid = cookies.get("sessionid");
+                if (sid == null || sid.isEmpty()) sid = cookies.get("sessionid_ss");
+                if (sid != null && !sid.isEmpty()) cookies.saveInvalidSession(sid);
+            }
+            return null;
+        }
+    }
+
+    private JSONObject querySelfProfile(boolean useAuthed) {
+        try {
+            String svid = ensureVerifyFp();
+            Map<String, String> p = base();
+            p.put("verifyFp", svid);
+            p.put("fp", svid);
+            p.put("msToken", cookies.get("msToken"));
+            Http.Resp r = useAuthed
+                    ? getAuthedJson(HOST, "/aweme/v1/web/user/profile/self/", p, HOST + "/")
+                    : getJson(HOST, "/aweme/v1/web/user/profile/self/", p, HOST + "/", true);
+            JSONObject o = json(r);
+            android.util.Log.d("dytv-actions", "selfUser profile/self (auth=" + useAuthed + ") -> "
+                    + (o == null ? "null" : o.toString().substring(0, Math.min(300, o.toString().length()))));
+            return o;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static JSONObject extractSelfUser(JSONObject o) {
+        if (o == null) return null;
+        JSONObject u = o.optJSONObject("user");
+        if (u == null) u = o.optJSONObject("user_info");
+        if (u == null && o.optJSONObject("data") != null) {
+            u = o.optJSONObject("data").optJSONObject("user");
+            if (u == null) u = o.optJSONObject("data").optJSONObject("user_info");
+        }
+        return u;
+    }
+
+    private boolean confirmPassportExpired() {
+        try {
+            Http.Resp r = Http.get(LOGIN_HOST + "/passport/account/info/v2/?aid=6383",
+                    Http.map("Accept", "application/json, text/plain, */*",
+                            "Referer", HOST + "/", "Origin", HOST),
+                    cookies);
+            JSONObject o = json(r);
+            JSONObject data = o == null ? null : o.optJSONObject("data");
+            int err = data == null ? 0 : data.optInt("error_code", 0);
+            android.util.Log.d("dytv-actions", "passport/account/info/v2 HTTP " + r.status + " err=" + err);
+            return err == 13 || r.status == 401;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public String debugProbeSession() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            String path = "/passport/web/account/info/";
+            Map<String, String> p = passportBase(PassportRequest.STRATEGY);
+            String q = signedQuery(p, Collections.emptyMap());
+            Http.Resp r1 = Http.get(LOGIN_HOST + path + "?" + q, passportHeaders(path, false), cookies);
+            sb.append("accInfo=").append(r1.status).append(':').append(r1.text == null ? "null"
+                    : r1.text.substring(0, Math.min(200, r1.text.length())));
+        } catch (Exception e) {
+            sb.append("accInfoErr=").append(e);
+        }
+        try {
+            Map<String, String> p = base();
+            String svid = ensureVerifyFp();
+            p.put("verifyFp", svid);
+            p.put("fp", svid);
+            p.put("msToken", cookies.get("msToken"));
+            Http.Resp r2 = getAuthedJson(HOST, "/aweme/v1/web/user/profile/self/", p, HOST + "/");
+            sb.append(" | authedSelf=").append(r2.status)
+                    .append(" tg=").append(r2.header("Bd-Ticket-Guard-Result"))
+                    .append('/').append(r2.header("Bd-Ticket-Guard-Key-Sign-Result"))
+                    .append(':').append(r2.text == null ? "null"
+                            : r2.text.substring(0, Math.min(200, r2.text.length())));
+        } catch (Exception e) {
+            sb.append(" | authedSelfErr=").append(e);
+        }
+        return sb.toString();
+    }
+
+    public static String rand(int n) {
+        String chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+        java.security.SecureRandom r = new java.security.SecureRandom();
+        StringBuilder sb = new StringBuilder(n);
+        for (int i = 0; i < n; i++) sb.append(chars.charAt(r.nextInt(chars.length())));
+        return sb.toString();
+    }
+
+    public static String hex(int bytes) {
+        byte[] b = new byte[bytes];
+        new java.security.SecureRandom().nextBytes(b);
+        StringBuilder sb = new StringBuilder(bytes * 2);
+        for (byte x : b) sb.append(String.format(java.util.Locale.US, "%02x", x));
+        return sb.toString();
+    }
+
+    public static String verifyFp() {
+        String c = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        java.security.SecureRandom r = new java.security.SecureRandom();
+        StringBuilder sb = new StringBuilder("verify_");
+        int[] lens = {8, 8, 4, 4, 11};
+        for (int k = 0; k < lens.length; k++) {
+            if (k > 0) sb.append('_');
+            for (int i = 0; i < lens[k]; i++) sb.append(c.charAt(r.nextInt(c.length())));
+        }
+        return sb.toString();
+    }
+}

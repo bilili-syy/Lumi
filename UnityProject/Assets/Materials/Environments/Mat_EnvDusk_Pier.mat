@@ -1,0 +1,37 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Mat_EnvDusk_Pier
+  m_Shader: {fileID: 4800000, guid: a77213cf082835045aaece602eb3d4ed, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords: []
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: 1058
+  stringTagMap: {}
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs: []
+    m_Ints: []
+    m_Floats:
+    - _BounceStrength: 0.2
+    - _EnvAlpha: 1
+    - _LayerDepth: 0.5
+    - _SurfaceRole: 3
+    m_Colors:
+    - _SkyHorizon: {r: 0.21499997, g: 0.15499997, b: 0.18999997, a: 1}
+    - _SkyMid: {r: 0.071999975, g: 0.10499997, b: 0.18499997, a: 1}
+    - _SkyZenith: {r: 0.028, g: 0.045999974, b: 0.09499996, a: 1}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1

@@ -1,0 +1,61 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Mat_Pier_WoodPlanks
+  m_Shader: {fileID: 4800000, guid: ca92b3e097aae8d4a88a77a4534b0a1a, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords: []
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: 2000
+  stringTagMap: {}
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs:
+    - _BaseMap:
+        m_Texture: {fileID: 2800000, guid: 22eb59875300111448281626f94d8327, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _BumpMap:
+        m_Texture: {fileID: 2800000, guid: 0a0323cba325fe34f87e2ee576f31eba, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _RoughMap:
+        m_Texture: {fileID: 2800000, guid: 23a3e1c380229324ebd84b6bc8ad8139, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    m_Ints: []
+    m_Floats:
+    - _BumpScale: 1.25
+    - _EnvAlpha: 1
+    - _Metallic: 0.03
+    - _Roughness: 0.62
+    - _SnowCap: 0
+    - _VideoBounce: 0.05
+    m_Colors:
+    - _AmbientGround: {r: 0.069299996, g: 0.0825, b: 0.11220001, a: 1.65}
+    - _AmbientSky: {r: 0.16675001, g: 0.2204, b: 0.34075, a: 1.45}
+    - _BaseColor: {r: 0.6, g: 0.62, b: 0.64, a: 1}
+    - _CoveColor: {r: 1, g: 0.56, b: 0.19999996, a: 1}
+    - _CoveParams: {r: 0, g: 0, b: 0, a: 0}
+    - _EmissiveColor: {r: 0, g: 0, b: 0, a: 1}
+    - _KeyLightColor: {r: 0.6, g: 0.7, b: 0.92, a: 1}
+    - _KeyLightDir: {r: -0.22, g: 0.36, b: 0.9, a: 0.54}
+    - _PointColorA: {r: 1, g: 0.72, b: 0.4, a: 1.75}
+    - _PointColorB: {r: 1, g: 0.72, b: 0.4, a: 1.75}
+    - _PointLightA: {r: -2.42, g: 0.84, b: 3.25, a: 5.6}
+    - _PointLightB: {r: 2.42, g: 0.84, b: 3.25, a: 5.6}
+    - _UvScale: {r: 1, g: 1, b: 0, a: 0}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1

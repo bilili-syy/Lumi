@@ -1,0 +1,61 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Mat_Snow_GraniteBoulder
+  m_Shader: {fileID: 4800000, guid: ca92b3e097aae8d4a88a77a4534b0a1a, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords: []
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: 2000
+  stringTagMap: {}
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs:
+    - _BaseMap:
+        m_Texture: {fileID: 2800000, guid: aaf1c171ed9e8d34d92a83fdae7a4d4d, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _BumpMap:
+        m_Texture: {fileID: 2800000, guid: 93f9969c71d0dd142817e1ac0e60b680, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _RoughMap:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    m_Ints: []
+    m_Floats:
+    - _BumpScale: 0.58
+    - _EnvAlpha: 1
+    - _Metallic: 0.03
+    - _Roughness: 0.84
+    - _SnowCap: 0.84
+    - _VideoBounce: 0.01
+    m_Colors:
+    - _AmbientGround: {r: 0.1534, g: 0.2183, b: 0.3599, a: 2.95}
+    - _AmbientSky: {r: 0.26875, g: 0.36980003, b: 0.59125006, a: 2.15}
+    - _BaseColor: {r: 0.62, g: 0.68, b: 0.78, a: 1}
+    - _CoveColor: {r: 1, g: 0.56, b: 0.19999996, a: 1}
+    - _CoveParams: {r: 0, g: 0, b: 0, a: 0}
+    - _EmissiveColor: {r: 0, g: 0, b: 0, a: 1}
+    - _KeyLightColor: {r: 0.68, g: 0.78, b: 0.96, a: 1}
+    - _KeyLightDir: {r: -0.42, g: 0.52, b: 0.74, a: 0.78}
+    - _PointColorA: {r: 0, g: 0, b: 0, a: 0}
+    - _PointColorB: {r: 0, g: 0, b: 0, a: 0}
+    - _PointLightA: {r: 0, g: -10, b: 0, a: 1}
+    - _PointLightB: {r: 0, g: -10, b: 0, a: 1}
+    - _UvScale: {r: 1.4, g: 1.4, b: 0, a: 0}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1

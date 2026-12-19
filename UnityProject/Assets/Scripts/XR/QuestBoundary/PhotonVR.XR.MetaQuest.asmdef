@@ -1,0 +1,26 @@
+{
+  "name": "PhotonVR.XR.MetaQuest",
+  "rootNamespace": "PhotonVR.XR.MetaQuest",
+  "references": [
+    "PhotonVR.Runtime",
+    "Unity.XR.OpenXR",
+    "Unity.XR.MetaOpenXR"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [
+    "TARGET_META_QUEST"
+  ],
+  "versionDefines": [
+    {
+      "name": "com.unity.xr.meta-openxr",
+      "expression": "2.0.0",
+      "define": "HAS_META_OPENXR_BOUNDARY"
+    }
+  ],
+  "noEngineReferences": false
+}

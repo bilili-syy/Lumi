@@ -1,0 +1,91 @@
+name: Build Quest APK
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-quest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Quest 3 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          tool-cache: false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Select Quest profile and enable online bridge
+        run: |
+          python tools/switch_xr_profile.py quest
+          python tools/sync_personal_douyin_plugin.py enable
+
+      - name: Cache Library
+        uses: actions/cache@v4
+        with:
+          path: UnityProject/Library
+          key: Library-Android-${{ hashFiles('UnityProject/Packages/manifest.quest.json', 'UnityProject/ProjectSettings/**') }}
+          restore-keys: Library-Android-
+
+      - name: Build with Unity
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: UnityProject
+          unityVersion: 6000.3.30f1
+          targetPlatform: Android
+          buildMethod: PhotonVR.Editor.XRBuildTool.BuildQuestPersonalDouyinPureXrCLI
+          allowDirtyBuild: true
+
+      - name: Collect APK
+        id: apk
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          [ "${GITHUB_REF_TYPE}" = "tag" ] || VERSION="dev-${GITHUB_SHA::7}"
+          mkdir -p dist
+          SRC=$(sudo find artifacts/builds/quest-personal -name '*.apk' | head -n1)
+          test -n "$SRC"
+          sudo cp "$SRC" "dist/Lumi-${VERSION}.apk"
+          sudo chown -R "$(id -u)":"$(id -g)" dist
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lumi-${{ steps.apk.outputs.version }}
+          path: dist/*
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            流光 Lumi ${{ github.ref_name }} · Meta Quest 3 / 3S
+
+            安装：`adb install -r Lumi-${{ steps.apk.outputs.version }}.apk`，或用 SideQuest 拖入。
+            演示视频：https://www.bilibili.com/video/BV1CEUiz2E7b/
+
+            个人学习项目，非抖音官方客户端，详见 README 免责声明。

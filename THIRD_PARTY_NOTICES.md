@@ -3,7 +3,6 @@
 | 组件 / 素材 | 位置 | 许可 |
 | :--- | :--- | :--- |
 | [Amor5207/douyin-tv](https://github.com/Amor5207/douyin-tv) v2.0.0（commit `8e3280b`）的 Java 协议层 `ink.pengfei.douyin.*` | `AndroidPlugin/source-bridge/src/main/java/ink/pengfei/` | GPL-3.0，原文见 `AndroidPlugin/source-bridge/LICENSE-GPL3-UPSTREAM.txt` |
-| [Material Symbols Rounded](https://github.com/google/material-design-icons)（Google） | `UnityProject/Assets/Textures/Player/Glyphs.png`（由 `tools/make_player_art.py` 生成） | Apache-2.0 |
 | [Poly Haven](https://polyhaven.com/) HDRI 与材质：`bell_park_pier`、`lago_disola`、`qwantani_sunset`、`dark_wood` 等 | `UnityProject/Assets/Textures/Environments/` | CC0 |
 | 火星全景 PIA26699 | `UnityProject/Assets/Textures/Environments/Mars_*.jpg` | NASA/JPL-Caltech/ASU/MSSS，按 [NASA 影像使用说明](https://www.nasa.gov/nasa-brand-center/images-and-media/) 使用；与 NASA 无隶属或背书关系 |
 | TextMesh Pro 默认字体资源（LiberationSans SDF） | `UnityProject/Assets/TextMesh Pro/` | SIL Open Font License 1.1 |

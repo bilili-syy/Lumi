@@ -213,6 +213,5 @@ ArtSources/            场景美术素材的来源说明（Poly Haven CC0）
 ## 致谢
 
 - [Amor5207/douyin-tv](https://github.com/Amor5207/douyin-tv) —— 纯 Java 协议层
-- [Material Symbols](https://fonts.google.com/icons) —— 播放器图标（Apache-2.0）
 - [Poly Haven](https://polyhaven.com/) —— HDR 天空与材质（CC0）
 - NASA / JPL-Caltech / ASU / MSSS —— 火星杰泽罗陨石坑全景（PIA26699）

@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 150
     defaults:
       run:
-        shell: powershell
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
     env:
       UNITY_EDITOR: E:\Unity\Editors\6000.3.30f1\Editor\Unity.exe
     steps:

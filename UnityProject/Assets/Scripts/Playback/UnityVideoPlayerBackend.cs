@@ -5,6 +5,10 @@ using System.Threading;
 using PhotonVR.Core;
 using UnityEngine;
 using UnityEngine.Video;
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+using Unity.Collections;
+using UnityEngine.Rendering;
+#endif
 
 namespace PhotonVR.Playback
 {
@@ -12,7 +16,7 @@ namespace PhotonVR.Playback
     /// Path A Playback Backend (Section 5.1 + Round 4 Q1/Q2): Unity VideoPlayer -> pooled RenderTexture.
     /// - Zero CPU readback, directly sampleable by SpatialVideoScreen and AmbientLightSampler.
     /// - Strictly seals stale native prepare/frame/error callbacks across rapid switching & retries.
-    /// - Reuses a bounded 2-slot RenderTexture pool across portrait/landscape transitions.
+    /// - Reuses a bounded 4-slot RenderTexture pool across portrait/landscape and VOD/Live transitions.
     /// - Separates FirstFrameSubmitted (decoder callback) from FirstFrameDisplayed (first render-tick commit).
     /// </summary>
     [RequireComponent(typeof(VideoPlayer))]
@@ -21,10 +25,11 @@ namespace PhotonVR.Playback
     {
         [Header("Path A Settings")]
         [SerializeField] private float prepareTimeoutSeconds = 15.0f;
+        [SerializeField] private float livePrepareTimeoutSeconds = 20.0f;
         [SerializeField] private float firstFrameWatchdogSeconds = 6.0f;
-        [SerializeField] private int maxRenderTextureDimension = 1920;
+        [SerializeField] private int maxRenderTextureDimension = 3840;
 
-        private const int MaxPooledRenderTextures = 2;
+        private const int MaxPooledRenderTextures = 4;
 
         private VideoPlayer _videoPlayer;
         private AudioSource _audioSource;
@@ -44,9 +49,11 @@ namespace PhotonVR.Playback
         private string _boundTargetUrl = "";
         private MediaItem _activeItem;
         private CancellationTokenSource _deferredResolveCts;
+        private CancellationTokenSource _liveResolveCts;
 
         private bool _preparing;
         private bool _nativePlayerBound;
+        private bool _videoPlayerActive;
         private int _stopRequestedFrame = -1;
         private string _queuedUrl;
         private bool _awaitingFirstFrame;
@@ -59,10 +66,68 @@ namespace PhotonVR.Playback
         private bool _hasNewFrameThisTick;
         private float _audioFadeElapsed = 1f;
         private const float AudioFadeDurationSec = 0.14f;
+        private bool _muted;
+        private float _volume = 1f;
+
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+        private const int LiveStateFlagsIdx = 0;
+        private const int LiveStateFrameSeqIdx = 1;
+        private const int LiveStateFrameWidthIdx = 2;
+        private const int LiveStateFrameHeightIdx = 3;
+        private const int LiveStateVideoWidthIdx = 4;
+        private const int LiveStateVideoHeightIdx = 5;
+        private const int LiveStateGenerationIdx = 6;
+        private const int LiveStateSlotEpochIdx = 7;
+        private const int LiveStatePinnedSeqIdx = 8;
+        private const int LiveStatePinnedWidthIdx = 9;
+        private const int LiveStatePinnedHeightIdx = 10;
+        private const int LiveStatePinnedByteCountIdx = 11;
+        private const int LiveStateIntCount = 12;
+
+        private const int LiveFlagPrepared = 1;
+        private const int LiveFlagPlaying = 2;
+        private const int LiveFlagEnded = 4;
+        private const int LiveFlagHasError = 8;
+
+        private const int LiveFrameSlotCount = 3;
+        private const int MaxPooledLiveTextures = 2;
+
+        private AndroidJavaObject _androidLivePlayer;
+        private IntPtr _livePlayerRawObj;
+        private IntPtr _livePlayerRawClass;
+        private IntPtr _mGetStateBuffer;
+        private IntPtr _mAcquireLatestFrameSlot;
+        private IntPtr _mGetFrameSlotBuffer;
+        private IntPtr _mReleaseFrameSlot;
+        private readonly jvalue[] _jniArgs0 = new jvalue[0];
+        private readonly jvalue[] _jniIntArg1 = new jvalue[1];
+
+        private IntPtr _stateBufGlobalRef;
+        private NativeArray<byte> _stateBytes;
+        private NativeArray<int> _stateInts;
+        private bool _stateBufferReady;
+
+        private readonly IntPtr[] _slotBufGlobalRefs = new IntPtr[LiveFrameSlotCount];
+        private readonly NativeArray<byte>[] _slotBytes = new NativeArray<byte>[LiveFrameSlotCount];
+        private int _cachedSlotEpoch = -1;
+
+        private Texture2D _nativeLiveTexture;
+        private readonly List<Texture2D> _liveTexturePool = new List<Texture2D>(MaxPooledLiveTextures);
+        private bool _usingNativeLivePlayer;
+        private bool _nativeLivePreparedReported;
+        private bool _nativeLiveGeometryReported;
+        private bool _nativeLiveIsPlaying;
+        private int _nativeLiveFrameSeq;
+        private int _expectedLiveGeneration;
+#endif
 
         public PlaybackTelemetry Telemetry { get; set; }
         public long LastAttemptRequestId { get { return _activeRequestId; } }
         public long LastRenderedFrameIndex { get { return _lastFrameIndex; } }
+        public int VideoWidth { get; private set; }
+        public int VideoHeight { get; private set; }
+        public bool IsMuted { get { return _muted; } }
+        public float Volume { get { return _volume; } }
         public int RenderTextureAllocationCount { get; private set; }
         public int RenderTexturePoolHitCount { get; private set; }
 
@@ -82,12 +147,41 @@ namespace PhotonVR.Playback
         {
             get
             {
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+                if (_usingNativeLivePlayer) return 0.0;
+#endif
                 if (_isSeeking) return _pendingSeekTargetSec;
                 return _videoPlayer != null ? _videoPlayer.time : 0.0;
             }
         }
-        public double DurationSeconds { get { return _videoPlayer != null ? _videoPlayer.length : 0.0; } }
-        public bool IsPlaying { get { return _videoPlayer != null && _videoPlayer.isPlaying; } }
+        public double DurationSeconds
+        {
+            get
+            {
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+                if (_usingNativeLivePlayer) return 0.0;
+#endif
+                if (_videoPlayer == null) return 0.0;
+                double len = _videoPlayer.length;
+                if (double.IsNaN(len) || double.IsInfinity(len) || len <= 0.0) return 0.0;
+                return len;
+            }
+        }
+        public bool IsPlaying
+        {
+            get
+            {
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+                if (_usingNativeLivePlayer) return _nativeLiveIsPlaying;
+#endif
+                return _videoPlayer != null && _videoPlayer.isPlaying;
+            }
+        }
+
+        private float ActivePrepareTimeoutSeconds
+        {
+            get { return (_activeItem != null && _activeItem.IsLive) ? livePrepareTimeoutSeconds : prepareTimeoutSeconds; }
+        }
 
         public event Action<long> Prepared;
         public event Action<long> FirstFrameSubmitted;
@@ -99,6 +193,11 @@ namespace PhotonVR.Playback
 
         private void Awake()
         {
+            // Auto-upgrade legacy serialized 1920 cap from pre-4K scenes so 2K/4K sources are not downscaled.
+            if (maxRenderTextureDimension == 1920)
+            {
+                maxRenderTextureDimension = 3840;
+            }
             _videoPlayer = GetComponent<VideoPlayer>();
             _audioSource = GetComponent<AudioSource>();
 
@@ -135,7 +234,12 @@ namespace PhotonVR.Playback
         public void PreloadLocal(MediaItem next)
         {
             if (!_firstFrameReported || !IsPlaying || _standbyFailed || _standbyItem != null || next == null ||
-                string.IsNullOrEmpty(next.Uri) || !Path.IsPathRooted(next.Uri) || !File.Exists(next.Uri)) return;
+                next.IsLive || (_activeItem != null && _activeItem.IsLive) ||
+                string.IsNullOrEmpty(next.Uri)) return;
+            string localPath = next.Uri.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
+                ? next.Uri.Substring("file://".Length)
+                : next.Uri;
+            if (string.IsNullOrEmpty(localPath) || !Path.IsPathRooted(localPath) || !File.Exists(localPath)) return;
             if (_standby == null)
             {
                 var host = new GameObject("LocalVideoStandby");
@@ -149,7 +253,7 @@ namespace PhotonVR.Playback
             _standbyAudio.volume = 0f;
             _standbyItem = next;
             _standbyDeadline = Time.unscaledTime + 4f;
-            _standby.url = FormatUrl(next.Uri);
+            _standby.url = FormatUrl(localPath);
             _standby.Prepare();
         }
 
@@ -162,12 +266,13 @@ namespace PhotonVR.Playback
         {
             if (_standbyItem == null) return;
             _standbyItem = null;
-            if (_standby != null) _standby.Stop();
+            if (_standby != null && (_standby.isPlaying || _standby.isPrepared)) _standby.Stop();
         }
 
         private bool PromoteStandby(string formatted)
         {
             if (!NextPrepared || _activeItem != _standbyItem || _standby.url != formatted) return false;
+            bool previousForegroundActive = _videoPlayerActive;
             UnbindForeground();
             _videoPlayer.targetTexture = null;
             _standby.errorReceived -= OnStandbyError;
@@ -176,9 +281,10 @@ namespace PhotonVR.Playback
             (_audioSource, _standbyAudio) = (_standbyAudio, _audioSource);
             _standbyAudio.mute = true;
             _standbyAudio.volume = 0f;
-            if (_standby.isPlaying) _standby.Stop();
+            if (previousForegroundActive || _standby.isPlaying) _standby.Stop();
             _standby.errorReceived += OnStandbyError;
             _standbyItem = null;
+            _videoPlayerActive = true;
             BindForeground();
             PreloadHits++;
             OnVideoPrepared(_videoPlayer);
@@ -197,6 +303,13 @@ namespace PhotonVR.Playback
                 _queuedUrl = null;
                 if (_preparing && next != null) BeginNativePrepare(next, _activeRequestId);
             }
+
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            if (_usingNativeLivePlayer)
+            {
+                TickNativeLivePlayer();
+            }
+#endif
 
             // Q0 + Q1.3: Commit FirstFrameDisplayed on the actual render tick when texture enters display,
             // strictly decoupled from decoder frameReady callback!
@@ -224,7 +337,7 @@ namespace PhotonVR.Playback
             if (_audioSource != null && _audioFadeElapsed >= 0f && _audioFadeElapsed < AudioFadeDurationSec)
             {
                 _audioFadeElapsed += Time.unscaledDeltaTime;
-                _audioSource.volume = Mathf.Clamp01(_audioFadeElapsed / AudioFadeDurationSec);
+                _audioSource.volume = Mathf.Clamp01(_audioFadeElapsed / AudioFadeDurationSec) * _volume;
             }
 
             if (_isSeeking)
@@ -240,21 +353,25 @@ namespace PhotonVR.Playback
             if (_preparing)
             {
                 _prepareElapsed += Time.unscaledDeltaTime;
-                if (_prepareElapsed >= prepareTimeoutSeconds)
+                float timeoutSec = ActivePrepareTimeoutSeconds;
+                if (_prepareElapsed >= timeoutSec)
                 {
                     long timedOutReq = _activeRequestId;
                     CancelActivePrepareInternal();
                     if (PlaybackFailed != null)
                     {
-                        PlaybackFailed(timedOutReq, PlaybackErrorKind.PrepareTimeout, "视频准备超时 (" + prepareTimeoutSeconds + "s)");
+                        PlaybackFailed(timedOutReq, PlaybackErrorKind.PrepareTimeout, "视频准备超时 (" + timeoutSec + "s)");
                     }
                 }
             }
-            else if (_awaitingFirstFrame && _videoPlayer != null && _videoPlayer.isPlaying && Application.isFocused)
+            else if (_awaitingFirstFrame && IsPlaying && Application.isFocused)
             {
                 // Q1.3: First-frame watchdog runs ONLY while actively playing & focused (never false-timeouts while paused or unmounted!)
                 _firstFrameElapsed += Time.unscaledDeltaTime;
-                if (_firstFrameElapsed >= firstFrameWatchdogSeconds)
+                float watchdogSec = (_activeItem != null && _activeItem.IsLive)
+                    ? Mathf.Max(firstFrameWatchdogSeconds, 10.0f)
+                    : firstFrameWatchdogSeconds;
+                if (_firstFrameElapsed >= watchdogSec)
                 {
                     long timedOutReq = _activeRequestId;
                     CancelActivePrepareInternal();
@@ -279,12 +396,23 @@ namespace PhotonVR.Playback
         public Func<string, CancellationToken, System.Threading.Tasks.Task<string>> CacheUriResolverWithCancel { get; set; }
         public Func<string, System.Threading.Tasks.Task<string>> CacheUriResolver { get; set; }
         public Action<string> OnCancelForegroundCacheRequested { get; set; }
+        public Func<MediaItem, CancellationToken, System.Threading.Tasks.Task<MediaItem>> LiveRoomResolverWithCancel { get; set; }
 
         public void Prepare(MediaItem item, long requestId)
         {
             if (_activeRequestId > 0) StopAudioImmediately();
+            else
+            {
+                CancelDeferredResolve();
+                CancelLiveResolve();
+            }
 
-            if (item == null || string.IsNullOrEmpty(item.Uri))
+            bool needsLiveResolve = item != null && item.IsLive &&
+                (item.NeedsStreamResolve || string.IsNullOrEmpty(item.Uri)) &&
+                !string.IsNullOrEmpty(item.LiveWebRid) &&
+                LiveRoomResolverWithCancel != null;
+
+            if (item == null || (string.IsNullOrEmpty(item.Uri) && !needsLiveResolve))
             {
                 if (PlaybackFailed != null)
                 {
@@ -318,26 +446,37 @@ namespace PhotonVR.Playback
                 if (Telemetry.InjectNextPrepareTimeout)
                 {
                     Telemetry.InjectNextPrepareTimeout = false;
-                    _prepareElapsed = prepareTimeoutSeconds;
+                    _prepareElapsed = ActivePrepareTimeoutSeconds;
                     return;
                 }
             }
 
-            // Q2.1: If a previously resolved local cache file was evicted since metadata arrived, re-resolve by media ID!
-            bool needsCacheResolve = item.Uri.StartsWith("douyincache://", StringComparison.OrdinalIgnoreCase);
-            if (!needsCacheResolve && !string.IsNullOrEmpty(item.Id) &&
-                !item.Uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-                !item.Uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
-                !item.Uri.StartsWith("content://", StringComparison.OrdinalIgnoreCase) &&
-                !item.Uri.StartsWith("jar:", StringComparison.OrdinalIgnoreCase))
+            if (needsLiveResolve)
             {
-                string probePath = item.Uri.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
-                    ? item.Uri.Substring("file://".Length)
-                    : item.Uri;
-                if (!File.Exists(probePath) && (CacheUriResolverWithCancel != null || CacheUriResolver != null))
+                PrepareDeferredLiveRoomAsync(item, requestId);
+                return;
+            }
+
+            // Q2.1: If a previously resolved local cache file was evicted since metadata arrived, re-resolve by media ID!
+            // Live streams bypass local cache resolution completely.
+            bool needsCacheResolve = false;
+            if (!item.IsLive)
+            {
+                needsCacheResolve = item.Uri.StartsWith("douyincache://", StringComparison.OrdinalIgnoreCase);
+                if (!needsCacheResolve && !string.IsNullOrEmpty(item.Id) &&
+                    !item.Uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                    !item.Uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
+                    !item.Uri.StartsWith("content://", StringComparison.OrdinalIgnoreCase) &&
+                    !item.Uri.StartsWith("jar:", StringComparison.OrdinalIgnoreCase))
                 {
-                    needsCacheResolve = true;
-                    item.Uri = "douyincache://" + item.Id;
+                    string probePath = item.Uri.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
+                        ? item.Uri.Substring("file://".Length)
+                        : item.Uri;
+                    if (!File.Exists(probePath) && (CacheUriResolverWithCancel != null || CacheUriResolver != null))
+                    {
+                        needsCacheResolve = true;
+                        item.Uri = "douyincache://" + item.Id;
+                    }
                 }
             }
 
@@ -357,21 +496,675 @@ namespace PhotonVR.Playback
         private void BeginNativePrepare(string uri, long requestId)
         {
             if (requestId != _activeRequestId || _videoPlayer == null) return;
+            string formatted = FormatUrl(uri);
+
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            // Fast Live -> Live switch (room swipe or quality switch): skip redundant stop() and 1-frame delay.
+            // AndroidLivePlayer.prepare(url) supersedes generation and asynchronously tears down the prior MediaPlayer.
+            if (_usingNativeLivePlayer && ShouldUseNativeLivePlayer(_activeItem, formatted))
+            {
+                _stopRequestedFrame = -1;
+                _queuedUrl = null;
+                _prepareElapsed = 0f;
+                _bindAt = Time.realtimeSinceStartup;
+                BeginNativeLivePrepare(formatted, requestId);
+                return;
+            }
+#endif
+
             if (_stopRequestedFrame >= 0)
             {
                 _queuedUrl = uri;
                 return;
             }
-            string formatted = FormatUrl(uri);
-            _nativePlayerBound = true;
-            _boundTargetUrl = formatted;
             _prepareElapsed = 0f;
             _bindAt = Time.realtimeSinceStartup;
+
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            if (ShouldUseNativeLivePlayer(_activeItem, formatted))
+            {
+                BeginNativeLivePrepare(formatted, requestId);
+                return;
+            }
+            StopNativeLivePlayerOnly();
+#endif
+
+            _nativePlayerBound = true;
+            _boundTargetUrl = formatted;
             if (PromoteStandby(formatted)) { Debug.Log("[PhotonR18] load standby-hit"); return; }
             CancelLocalPreload();
+            _videoPlayerActive = true;
             _videoPlayer.url = formatted;
             _videoPlayer.Prepare();
         }
+
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+        private static bool ShouldUseNativeLivePlayer(MediaItem item, string formattedUrl)
+        {
+            if (item == null || !item.IsLive || string.IsNullOrEmpty(formattedUrl))
+            {
+                return false;
+            }
+            return formattedUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                   formattedUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private bool ClearJniExceptionIfAny(string op)
+        {
+            IntPtr ex = AndroidJNI.ExceptionOccurred();
+            if (ex == IntPtr.Zero)
+            {
+                return false;
+            }
+            AndroidJNI.ExceptionClear();
+            AndroidJNI.DeleteLocalRef(ex);
+            Debug.LogWarning("[UnityVideoPlayerBackend] AndroidJNI exception in " + op);
+            return true;
+        }
+
+        private void EnsureNativeLivePlayerInitialized()
+        {
+            if (_androidLivePlayer != null && _stateBufferReady)
+            {
+                return;
+            }
+
+            DisposeNativeLivePlayer();
+
+            try
+            {
+                _androidLivePlayer = new AndroidJavaObject("com.photonvr.douyin.AndroidLivePlayer");
+                _livePlayerRawObj = _androidLivePlayer.GetRawObject();
+                _livePlayerRawClass = _androidLivePlayer.GetRawClass();
+                if (_livePlayerRawObj == IntPtr.Zero || _livePlayerRawClass == IntPtr.Zero)
+                {
+                    throw new InvalidOperationException("AndroidLivePlayer raw JNI handles unavailable");
+                }
+
+                _mGetStateBuffer = AndroidJNI.GetMethodID(_livePlayerRawClass, "getStateBuffer", "()Ljava/nio/ByteBuffer;");
+                if (ClearJniExceptionIfAny("GetMethodID(getStateBuffer)") || _mGetStateBuffer == IntPtr.Zero)
+                {
+                    throw new MissingMethodException("AndroidLivePlayer.getStateBuffer()Ljava/nio/ByteBuffer;");
+                }
+
+                _mAcquireLatestFrameSlot = AndroidJNI.GetMethodID(_livePlayerRawClass, "acquireLatestFrameSlot", "(I)I");
+                if (ClearJniExceptionIfAny("GetMethodID(acquireLatestFrameSlot)") || _mAcquireLatestFrameSlot == IntPtr.Zero)
+                {
+                    throw new MissingMethodException("AndroidLivePlayer.acquireLatestFrameSlot(I)I");
+                }
+
+                _mGetFrameSlotBuffer = AndroidJNI.GetMethodID(_livePlayerRawClass, "getFrameSlotBuffer", "(I)Ljava/nio/ByteBuffer;");
+                if (ClearJniExceptionIfAny("GetMethodID(getFrameSlotBuffer)") || _mGetFrameSlotBuffer == IntPtr.Zero)
+                {
+                    throw new MissingMethodException("AndroidLivePlayer.getFrameSlotBuffer(I)Ljava/nio/ByteBuffer;");
+                }
+
+                _mReleaseFrameSlot = AndroidJNI.GetMethodID(_livePlayerRawClass, "releaseFrameSlot", "(I)V");
+                if (ClearJniExceptionIfAny("GetMethodID(releaseFrameSlot)") || _mReleaseFrameSlot == IntPtr.Zero)
+                {
+                    throw new MissingMethodException("AndroidLivePlayer.releaseFrameSlot(I)V");
+                }
+
+                IntPtr localStateBuf = AndroidJNI.CallObjectMethod(_livePlayerRawObj, _mGetStateBuffer, _jniArgs0);
+                if (ClearJniExceptionIfAny("getStateBuffer") || localStateBuf == IntPtr.Zero)
+                {
+                    if (localStateBuf != IntPtr.Zero) AndroidJNI.DeleteLocalRef(localStateBuf);
+                    throw new InvalidOperationException("AndroidLivePlayer.getStateBuffer returned null");
+                }
+
+                _stateBufGlobalRef = AndroidJNI.NewGlobalRef(localStateBuf);
+                AndroidJNI.DeleteLocalRef(localStateBuf);
+                if (_stateBufGlobalRef == IntPtr.Zero)
+                {
+                    throw new InvalidOperationException("Failed to create GlobalRef for AndroidLivePlayer stateBuffer");
+                }
+
+                _stateBytes = AndroidJNI.GetDirectByteBuffer(_stateBufGlobalRef);
+                if (!_stateBytes.IsCreated || _stateBytes.Length < LiveStateIntCount * 4)
+                {
+                    throw new InvalidOperationException("AndroidLivePlayer stateBuffer is invalid or smaller than 48 bytes");
+                }
+
+                _stateInts = _stateBytes.Reinterpret<int>(1);
+                _stateBufferReady = true;
+                _cachedSlotEpoch = -1;
+            }
+            catch
+            {
+                DisposeNativeLivePlayer();
+                throw;
+            }
+        }
+
+        private void ClearNativeLiveSlotBuffers()
+        {
+            for (int i = 0; i < LiveFrameSlotCount; i++)
+            {
+                if (_slotBufGlobalRefs[i] != IntPtr.Zero)
+                {
+                    try { AndroidJNI.DeleteGlobalRef(_slotBufGlobalRefs[i]); } catch { }
+                    _slotBufGlobalRefs[i] = IntPtr.Zero;
+                }
+                _slotBytes[i] = default(NativeArray<byte>);
+            }
+            _cachedSlotEpoch = -1;
+        }
+
+        private bool EnsureNativeLiveSlotBuffer(int slot, int slotEpoch)
+        {
+            if (slot < 0 || slot >= LiveFrameSlotCount || _livePlayerRawObj == IntPtr.Zero || _mGetFrameSlotBuffer == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            if (slotEpoch != _cachedSlotEpoch)
+            {
+                ClearNativeLiveSlotBuffers();
+                for (int i = 0; i < LiveFrameSlotCount; i++)
+                {
+                    CacheNativeLiveSlotBuffer(i);
+                }
+                _cachedSlotEpoch = slotEpoch;
+            }
+            else if (_slotBufGlobalRefs[slot] == IntPtr.Zero || !_slotBytes[slot].IsCreated)
+            {
+                CacheNativeLiveSlotBuffer(slot);
+            }
+
+            return _slotBufGlobalRefs[slot] != IntPtr.Zero && _slotBytes[slot].IsCreated;
+        }
+
+        private void CacheNativeLiveSlotBuffer(int slot)
+        {
+            if (_slotBufGlobalRefs[slot] != IntPtr.Zero)
+            {
+                AndroidJNI.DeleteGlobalRef(_slotBufGlobalRefs[slot]);
+                _slotBufGlobalRefs[slot] = IntPtr.Zero;
+            }
+            _slotBytes[slot] = default(NativeArray<byte>);
+
+            _jniIntArg1[0].i = slot;
+            IntPtr localRef = AndroidJNI.CallObjectMethod(_livePlayerRawObj, _mGetFrameSlotBuffer, _jniIntArg1);
+            if (ClearJniExceptionIfAny("getFrameSlotBuffer") || localRef == IntPtr.Zero)
+            {
+                if (localRef != IntPtr.Zero)
+                {
+                    AndroidJNI.DeleteLocalRef(localRef);
+                }
+                return;
+            }
+
+            IntPtr globalRef = AndroidJNI.NewGlobalRef(localRef);
+            AndroidJNI.DeleteLocalRef(localRef);
+            if (globalRef == IntPtr.Zero)
+            {
+                return;
+            }
+
+            NativeArray<byte> buf = AndroidJNI.GetDirectByteBuffer(globalRef);
+            if (!buf.IsCreated || buf.Length <= 0)
+            {
+                AndroidJNI.DeleteGlobalRef(globalRef);
+                return;
+            }
+
+            _slotBufGlobalRefs[slot] = globalRef;
+            _slotBytes[slot] = buf;
+        }
+
+        private void ReleaseNativeLiveFrameSlot(int slot)
+        {
+            if (slot < 0 || slot >= LiveFrameSlotCount || _livePlayerRawObj == IntPtr.Zero || _mReleaseFrameSlot == IntPtr.Zero)
+            {
+                return;
+            }
+            _jniIntArg1[0].i = slot;
+            AndroidJNI.CallVoidMethod(_livePlayerRawObj, _mReleaseFrameSlot, _jniIntArg1);
+            ClearJniExceptionIfAny("releaseFrameSlot");
+        }
+
+        private void EnsureNativeLiveTexture(int width, int height)
+        {
+            if (_nativeLiveTexture != null && _nativeLiveTexture.width == width && _nativeLiveTexture.height == height)
+            {
+                return;
+            }
+
+            Texture2D previous = _nativeLiveTexture;
+            if (previous != null)
+            {
+                bool alreadyInPool = false;
+                for (int i = 0; i < _liveTexturePool.Count; i++)
+                {
+                    if (_liveTexturePool[i] == previous) { alreadyInPool = true; break; }
+                }
+                if (!alreadyInPool)
+                {
+                    if (_liveTexturePool.Count >= MaxPooledLiveTextures)
+                    {
+                        Texture2D oldest = _liveTexturePool[0];
+                        _liveTexturePool.RemoveAt(0);
+                        if (oldest != null)
+                        {
+                            Destroy(oldest);
+                        }
+                    }
+                    _liveTexturePool.Add(previous);
+                }
+            }
+
+            Texture2D pooled = null;
+            for (int i = 0; i < _liveTexturePool.Count; i++)
+            {
+                Texture2D cand = _liveTexturePool[i];
+                if (cand != null && cand.width == width && cand.height == height)
+                {
+                    pooled = cand;
+                    _liveTexturePool.RemoveAt(i);
+                    break;
+                }
+            }
+
+            if (pooled != null)
+            {
+                _nativeLiveTexture = pooled;
+            }
+            else
+            {
+                _nativeLiveTexture = new Texture2D(width, height, TextureFormat.RGBA32, false, false)
+                {
+                    name = "AndroidLiveFrame_" + width + "x" + height,
+                    wrapMode = TextureWrapMode.Clamp,
+                    filterMode = FilterMode.Bilinear
+                };
+            }
+        }
+
+        private static bool CanCopyTextureToRenderTexture(Texture2D src, RenderTexture dst)
+        {
+            if (src == null || dst == null) return false;
+            if (src.width != dst.width || src.height != dst.height) return false;
+            // RenderTexture.GenerateMips() requires autoGenerateMips == false on Unity/Vulkan;
+            // when autoGenerateMips is enabled, Graphics.Blit populates mip 0 and generates the full mip chain automatically.
+            if (dst.useMipMap && dst.autoGenerateMips) return false;
+            if ((SystemInfo.copyTextureSupport & CopyTextureSupport.TextureToRT) == 0) return false;
+            return src.graphicsFormat == dst.graphicsFormat;
+        }
+
+        private void DisposeNativeLivePlayer()
+        {
+            _usingNativeLivePlayer = false;
+            _nativeLiveIsPlaying = false;
+            _expectedLiveGeneration = 0;
+            _stateBufferReady = false;
+            _livePlayerRawObj = IntPtr.Zero;
+            _livePlayerRawClass = IntPtr.Zero;
+            _mGetStateBuffer = IntPtr.Zero;
+            _mAcquireLatestFrameSlot = IntPtr.Zero;
+            _mGetFrameSlotBuffer = IntPtr.Zero;
+            _mReleaseFrameSlot = IntPtr.Zero;
+
+            if (_androidLivePlayer != null)
+            {
+                try { _androidLivePlayer.Call("release"); } catch { }
+            }
+
+            ClearNativeLiveSlotBuffers();
+
+            if (_stateBufGlobalRef != IntPtr.Zero)
+            {
+                try { AndroidJNI.DeleteGlobalRef(_stateBufGlobalRef); } catch { }
+                _stateBufGlobalRef = IntPtr.Zero;
+            }
+            _stateBytes = default(NativeArray<byte>);
+            _stateInts = default(NativeArray<int>);
+
+            if (_androidLivePlayer != null)
+            {
+                try { _androidLivePlayer.Dispose(); } catch { }
+                _androidLivePlayer = null;
+            }
+
+            if (_nativeLiveTexture != null)
+            {
+                Destroy(_nativeLiveTexture);
+                _nativeLiveTexture = null;
+            }
+            for (int i = 0; i < _liveTexturePool.Count; i++)
+            {
+                if (_liveTexturePool[i] != null)
+                {
+                    Destroy(_liveTexturePool[i]);
+                }
+            }
+            _liveTexturePool.Clear();
+        }
+
+        private void BeginNativeLivePrepare(string url, long requestId)
+        {
+            if (!_usingNativeLivePlayer)
+            {
+                CancelLocalPreload();
+                StopVideoPlayerIfActive();
+                if (_videoPlayer != null)
+                {
+                    _videoPlayer.targetTexture = null;
+                }
+                if (_audioSource != null)
+                {
+                    _audioSource.Stop();
+                }
+            }
+
+            try
+            {
+                EnsureNativeLivePlayerInitialized();
+                _usingNativeLivePlayer = true;
+                _nativePlayerBound = true;
+                _boundTargetUrl = url;
+                _nativeLivePreparedReported = false;
+                _nativeLiveGeometryReported = false;
+                _nativeLiveIsPlaying = false;
+                _nativeLiveFrameSeq = 0;
+                _expectedLiveGeneration = 0;
+                ApplyNativeLiveVolume();
+                _androidLivePlayer.Call("prepare", url);
+                Thread.MemoryBarrier();
+                _expectedLiveGeneration = _stateInts[LiveStateGenerationIdx];
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError("[UnityVideoPlayerBackend] AndroidLivePlayer.prepare failed: " + ex.Message);
+                CancelActivePrepareInternal();
+                if (PlaybackFailed != null)
+                {
+                    PlaybackFailed(requestId, PlaybackErrorKind.NetworkError, "直播播放器初始化失败: " + ex.Message);
+                }
+            }
+        }
+
+        private void ApplyNativeLiveVolume()
+        {
+            if (_androidLivePlayer == null) return;
+            try
+            {
+                _androidLivePlayer.Call("setVolume", _muted ? 0f : _volume);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[UnityVideoPlayerBackend] AndroidLivePlayer.setVolume failed: " + ex.Message);
+            }
+        }
+
+        private void StopNativeLivePlayerOnly()
+        {
+            bool wasUsing = _usingNativeLivePlayer;
+            _usingNativeLivePlayer = false;
+            _nativeLiveIsPlaying = false;
+            _nativeLivePreparedReported = false;
+            _nativeLiveGeometryReported = false;
+            _nativeLiveFrameSeq = 0;
+            _expectedLiveGeneration = 0;
+            if (wasUsing && _androidLivePlayer != null)
+            {
+                try
+                {
+                    _androidLivePlayer.Call("setVolume", 0f);
+                    _androidLivePlayer.Call("stop");
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[UnityVideoPlayerBackend] AndroidLivePlayer.stop failed: " + ex.Message);
+                }
+            }
+        }
+
+        private void TickNativeLivePlayer()
+        {
+            if (!_usingNativeLivePlayer || _androidLivePlayer == null || !_stateBufferReady || _activeRequestId <= 0)
+            {
+                return;
+            }
+
+            long req = _activeRequestId;
+            try
+            {
+                Thread.MemoryBarrier();
+                if (_expectedLiveGeneration <= 0 || _stateInts[LiveStateGenerationIdx] != _expectedLiveGeneration)
+                {
+                    return;
+                }
+                int flags = _stateInts[LiveStateFlagsIdx];
+
+                if ((flags & LiveFlagHasError) != 0)
+                {
+                    string errorMsg = _androidLivePlayer.Call<string>("getErrorMessage");
+                    if (string.IsNullOrEmpty(errorMsg))
+                    {
+                        errorMsg = "直播播放异常";
+                    }
+                    PlaybackErrorKind kind = ClassifyNativeLiveError(errorMsg);
+                    CancelActivePrepareInternal();
+                    if (PlaybackFailed != null)
+                    {
+                        PlaybackFailed(req, kind, errorMsg);
+                    }
+                    return;
+                }
+
+                if ((flags & LiveFlagEnded) != 0)
+                {
+                    if (_boundPreparedRequestId == req)
+                    {
+                        StopNativeLivePlayerOnly();
+                        _nativePlayerBound = false;
+                        if (PlaybackCompleted != null)
+                        {
+                            PlaybackCompleted(req);
+                        }
+                    }
+                    else
+                    {
+                        CancelActivePrepareInternal();
+                        if (PlaybackFailed != null)
+                        {
+                            PlaybackFailed(req, PlaybackErrorKind.StreamEnded, "主播暂未开播或直播已结束");
+                        }
+                    }
+                    return;
+                }
+
+                bool prepared = (flags & LiveFlagPrepared) != 0;
+                _nativeLiveIsPlaying = prepared && (flags & LiveFlagPlaying) != 0;
+                if (!prepared)
+                {
+                    return;
+                }
+
+                int videoW = _stateInts[LiveStateVideoWidthIdx];
+                int videoH = _stateInts[LiveStateVideoHeightIdx];
+
+                if (!_nativeLivePreparedReported)
+                {
+                    _nativeLivePreparedReported = true;
+                    _preparing = false;
+                    _boundPreparedRequestId = req;
+                    _awaitingFirstFrame = true;
+                    _firstFrameElapsed = 0f;
+                    ApplyNativeLiveVolume();
+
+                    Debug.Log("[PhotonR18] load prepared(nativeLive) ms=" + Mathf.RoundToInt((Time.realtimeSinceStartup - _bindAt) * 1000f));
+                    if (Telemetry != null)
+                    {
+                        Telemetry.Record(TelemetryStage.PrepareCompleted, req, req);
+                    }
+
+                    if (videoW > 0 && videoH > 0)
+                    {
+                        VideoWidth = videoW;
+                        VideoHeight = videoH;
+                        _nativeLiveGeometryReported = true;
+                        int rot = _activeItem != null ? _activeItem.RotationDegrees : 0;
+                        if (VideoGeometryReady != null)
+                        {
+                            VideoGeometryReady(req, videoW, videoH, rot, 1.0f);
+                        }
+                    }
+
+                    if (Prepared != null)
+                    {
+                        Prepared(req);
+                    }
+
+                    if (!_usingNativeLivePlayer || _activeRequestId != req || _androidLivePlayer == null || !_stateBufferReady ||
+                        _stateInts[LiveStateGenerationIdx] != _expectedLiveGeneration)
+                    {
+                        return;
+                    }
+                }
+
+                if (_stateInts[LiveStateGenerationIdx] != _expectedLiveGeneration)
+                {
+                    return;
+                }
+
+                int seq = _stateInts[LiveStateFrameSeqIdx];
+                if (seq == 0 && _nativeLiveFrameSeq != 0)
+                {
+                    _nativeLiveFrameSeq = 0;
+                }
+                if (seq <= 0 || seq == _nativeLiveFrameSeq)
+                {
+                    return;
+                }
+
+                _jniIntArg1[0].i = _nativeLiveFrameSeq;
+                int slot = AndroidJNI.CallIntMethod(_livePlayerRawObj, _mAcquireLatestFrameSlot, _jniIntArg1);
+                if (ClearJniExceptionIfAny("acquireLatestFrameSlot") || slot < 0 || slot >= LiveFrameSlotCount)
+                {
+                    return;
+                }
+
+                int uploadedSeq = 0;
+                int uploadedFw = 0;
+                int uploadedFh = 0;
+                bool uploaded = false;
+                try
+                {
+                    Thread.MemoryBarrier();
+                    int slotEpoch = _stateInts[LiveStateSlotEpochIdx];
+                    if (!EnsureNativeLiveSlotBuffer(slot, slotEpoch))
+                    {
+                        return;
+                    }
+
+                    int pinnedSeq = _stateInts[LiveStatePinnedSeqIdx];
+                    int fw = _stateInts[LiveStatePinnedWidthIdx];
+                    int fh = _stateInts[LiveStatePinnedHeightIdx];
+                    int byteCount = _stateInts[LiveStatePinnedByteCountIdx];
+                    long expectedLen = (long)fw * fh * 4L;
+                    NativeArray<byte> slotNative = _slotBytes[slot];
+                    if (fw <= 0 || fh <= 0 || byteCount <= 0 || expectedLen != byteCount ||
+                        !slotNative.IsCreated || slotNative.Length < byteCount)
+                    {
+                        return;
+                    }
+
+                    EnsureNativeLiveTexture(fw, fh);
+                    _nativeLiveTexture.LoadRawTextureData(slotNative.GetSubArray(0, byteCount));
+                    _nativeLiveTexture.Apply(false, false);
+
+                    EnsureRenderTexture(fw, fh);
+                    if (CanCopyTextureToRenderTexture(_nativeLiveTexture, _renderTexture))
+                    {
+                        Graphics.CopyTexture(_nativeLiveTexture, 0, 0, _renderTexture, 0, 0);
+                        if (_renderTexture.useMipMap)
+                        {
+                            _renderTexture.GenerateMips();
+                        }
+                    }
+                    else
+                    {
+                        RenderTexture prevActive = RenderTexture.active;
+                        Graphics.Blit(_nativeLiveTexture, _renderTexture);
+                        RenderTexture.active = prevActive;
+                    }
+
+                    uploadedSeq = pinnedSeq > 0 ? pinnedSeq : seq;
+                    uploadedFw = fw;
+                    uploadedFh = fh;
+                    uploaded = true;
+                }
+                finally
+                {
+                    ReleaseNativeLiveFrameSlot(slot);
+                }
+
+                if (!uploaded || !_usingNativeLivePlayer || _activeRequestId != req || !_stateBufferReady)
+                {
+                    return;
+                }
+
+                _nativeLiveFrameSeq = uploadedSeq;
+                _lastFrameIndex = uploadedSeq;
+                _hasNewFrameThisTick = true;
+
+                int rawW = _stateInts[LiveStateVideoWidthIdx];
+                int rawH = _stateInts[LiveStateVideoHeightIdx];
+                int geomW = rawW > 0 ? rawW : uploadedFw;
+                int geomH = rawH > 0 ? rawH : uploadedFh;
+                if (!_nativeLiveGeometryReported || VideoWidth != geomW || VideoHeight != geomH)
+                {
+                    VideoWidth = geomW;
+                    VideoHeight = geomH;
+                    _nativeLiveGeometryReported = true;
+                    int rot = _activeItem != null ? _activeItem.RotationDegrees : 0;
+                    if (VideoGeometryReady != null)
+                    {
+                        VideoGeometryReady(req, geomW, geomH, rot, 1.0f);
+                    }
+                }
+
+                if (!_firstFrameSubmitted)
+                {
+                    _firstFrameSubmitted = true;
+                    _pendingRenderCommitRequestId = req;
+                    if (Telemetry != null)
+                    {
+                        Telemetry.Record(TelemetryStage.FirstFrameSubmitted, req, req);
+                    }
+                    if (FirstFrameSubmitted != null)
+                    {
+                        FirstFrameSubmitted(req);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError("[UnityVideoPlayerBackend] AndroidLivePlayer poll failed: " + ex.Message);
+                CancelActivePrepareInternal();
+                if (PlaybackFailed != null)
+                {
+                    PlaybackFailed(req, PlaybackErrorKind.NetworkError, "直播渲染异常: " + ex.Message);
+                }
+            }
+        }
+
+        private static PlaybackErrorKind ClassifyNativeLiveError(string message)
+        {
+            if (string.IsNullOrEmpty(message)) return PlaybackErrorKind.NetworkError;
+            if (message.IndexOf("ended", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                message.IndexOf("offline", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                message.IndexOf("404", StringComparison.Ordinal) >= 0 ||
+                message.IndexOf("410", StringComparison.Ordinal) >= 0 ||
+                message.IndexOf("已结束", StringComparison.Ordinal) >= 0 ||
+                message.IndexOf("未开播", StringComparison.Ordinal) >= 0)
+            {
+                return PlaybackErrorKind.StreamEnded;
+            }
+            return PlaybackErrorKind.NetworkError;
+        }
+#endif
 
         private async void PrepareDeferredCacheAsync(MediaItem item, long requestId)
         {
@@ -441,6 +1234,95 @@ namespace PhotonVR.Playback
             BeginNativePrepare(localPath, requestId);
         }
 
+        private async void PrepareDeferredLiveRoomAsync(MediaItem item, long requestId)
+        {
+            if (LiveRoomResolverWithCancel == null)
+            {
+                if (requestId == _activeRequestId && PlaybackFailed != null)
+                {
+                    _preparing = false;
+                    PlaybackFailed(requestId, PlaybackErrorKind.StreamEnded, "主播暂未开播或直播连接已断开");
+                }
+                return;
+            }
+
+            CancelLiveResolve();
+            var cts = new CancellationTokenSource();
+            CancellationToken token = cts.Token;
+            _liveResolveCts = cts;
+
+            bool canceled = false;
+            MediaItem resolved = null;
+            try
+            {
+                resolved = await LiveRoomResolverWithCancel(item, token);
+            }
+            catch (OperationCanceledException)
+            {
+                canceled = true;
+            }
+            catch (Exception)
+            {
+                resolved = null;
+            }
+            finally
+            {
+                if (token.IsCancellationRequested)
+                {
+                    canceled = true;
+                }
+                if (_liveResolveCts == cts)
+                {
+                    try { cts.Dispose(); } catch { }
+                    _liveResolveCts = null;
+                }
+            }
+
+            if (canceled || requestId != _activeRequestId)
+            {
+                return;
+            }
+
+            if (resolved == null || string.IsNullOrEmpty(resolved.Uri))
+            {
+                _preparing = false;
+                if (PlaybackFailed != null)
+                {
+                    PlaybackFailed(requestId, PlaybackErrorKind.StreamEnded, "主播暂未开播或直播连接已断开");
+                }
+                return;
+            }
+
+            item.Uri = resolved.Uri;
+            if (!string.IsNullOrEmpty(resolved.LiveRoomId)) item.LiveRoomId = resolved.LiveRoomId;
+            if (!string.IsNullOrEmpty(resolved.LiveWebRid)) item.LiveWebRid = resolved.LiveWebRid;
+            item.NeedsStreamResolve = false;
+            if (resolved.ViewerCount > 0) item.ViewerCount = resolved.ViewerCount;
+            if (!string.IsNullOrEmpty(resolved.ActiveQualityKey)) item.ActiveQualityKey = resolved.ActiveQualityKey;
+            if (resolved.QualityOptions != null && resolved.QualityOptions.Count > 0)
+            {
+                item.QualityOptions = resolved.QualityOptions;
+            }
+            if (!string.IsNullOrEmpty(resolved.Title)) item.Title = resolved.Title;
+            if (!string.IsNullOrEmpty(resolved.Author)) item.Author = resolved.Author;
+            if (!string.IsNullOrEmpty(resolved.CoverUrl)) item.CoverUrl = resolved.CoverUrl;
+            if (!string.IsNullOrEmpty(resolved.AuthorAvatarUrl)) item.AuthorAvatarUrl = resolved.AuthorAvatarUrl;
+            if (resolved.Width > 0) item.Width = resolved.Width;
+            if (resolved.Height > 0) item.Height = resolved.Height;
+
+            BeginNativePrepare(item.Uri, requestId);
+        }
+
+        private void CancelLiveResolve()
+        {
+            if (_liveResolveCts != null)
+            {
+                try { _liveResolveCts.Cancel(); } catch { }
+                try { _liveResolveCts.Dispose(); } catch { }
+                _liveResolveCts = null;
+            }
+        }
+
         private void CancelDeferredResolve()
         {
             if (_deferredResolveCts != null)
@@ -464,6 +1346,22 @@ namespace PhotonVR.Playback
 
         public void Play()
         {
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            if (_usingNativeLivePlayer && _androidLivePlayer != null)
+            {
+                try
+                {
+                    _androidLivePlayer.Call("play");
+                    ApplyNativeLiveVolume();
+                    _nativeLiveIsPlaying = true;
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[UnityVideoPlayerBackend] AndroidLivePlayer.play failed: " + ex.Message);
+                }
+                return;
+            }
+#endif
             if (_videoPlayer == null) return;
             _videoPlayer.Play();
             if (_audioSource != null && !_audioSource.mute)
@@ -474,6 +1372,21 @@ namespace PhotonVR.Playback
 
         public void Pause()
         {
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            if (_usingNativeLivePlayer && _androidLivePlayer != null)
+            {
+                try
+                {
+                    _androidLivePlayer.Call("pause");
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[UnityVideoPlayerBackend] AndroidLivePlayer.pause failed: " + ex.Message);
+                }
+                _nativeLiveIsPlaying = false;
+                return;
+            }
+#endif
             if (_videoPlayer == null) return;
             _videoPlayer.Pause();
             if (_audioSource != null)
@@ -494,21 +1407,45 @@ namespace PhotonVR.Playback
                 _audioSource.volume = 0f;
                 _audioSource.Stop();
             }
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            if (_usingNativeLivePlayer && _androidLivePlayer != null)
+            {
+                _nativeLiveIsPlaying = false;
+                try { _androidLivePlayer.Call("setVolume", 0f); } catch { }
+            }
+#endif
             CancelDeferredResolve();
+            CancelLiveResolve();
             if (_nativePlayerBound && _stopRequestedFrame < 0) _stopRequestedFrame = Time.frameCount;
+        }
+
+        private void StopVideoPlayerIfActive()
+        {
+            if (!_videoPlayerActive) return;
+            _videoPlayerActive = false;
+            if (_videoPlayer != null)
+            {
+                _videoPlayer.Stop();
+            }
         }
 
         private void StopNativePlayer()
         {
             _stopRequestedFrame = -1;
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            StopNativeLivePlayerOnly();
+#endif
             if (!_nativePlayerBound) return;
             _nativePlayerBound = false;
-            if (_videoPlayer != null) _videoPlayer.Stop();
+            StopVideoPlayerIfActive();
         }
 
         public void Seek(double seconds)
         {
-            if (_videoPlayer == null || !_videoPlayer.canSetTime) return;
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            if (_usingNativeLivePlayer) return;
+#endif
+            if (_videoPlayer == null || !_videoPlayer.canSetTime || (_activeItem != null && _activeItem.IsLive)) return;
             double dur = DurationSeconds;
             double clamped = Math.Max(0.0, seconds);
             if (dur > 0.2) clamped = Math.Min(clamped, dur - 0.05);
@@ -525,10 +1462,32 @@ namespace PhotonVR.Playback
 
         public void SetMuted(bool muted)
         {
+            _muted = muted;
             if (_audioSource != null)
             {
                 _audioSource.mute = muted;
             }
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            if (_usingNativeLivePlayer)
+            {
+                ApplyNativeLiveVolume();
+            }
+#endif
+        }
+
+        public void SetVolume(float volume)
+        {
+            _volume = Mathf.Clamp01(volume);
+            if (_audioSource != null && (_audioFadeElapsed < 0f || _audioFadeElapsed >= AudioFadeDurationSec))
+            {
+                _audioSource.volume = _volume;
+            }
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            if (_usingNativeLivePlayer)
+            {
+                ApplyNativeLiveVolume();
+            }
+#endif
         }
 
         public void Release()
@@ -536,6 +1495,9 @@ namespace PhotonVR.Playback
             CancelLocalPreload();
             CancelActivePrepareInternal();
             _activeRequestId = -1;
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            DisposeNativeLivePlayer();
+#endif
             if (_videoPlayer != null)
             {
                 _videoPlayer.targetTexture = null;
@@ -578,6 +1540,9 @@ namespace PhotonVR.Playback
 
         private void OnVideoPrepared(VideoPlayer source)
         {
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            if (_usingNativeLivePlayer) return;
+#endif
             // Q1.3: Seal late native prepareCompleted callbacks from stopped/replaced attempts!
             if (!_preparing || _activeRequestId <= 0 || source == null || string.IsNullOrEmpty(_boundTargetUrl))
             {
@@ -605,6 +1570,8 @@ namespace PhotonVR.Playback
             int h = (int)source.height;
             if (w <= 0) w = 1080;
             if (h <= 0) h = 1920;
+            VideoWidth = w;
+            VideoHeight = h;
 
             float par = 1.0f;
             if (source.pixelAspectRatioDenominator > 0 && source.pixelAspectRatioNumerator > 0)
@@ -628,6 +1595,9 @@ namespace PhotonVR.Playback
 
         private void OnVideoFrameReady(VideoPlayer source, long frameIdx)
         {
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            if (_usingNativeLivePlayer) return;
+#endif
             // Q1.3: Strictly discard frames from superseded or unprepared attempts!
             if (_activeRequestId <= 0 || _boundPreparedRequestId != _activeRequestId)
             {
@@ -658,6 +1628,9 @@ namespace PhotonVR.Playback
 
         private void OnVideoError(VideoPlayer source, string message)
         {
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            if (_usingNativeLivePlayer) return;
+#endif
             if (_activeRequestId <= 0 || string.IsNullOrEmpty(_boundTargetUrl)) return;
             if (source != null && !string.IsNullOrEmpty(source.url) &&
                 !string.Equals(source.url, _boundTargetUrl, StringComparison.Ordinal))
@@ -674,6 +1647,9 @@ namespace PhotonVR.Playback
 
         private void OnVideoCompleted(VideoPlayer source)
         {
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            if (_usingNativeLivePlayer) return;
+#endif
             if (_activeRequestId <= 0 || _boundPreparedRequestId != _activeRequestId)
             {
                 return;
@@ -701,11 +1677,11 @@ namespace PhotonVR.Playback
                 return;
             }
 
-            // Q2.2: Bounded 2-slot RenderTexture reuse pool eliminates portrait<->landscape GPU alloc spikes!
+            // Q2.2: Bounded 4-slot RenderTexture reuse pool eliminates portrait<->landscape & VOD<->Live GPU alloc spikes!
             RenderTexture previous = _renderTexture;
             if (previous != null)
             {
-                _videoPlayer.targetTexture = null;
+                if (_videoPlayer != null) _videoPlayer.targetTexture = null;
                 bool alreadyInPool = false;
                 for (int i = 0; i < _rtPool.Count; i++)
                 {
@@ -751,9 +1727,10 @@ namespace PhotonVR.Playback
                 {
                     name = "VideoPathA_RT_" + targetW + "x" + targetH,
                     wrapMode = TextureWrapMode.Clamp,
-                    filterMode = FilterMode.Bilinear,
-                    useMipMap = false,
-                    autoGenerateMips = false
+                    filterMode = FilterMode.Trilinear,
+                    useMipMap = true,
+                    autoGenerateMips = true,
+                    anisoLevel = 8
                 };
                 _renderTexture.Create();
                 RenderTextureAllocationCount++;

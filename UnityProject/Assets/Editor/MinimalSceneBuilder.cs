@@ -111,8 +111,8 @@ namespace PhotonVR.Editor
             EditorUtility.SetDirty(vectorIconMat);
 
             // Exact panel aspect ratios matching actual quad sizes (fixes old corner deformation!)
-            Material topBarGlassMat = CreateGlassPanelMaterial("Mat_TopPillPlate.mat", 0.92f / 0.104f, 0.48f, new Color(0.042f, 0.052f, 0.068f, 0.62f), 0.009f, useBackdrop: true, renderQueue: 3100);
-            Material dockGlassMat = CreateGlassPanelMaterial("Mat_DockGlassPlate.mat", 1.002f / .29f, .235f, new Color(.052f, .054f, .061f, .71f), .003f, useBackdrop: true, renderQueue: 3100);
+            Material topBarGlassMat = CreateGlassPanelMaterial("Mat_TopPillPlate.mat", 1.14f / 0.104f, 0.48f, new Color(0.042f, 0.052f, 0.068f, 0.62f), 0.009f, useBackdrop: true, renderQueue: 3100);
+            Material dockGlassMat = CreateGlassPanelMaterial("Mat_DockGlassPlate.mat", 1.22f / .15f, .235f, new Color(.052f, .054f, .061f, .71f), .003f, useBackdrop: true, renderQueue: 3100);
             dockGlassMat.SetFloat("_TopDarken", 0.16f);
             var rim = new Color(0.84f, 0.93f, 1f, 0.29f);
             foreach (var plate in new[] { topBarGlassMat, dockGlassMat }) plate.SetColor("_RimColor", rim);
@@ -211,7 +211,7 @@ namespace PhotonVR.Editor
             // 4. P2 + Round 4 Q3/Q4 Top Group: ONE Rounded Smoked-Glass Capsule with Sliding Indicator Pill & Crisp 2x Oversampled CJK
             var topBar = new GameObject("TopGlassChannelBar");
 
-            var topPlate = CreateCleanQuad("TopGlassPlate", topBar.transform, new Vector3(0f, 0f, 0.008f), new Vector3(0.92f, 0.104f, 1f), topBarGlassMat);
+            var topPlate = CreateCleanQuad("TopGlassPlate", topBar.transform, new Vector3(0f, 0f, 0.008f), new Vector3(1.14f, 0.104f, 1f), topBarGlassMat);
             Object.DestroyImmediate(topPlate.GetComponent<Collider>());
             var topPlateCol = topPlate.AddComponent<BoxCollider>();
             topPlateCol.size = new Vector3(1f, 1f, 0.025f);
@@ -221,27 +221,36 @@ namespace PhotonVR.Editor
             Color tabHover = new Color(.76f, .92f, 1f, .16f);
             Color tabActive = new Color(1f, 1f, 1f, 0.20f);
 
-            // Q3: Single collisionless sliding selection capsule behind stationary Recommend / Following / Local text
-            var tabIndicatorQuad = CreateCleanQuad("TabSelectionPill", topBar.transform, new Vector3(-0.335f, 0f, 0.003f), new Vector3(0.194f, 0.078f, 1f), glassHighlightMat);
+            // Q3: Single collisionless sliding selection capsule behind stationary Recommend / Following / Live / Local text
+            const float topTabW = 0.172f;
+            var tabIndicatorQuad = CreateCleanQuad("TabSelectionPill", topBar.transform, new Vector3(-0.465f, 0f, 0.003f), new Vector3(topTabW, 0.078f, 1f), glassHighlightMat);
             Object.DestroyImmediate(tabIndicatorQuad.GetComponent<Collider>());
             var tabIndicator = topBar.AddComponent<SpatialTabIndicator>();
 
-            var btnRecommend = CreateGroupedTabButton(topBar.transform, "Btn_Recommend", "推荐", new Vector3(-0.335f, 0f, 0f), new Vector2(0.194f, 0.078f), new Vector2(0.200f, 0.098f), glassHighlightMat, tabNormal, tabHover, tabActive, fontSize: 33, fontStyle: FontStyle.Bold);
-            var btnFollowing = CreateGroupedTabButton(topBar.transform, "Btn_Following", "关注", new Vector3(-0.125f, 0f, 0f), new Vector2(0.194f, 0.078f), new Vector2(0.200f, 0.098f), glassHighlightMat, tabNormal, tabHover, tabActive, fontSize: 33, fontStyle: FontStyle.Bold);
-            var btnLocal = CreateGroupedTabButton(topBar.transform, "Btn_Local", "本地", new Vector3(0.085f, 0f, 0f), new Vector2(0.194f, 0.078f), new Vector2(0.200f, 0.098f), glassHighlightMat, tabNormal, tabHover, tabActive, fontSize: 33, fontStyle: FontStyle.Bold);
+            var btnRecommend = CreateGroupedTabButton(topBar.transform, "Btn_Recommend", "推荐", new Vector3(-0.465f, 0f, 0f), new Vector2(topTabW, 0.078f), new Vector2(0.178f, 0.098f), glassHighlightMat, tabNormal, tabHover, tabActive, fontSize: 32, fontStyle: FontStyle.Bold);
+            var btnFollowing = CreateGroupedTabButton(topBar.transform, "Btn_Following", "关注", new Vector3(-0.283f, 0f, 0f), new Vector2(topTabW, 0.078f), new Vector2(0.178f, 0.098f), glassHighlightMat, tabNormal, tabHover, tabActive, fontSize: 32, fontStyle: FontStyle.Bold);
+            var btnLive = CreateGroupedTabButton(topBar.transform, "Btn_Live", "直播", new Vector3(-0.101f, 0f, 0f), new Vector2(topTabW, 0.078f), new Vector2(0.178f, 0.098f), glassHighlightMat, tabNormal, tabHover, tabActive, fontSize: 32, fontStyle: FontStyle.Bold);
+            var btnLocal = CreateGroupedTabButton(topBar.transform, "Btn_Local", "本地", new Vector3(0.081f, 0f, 0f), new Vector2(topTabW, 0.078f), new Vector2(0.178f, 0.098f), glassHighlightMat, tabNormal, tabHover, tabActive, fontSize: 32, fontStyle: FontStyle.Bold);
             tabIndicator.Configure(
                 tabIndicatorQuad.transform,
                 tabIndicatorQuad.GetComponent<MeshRenderer>(),
-                new[] { btnRecommend, btnFollowing, btnLocal },
-                new[] { 0.194f, 0.194f, 0.194f },
+                new[] { btnRecommend, btnFollowing, btnLive, btnLocal },
+                new[] { topTabW, topTabW, topTabW, topTabW },
                 0.078f);
 
-            var topDivider = CreateCleanQuad("TopDivider", topBar.transform, new Vector3(0.208f, 0f, -0.002f), new Vector3(0.0025f, 0.048f, 1f), dividerMat);
+            var topDivider = CreateCleanQuad("TopDivider", topBar.transform, new Vector3(0.192f, 0f, -0.002f), new Vector3(0.0025f, 0.048f, 1f), dividerMat);
             Object.DestroyImmediate(topDivider.GetComponent<Collider>());
 
-            var btnLogin = CreateGroupedTabButton(topBar.transform, "Btn_Login", "登录", new Vector3(0.335f, 0f, 0f), new Vector2(0.194f, 0.078f), new Vector2(0.200f, 0.098f), glassHighlightMat, tabNormal, tabHover, new Color(0.115f, 0.138f, 0.172f, 0.84f), fontSize: 33, fontStyle: FontStyle.Bold);
+            var btnLogin = CreateGroupedTabButton(topBar.transform, "Btn_Login", "登录", new Vector3(0.315f, 0f, 0f), new Vector2(topTabW, 0.078f), new Vector2(0.178f, 0.098f), glassHighlightMat, tabNormal, tabHover, new Color(0.115f, 0.138f, 0.172f, 0.84f), fontSize: 32, fontStyle: FontStyle.Bold);
+
+            var dismiss = CreateGroupedTabButton(topBar.transform, "Btn_Dismiss", "×", new Vector3(0.478f, 0f, 0f),
+                new Vector2(0.078f, 0.078f), new Vector2(0.096f, 0.098f), glassHighlightMat,
+                new Color(1f, 1f, 1f, 0.08f), new Color(1f, 1f, 1f, 0.24f), new Color(1f, 1f, 1f, 0.28f),
+                fontSize: 34, fontStyle: FontStyle.Bold);
+            dismiss.ConfigureTabBehavior(stationaryText: true, useExternalActivePill: false);
 
             var chrome = BuildPlayerBars(screenRoot.transform, glassHighlightMat, tooltipGlassMat);
+            var liveHud = BuildLiveHudControls(chrome.Header.transform);
             var bottomDock = Child("PositionControllerBar", screenRoot.transform);
             var bottomDockChrome = Child("PlayerOverlays", screenRoot.transform, 0f, 0f, -.085f);
             var dockPlaybackContent = Child("Channels", bottomDockChrome.transform);
@@ -314,9 +323,6 @@ namespace PhotonVR.Editor
                 glassHighlightMat, vectorIconMat, null, Vector3.zero,
                 transportPlate, transportHover, tabActive, TextPrimary, TextPrimary, fillOnActive: false);
 
-            var dismiss = CreateGroupedTabButton(dockPlaybackContent.transform, "Btn_Dismiss", "关闭", new Vector3(.39f,rowY,rowZ),
-                new Vector2(.16f,.08f), new Vector2(.17f,.09f), glassHighlightMat, transportPlate, transportHover, tabActive);
-
             var btnNext = CreateGroupedIconButton(
                 dockPlaybackContent.transform, "Btn_Next", 7, "下一条", new Vector3(.161f, rowY, rowZ),
                 transportSize, transportHit, .049f,
@@ -327,14 +333,12 @@ namespace PhotonVR.Editor
                 new Vector3(0, rowY, -.017f), new Vector2(192,58), "", 28, TextAnchor.MiddleCenter, FontStyle.Normal, TextPrimary);
             tabIndicator.ConfigurePosition(channelPosition);
             dockPlaybackContent.SetActive(false);
-            // R16: Photon-style channel panel keeps only the channel tabs. Swipe replaces prev/next,
-            // the system volume replaces mute, and clicking outside closes the panel.
+            // Keep channel tabs + explicit close (×) button on TopGlassChannelBar; swipe replaces prev/next.
             btnMute.gameObject.SetActive(false);
             btnPrev.gameObject.SetActive(false);
             btnNext.gameObject.SetActive(false);
-            dismiss.gameObject.SetActive(false);
             channelPosition.transform.parent.gameObject.SetActive(false);
-            dockBg.transform.localScale = new Vector3(1.002f, .15f, 1f);
+            dockBg.transform.localScale = new Vector3(1.22f, .15f, 1f);
             topBar.transform.localPosition = new Vector3(0f, 0f, -.025f);
             // Settings share the overlay plane with channels.
             var moreMenuRoot = new GameObject("MoreMenuGlassPanel");
@@ -815,6 +819,7 @@ namespace PhotonVR.Editor
                 chrome.More, btnImmersive, moreMenuRoot, errorBannerRoot, errorLabel, dockGlassMat, hudVisibility, toastBannerRoot, toastLabel, btnReturnPanel, btnResetLayout, cornerHandles);
             playerCtrl.WireRound4Controls(tabIndicator);
             playerCtrl.WireRound5LayoutControls(dockPlaybackContent, btnMoreBack, topPlate.transform, topPlate.GetComponent<MeshRenderer>());
+            playerCtrl.WireLiveControls(btnLive, liveHud.Root, liveHud.StatusLabel, liveHud.QualityButton);
             playerCtrl.WireEnvironmentSystem(
                 scenePickerModal, builtEnvs.WarmLoungeRoot, builtEnvs.DuskLakeRoot, builtEnvs.MoonlitCloudsRoot, builtEnvs.MarsRoot, builtEnvs.HomeTheaterRoot);
 

@@ -19,7 +19,8 @@ namespace PhotonVR.Core
         AuthExpired = 4,
         SourceEmpty = 5,
         UnsupportedFormat = 6,
-        Unknown = 7
+        Unknown = 7,
+        StreamEnded = 8
     }
 
     public enum PlaybackState
@@ -69,6 +70,14 @@ namespace PhotonVR.Core
     }
 
     [Serializable]
+    public sealed class LiveQualityOption
+    {
+        public string Key = "";
+        public string Label = "";
+        public string Url = "";
+    }
+
+    [Serializable]
     public sealed class MediaItem
     {
         public string Id = "";
@@ -81,6 +90,15 @@ namespace PhotonVR.Core
         public float PixelAspectRatio = 1.0f;
         public double DurationSeconds = 0.0;
         public bool IsDemo = false;
+        public bool IsLive = false;
+        public string LiveRoomId = "";
+        public string LiveWebRid = "";
+        public string CoverUrl = "";
+        public string AuthorAvatarUrl = "";
+        public long ViewerCount = 0;
+        public bool NeedsStreamResolve = false;
+        public string ActiveQualityKey = "";
+        public List<LiveQualityOption> QualityOptions = new List<LiveQualityOption>();
         public MediaSourceCapabilities Capabilities = new MediaSourceCapabilities();
 
         /// <summary>

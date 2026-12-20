@@ -36,6 +36,8 @@ namespace PhotonVR.UI
         private const float ScrollStepCanvasPx = 180f; // ~90 mm per notch
         private const int CollapseGraphemeLimit = 56;
         private const int CollapseLineLimit = 3;
+        private const int MaxLiveChatRows = 200;
+        private const float LiveAutoScrollThresholdPx = 120f;
         private static readonly float[] CandidateYawOffsetsDeg = { 12f, 8f, 4f, 0f };
 
         private sealed class RowVisual
@@ -97,7 +99,13 @@ namespace PhotonVR.UI
         private float _lastScaleMult = -1f;
         private bool _layoutDirty;
 
+        private bool _isLiveChatMode;
+        private string _liveRoomTitle = "";
+        private long _liveViewerCount;
+        private bool _liveScrollToBottomPending;
+
         public bool IsOpen => drawerRoot != null && drawerRoot.activeSelf;
+        public bool IsLiveChatMode => _isLiveChatMode;
         public Transform DrawerRootTransform => drawerRoot != null ? drawerRoot.transform : null;
         public int LoadedCount => _comments.Count;
         public long TotalCount => _totalCommentCount;
@@ -216,12 +224,27 @@ namespace PhotonVR.UI
             if (_layoutDirty && _comments.Count > 0)
             {
                 _layoutDirty = false;
-                RebuildRowLayout(preserveScrollRatio: true);
+                if (_isLiveChatMode && _liveScrollToBottomPending)
+                {
+                    RebuildRowLayout(preserveScrollRatio: false);
+                    _scrollPx = _maxScrollPx;
+                    ApplyScrollAndVisibleRows();
+                    if (_relayoutFrames <= 0) _liveScrollToBottomPending = false;
+                    UpdateHeaderAndFooter();
+                }
+                else
+                {
+                    RebuildRowLayout(preserveScrollRatio: true);
+                }
             }
         }
 
         public void OpenForMedia(string mediaId, ICommentCapability source, Action onClosed)
         {
+            _isLiveChatMode = false;
+            _liveRoomTitle = "";
+            _liveViewerCount = 0;
+            _liveScrollToBottomPending = false;
             _onClosed = onClosed;
             _openSeq++;
 
@@ -235,10 +258,143 @@ namespace PhotonVR.UI
             LoadForMedia(mediaId, source);
         }
 
+        public void OpenForLiveChat(
+            string roomTitle,
+            long viewerCount,
+            IReadOnlyList<LiveChatMessage> initialMessages,
+            Action onClosed)
+        {
+            CancelPendingLoad();
+            _onClosed = onClosed;
+            _openSeq++;
+            _isLiveChatMode = true;
+            _liveRoomTitle = roomTitle ?? "";
+            _liveViewerCount = Math.Max(0, viewerCount);
+            _activeMediaId = "";
+            _activeSource = null;
+            _comments.Clear();
+            _expandedIndices.Clear();
+            _totalCommentCount = -1;
+            _nextCursor = "";
+            _hasMore = false;
+            _isLoading = false;
+            _isLoadingMore = false;
+            _errorMessage = null;
+            _scrollPx = 0f;
+            _totalContentPx = 0f;
+            _maxScrollPx = 0f;
+            _liveScrollToBottomPending = true;
+
+            PositionInFov(out float chosenYawDeg, out float relAngleDeg, out bool bothEyesInMargin, out bool closeBtnVisible);
+            if (drawerRoot != null) drawerRoot.SetActive(true);
+
+            Debug.Log(string.Format(
+                "[PhotonLive] ChatOpen seq={0} viewers={1} initial={2} chosenYawDeg={3:F1} relAngleDeg={4:F2}",
+                _openSeq, _liveViewerCount, initialMessages != null ? initialMessages.Count : 0, chosenYawDeg, relAngleDeg));
+
+            if (initialMessages != null && initialMessages.Count > 0)
+            {
+                int startIdx = Math.Max(0, initialMessages.Count - MaxLiveChatRows);
+                for (int i = startIdx; i < initialMessages.Count; i++)
+                {
+                    LiveChatMessage msg = initialMessages[i];
+                    if (msg == null || string.IsNullOrWhiteSpace(msg.Text)) continue;
+                    _comments.Add(ToLiveCommentEntry(msg));
+                }
+            }
+
+            if (_comments.Count == 0)
+            {
+                HideAllRows();
+                ShowStatusText("等待直播弹幕…");
+            }
+            else
+            {
+                HideStatusText();
+                RebuildRowLayout(preserveScrollRatio: false);
+                _scrollPx = _maxScrollPx;
+                ApplyScrollAndVisibleRows();
+            }
+            UpdateHeaderAndFooter();
+        }
+
+        public void AppendLiveMessage(LiveChatMessage msg)
+        {
+            if (!_isLiveChatMode || msg == null || string.IsNullOrWhiteSpace(msg.Text)) return;
+
+            bool wasNearBottom = _comments.Count == 0 || (_maxScrollPx - _scrollPx) <= LiveAutoScrollThresholdPx;
+            _comments.Add(ToLiveCommentEntry(msg));
+
+            int removed = 0;
+            while (_comments.Count > MaxLiveChatRows)
+            {
+                _comments.RemoveAt(0);
+                removed++;
+            }
+            if (removed > 0 && _expandedIndices.Count > 0)
+            {
+                var shifted = new HashSet<int>();
+                foreach (int idx in _expandedIndices)
+                {
+                    if (idx >= removed) shifted.Add(idx - removed);
+                }
+                _expandedIndices.Clear();
+                foreach (int idx in shifted) _expandedIndices.Add(idx);
+            }
+
+            if (!IsOpen)
+            {
+                _layoutDirty = true;
+                return;
+            }
+
+            float removedHeight = 0f;
+            if (!wasNearBottom && removed > 0)
+            {
+                for (int r = 0; r < removed && r < _rowHeights.Count; r++) removedHeight += _rowHeights[r];
+            }
+
+            HideStatusText();
+            RebuildRowLayout(preserveScrollRatio: false);
+            if (wasNearBottom)
+            {
+                _scrollPx = _maxScrollPx;
+                _liveScrollToBottomPending = true;
+                ApplyScrollAndVisibleRows();
+            }
+            else if (removedHeight > 0f)
+            {
+                _scrollPx = Mathf.Clamp(_scrollPx - removedHeight, 0f, _maxScrollPx);
+                ApplyScrollAndVisibleRows();
+            }
+            UpdateHeaderAndFooter();
+        }
+
+        public void UpdateLiveViewerCount(long viewerCount)
+        {
+            long next = Math.Max(0, viewerCount);
+            if (_liveViewerCount == next) return;
+            _liveViewerCount = next;
+            if (_isLiveChatMode) UpdateHeaderAndFooter();
+        }
+
+        private static CommentEntry ToLiveCommentEntry(LiveChatMessage msg)
+        {
+            return new CommentEntry
+            {
+                CommentId = "",
+                Author = string.IsNullOrWhiteSpace(msg.Author) ? "观众" : msg.Author.Trim(),
+                Text = msg.Text.Trim(),
+                LikeCount = 0
+            };
+        }
+
         public void Close()
         {
             CancelPendingLoad();
             _openSeq++;
+            _isLiveChatMode = false;
+            _liveScrollToBottomPending = false;
             bool wasOpen = drawerRoot != null && drawerRoot.activeSelf;
             if (drawerRoot != null) drawerRoot.SetActive(false);
             if (wasOpen)
@@ -275,6 +431,10 @@ namespace PhotonVR.UI
         public void Clear()
         {
             CancelPendingLoad();
+            _isLiveChatMode = false;
+            _liveRoomTitle = "";
+            _liveViewerCount = 0;
+            _liveScrollToBottomPending = false;
             _activeMediaId = "";
             _activeSource = null;
             _comments.Clear();
@@ -296,6 +456,10 @@ namespace PhotonVR.UI
         public async void LoadForMedia(string mediaId, ICommentCapability source)
         {
             CancelPendingLoad();
+            _isLiveChatMode = false;
+            _liveRoomTitle = "";
+            _liveViewerCount = 0;
+            _liveScrollToBottomPending = false;
             _comments.Clear();
             _expandedIndices.Clear();
             _totalCommentCount = -1;
@@ -470,6 +634,7 @@ namespace PhotonVR.UI
             EnsureLayoutUpToDate();
             if (_maxScrollPx <= 0.5f) return;
             _scrollPx = Mathf.Clamp(_scrollPx + deltaRows * ScrollStepCanvasPx, 0f, _maxScrollPx);
+            if (_isLiveChatMode) _liveScrollToBottomPending = (_maxScrollPx - _scrollPx) <= LiveAutoScrollThresholdPx;
             ApplyScrollAndVisibleRows();
             UpdateHeaderAndFooter();
         }
@@ -480,6 +645,7 @@ namespace PhotonVR.UI
             EnsureLayoutUpToDate();
             if (_maxScrollPx <= 0.5f) return;
             _scrollPx = Mathf.Clamp(_scrollPx + deltaCanvasPx, 0f, _maxScrollPx);
+            if (_isLiveChatMode) _liveScrollToBottomPending = (_maxScrollPx - _scrollPx) <= LiveAutoScrollThresholdPx;
             ApplyScrollAndVisibleRows();
             UpdateHeaderAndFooter();
         }
@@ -899,6 +1065,41 @@ namespace PhotonVR.UI
 
         private void UpdateHeaderAndFooter()
         {
+            if (_isLiveChatMode)
+            {
+                if (headerLabel != null)
+                {
+                    headerLabel.text = _liveViewerCount > 0
+                        ? $"直播聊天 · {CompactLikes(_liveViewerCount)}人"
+                        : "直播聊天";
+                }
+
+                bool scrolledUp = _comments.Count > 0 && (_maxScrollPx - _scrollPx) > LiveAutoScrollThresholdPx;
+                if (btnAction != null)
+                {
+                    btnAction.gameObject.SetActive(scrolledUp);
+                    if (scrolledUp)
+                    {
+                        btnAction.SetLabel("回到底部");
+                        btnAction.Interactable = true;
+                    }
+                }
+
+                if (footerLabel != null)
+                {
+                    if (_comments.Count > 0)
+                    {
+                        string status = scrolledUp ? "已暂停自动滚动" : "实时滚动中";
+                        footerLabel.text = $"{status}  ·  共 {_comments.Count} 条  ·  右摇杆滚动";
+                    }
+                    else
+                    {
+                        footerLabel.text = "实时聊天已连接  ·  点击空白或 × 关闭";
+                    }
+                }
+                return;
+            }
+
             if (headerLabel != null)
             {
                 if (_totalCommentCount > 0 && _totalCommentCount > _comments.Count)
@@ -969,6 +1170,14 @@ namespace PhotonVR.UI
 
         private void HandleActionClicked()
         {
+            if (_isLiveChatMode)
+            {
+                _scrollPx = _maxScrollPx;
+                _liveScrollToBottomPending = true;
+                ApplyScrollAndVisibleRows();
+                UpdateHeaderAndFooter();
+                return;
+            }
             if (_isLoading || _isLoadingMore) return;
             if (!string.IsNullOrEmpty(_errorMessage))
             {

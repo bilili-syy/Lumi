@@ -25,8 +25,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * In-process loopback-only (127.0.0.1) hybrid Cache + Progressive HTTP Range proxy for Unity VideoPlayer (Path A).
@@ -39,6 +45,7 @@ import java.util.concurrent.Executors;
 public final class LocalStreamProxy {
     private static final int MAX_REGISTERED_ITEMS = 128;
     private static final long RESOLVED_URL_TTL_MS = 8L * 60L * 1000L;
+    private static final long TAIL_FAST_VALIDATE_MS = 25L;
     private static final String DOUYIN_REFERER = "https://www.douyin.com/";
 
     private static final class ResolvedEntry {
@@ -53,6 +60,7 @@ public final class LocalStreamProxy {
 
     private final CookieStore cookies;
     private final VideoCacheManager videoCache;
+    private final LiveStreamProxy liveProxy;
     private final Map<String, List<String>> candidateMap = Collections.synchronizedMap(
             new LinkedHashMap<String, List<String>>(64, 0.75f, true) {
                 @Override
@@ -84,6 +92,26 @@ public final class LocalStreamProxy {
     public LocalStreamProxy(CookieStore cookies, VideoCacheManager videoCache) {
         this.cookies = cookies;
         this.videoCache = videoCache;
+        this.liveProxy = new LiveStreamProxy(this, cookies);
+    }
+
+    public LiveStreamProxy getLiveProxy() {
+        return liveProxy;
+    }
+
+    int getLocalPort() {
+        return localPort;
+    }
+
+    int ensureStartedAndGetPort() throws IOException {
+        if (!running || localPort <= 0) {
+            start();
+        }
+        return localPort;
+    }
+
+    ExecutorService getWorkerPool() {
+        return workerPool;
     }
 
     public synchronized void start() throws IOException {
@@ -122,6 +150,7 @@ public final class LocalStreamProxy {
             warmUpPool = null;
         }
         abortStreamsExcept(null);
+        liveProxy.stop();
         resolvedUrlCache.clear();
         localPort = -1;
     }
@@ -312,6 +341,11 @@ public final class LocalStreamProxy {
                 }
             }
 
+            if (path.startsWith("/live/")) {
+                liveProxy.handleRequest(sock, method, path, rangeHeader);
+                return;
+            }
+
             if (!path.startsWith("/video/")) {
                 writeSimpleStatus(sock.getOutputStream(), "404 Not Found");
                 return;
@@ -426,20 +460,110 @@ public final class LocalStreamProxy {
         return id == null ? "?" : (id.length() > 6 ? id.substring(id.length() - 6) : id);
     }
 
-    private boolean serveJoined(OutputStream out, String itemId, StreamPrefix hit, boolean partial) throws IOException {
+    private boolean serveJoined(OutputStream out, final String itemId, final StreamPrefix hit, boolean partial) throws IOException {
+        ExecutorService pool = workerPool;
+        if (pool == null) {
+            return serveJoinedSync(out, itemId, hit, partial);
+        }
+
+        final AtomicBoolean abandoned = new AtomicBoolean(false);
+        final AtomicReference<HttpURLConnection> tailRef = new AtomicReference<HttpURLConnection>();
+        Future<HttpURLConnection> tailFuture;
+        try {
+            tailFuture = pool.submit(() -> {
+                if (abandoned.get()) return null;
+                HttpURLConnection c = openFollowingRedirects(
+                        hit.edge, "GET", "bytes=" + hit.bytes.length + "-", 0, null, itemId);
+                if (c != null) {
+                    tailRef.set(c);
+                    if (abandoned.get()) {
+                        untrackUpstream(itemId, c);
+                        c.disconnect();
+                        return null;
+                    }
+                }
+                return c;
+            });
+        } catch (java.util.concurrent.RejectedExecutionException shuttingDown) {
+            return false;
+        }
+
         HttpURLConnection tail = null;
         boolean committed = false;
         try {
-            tail = openFollowingRedirects(hit.edge, "GET", "bytes=" + hit.bytes.length + "-", 0);
+            // Brief grace check: if edge responds immediately (e.g. loopback / fast local test),
+            // validate ETag before committing so a changed representation falls back to bytes=0-.
+            // Otherwise flush headers + 1 MB RAM prefix immediately while tail connects in parallel.
+            try {
+                tail = tailFuture.get(TAIL_FAST_VALIDATE_MS, TimeUnit.MILLISECONDS);
+                if (!hit.acceptsTail(tail)) {
+                    synchronized (this) { if (prefix == hit) prefix = null; }
+                    return false;
+                }
+            } catch (TimeoutException pending) {
+                // Tail still connecting over network: proceed to flush prefix at ~0ms TTFB.
+            }
+
+            committed = true;
+            hit.writeHeader(out, partial, 0, hit.total - 1);
+            out.write(hit.bytes);
+            out.flush();
+
+            if (tail == null) {
+                tail = tailFuture.get();
+                if (!hit.acceptsTail(tail)) {
+                    synchronized (this) { if (prefix == hit) prefix = null; }
+                    throw new IOException("Tail representation changed after prefix flush");
+                }
+            }
+
+            try (InputStream in = tail.getInputStream()) {
+                byte[] buffer = new byte[65536];
+                int count;
+                while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+                out.flush();
+                return true;
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            if (committed) throw new IOException("Interrupted waiting for joined tail", ie);
+            return false;
+        } catch (ExecutionException ee) {
+            Throwable cause = ee.getCause();
+            if (committed) {
+                if (cause instanceof IOException) throw (IOException) cause;
+                throw new IOException("Joined tail open failed", cause);
+            }
+            return false;
+        } catch (IOException failure) {
+            if (committed) throw failure;
+            return false;
+        } finally {
+            abandoned.set(true);
+            HttpURLConnection connToClose = tail != null ? tail : tailRef.getAndSet(null);
+            if (connToClose != null) {
+                untrackUpstream(itemId, connToClose);
+                connToClose.disconnect();
+            } else if (!tailFuture.isDone()) {
+                tailFuture.cancel(false);
+            }
+        }
+    }
+
+    private boolean serveJoinedSync(OutputStream out, String itemId, StreamPrefix hit, boolean partial) throws IOException {
+        HttpURLConnection tail = null;
+        boolean committed = false;
+        try {
+            tail = openFollowingRedirects(hit.edge, "GET", "bytes=" + hit.bytes.length + "-", 0, null, itemId);
             if (!hit.acceptsTail(tail)) {
                 synchronized (this) { if (prefix == hit) prefix = null; }
                 return false;
             }
-            trackUpstream(itemId, tail);
             try (InputStream in = tail.getInputStream()) {
                 committed = true;
                 hit.writeHeader(out, partial, 0, hit.total - 1);
                 out.write(hit.bytes);
+                out.flush();
                 byte[] buffer = new byte[65536];
                 int count;
                 while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
@@ -616,10 +740,16 @@ public final class LocalStreamProxy {
 
     private HttpURLConnection openFollowingRedirects(String urlStr, String method, String rangeHeader, int depth)
             throws IOException {
-        return openFollowingRedirects(urlStr, method, rangeHeader, depth, null);
+        return openFollowingRedirects(urlStr, method, rangeHeader, depth, null, null);
     }
 
     private HttpURLConnection openFollowingRedirects(String urlStr, String method, String rangeHeader, int depth, WarmRequest job)
+            throws IOException {
+        return openFollowingRedirects(urlStr, method, rangeHeader, depth, job, null);
+    }
+
+    private HttpURLConnection openFollowingRedirects(String urlStr, String method, String rangeHeader, int depth,
+                                                     WarmRequest job, String trackItemId)
             throws IOException {
         if (depth > 5) return null;
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
@@ -647,15 +777,23 @@ public final class LocalStreamProxy {
             }
         }
 
+        if (trackItemId != null) {
+            trackUpstream(trackItemId, conn);
+        }
         int code;
         try { code = conn.getResponseCode(); }
-        catch (IOException error) { conn.disconnect(); throw error; }
+        catch (IOException error) {
+            if (trackItemId != null) untrackUpstream(trackItemId, conn);
+            conn.disconnect();
+            throw error;
+        }
         if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
             String loc = conn.getHeaderField("Location");
+            if (trackItemId != null) untrackUpstream(trackItemId, conn);
             conn.disconnect();
             if (loc == null || loc.isEmpty()) return null;
             URL next = new URL(new URL(urlStr), loc);
-            return openFollowingRedirects(next.toString(), method, rangeHeader, depth + 1, job);
+            return openFollowingRedirects(next.toString(), method, rangeHeader, depth + 1, job, trackItemId);
         }
         return conn;
     }

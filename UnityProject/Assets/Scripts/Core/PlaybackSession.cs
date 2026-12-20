@@ -202,7 +202,7 @@ namespace PhotonVR.Core
         /// R2 + Q3: Atomically commits an already-fetched valid candidate first page without re-running LoadPageAsync
         /// or tearing down the previous session until valid playable items are ready.
         /// </summary>
-        public bool CommitPrefetchedSource(IMediaSource source, MediaPageResult firstPage, int initialIndex = 0, bool autoAdvance = false)
+        public bool CommitPrefetchedSource(IMediaSource source, MediaPageResult firstPage, int initialIndex = 0, bool autoAdvance = false, int transitionDirection = 0)
         {
             if (source == null || firstPage == null || firstPage.Error != PlaybackErrorKind.None || firstPage.Items == null || firstPage.Items.Count == 0)
             {
@@ -217,9 +217,10 @@ namespace PhotonVR.Core
             }
 
             int targetIndex = Math.Max(0, Math.Min(initialIndex, deduped.Count - 1));
+            int clampedDir = Math.Max(-1, Math.Min(1, transitionDirection));
             if (BeforeSwitchHandover != null)
             {
-                BeforeSwitchHandover(deduped[targetIndex], 0);
+                BeforeSwitchHandover(deduped[targetIndex], clampedDir);
             }
 
             ++_sourceEpoch;
@@ -238,7 +239,7 @@ namespace PhotonVR.Core
             _consecutiveRetries = 0;
             LastError = null;
 
-            return SelectIndexInternal(targetIndex, direction: 0, fireBeforeHandover: false);
+            return SelectIndexInternal(targetIndex, direction: clampedDir, fireBeforeHandover: false);
         }
 
         public List<MediaItem> CopyQueueSnapshot()
@@ -436,7 +437,8 @@ namespace PhotonVR.Core
 
         public void Seek(double seconds)
         {
-            if (_committedItem != null && _committedItem.Capabilities != null && !_committedItem.Capabilities.SupportsSeek)
+            if (_committedItem != null &&
+                (_committedItem.IsLive || (_committedItem.Capabilities != null && !_committedItem.Capabilities.SupportsSeek)))
             {
                 return;
             }
@@ -446,6 +448,28 @@ namespace PhotonVR.Core
                 seconds = 0.0;
             }
             _backend.Seek(seconds);
+        }
+
+        public bool SwitchCurrentQuality(string qualityKey, string newUrl)
+        {
+            if (_committedItem == null || !_committedItem.IsLive || string.IsNullOrEmpty(newUrl))
+            {
+                return false;
+            }
+
+            _committedItem.ActiveQualityKey = qualityKey ?? "";
+            _committedItem.Uri = newUrl;
+            _pendingItem = _committedItem;
+            _consecutiveRetries = 0;
+            _hasPendingGeometry = false;
+            LastError = null;
+
+            long reqId = ++_requestSeq;
+            _switchSeq = reqId;
+            _backend.StopAudioImmediately();
+            SetState(PlaybackState.Preparing);
+            _backend.Prepare(_committedItem, reqId);
+            return true;
         }
 
         public void SetMuted(bool muted)
@@ -690,10 +714,10 @@ namespace PhotonVR.Core
             }
 
             // Trigger bounded single-next-item preload only after active playback stabilizes.
-            if (_currentIndex + 1 < _queue.Count)
+            if ((_committedItem == null || !_committedItem.IsLive) && _currentIndex + 1 < _queue.Count)
             {
                 MediaItem nextItem = _queue[_currentIndex + 1];
-                if (nextItem != null && nextItem.Capabilities != null && nextItem.Capabilities.CanPreload)
+                if (nextItem != null && !nextItem.IsLive && nextItem.Capabilities != null && nextItem.Capabilities.CanPreload)
                 {
                     if (PreloadNextRequested != null)
                     {
@@ -775,6 +799,18 @@ namespace PhotonVR.Core
         {
             if (reqId != _requestSeq)
             {
+                return;
+            }
+            if (_committedItem != null && _committedItem.IsLive)
+            {
+                ++_requestSeq;
+                _hasPendingGeometry = false;
+                RaiseError(new PlaybackErrorInfo(
+                    PlaybackErrorKind.StreamEnded,
+                    "主播已下播或直播连接已断开",
+                    canRetry: true,
+                    canSkip: _queue.Count > 1,
+                    canFallbackToLocal: _localFallbackSource != null && _localFallbackSource != _activeSource));
                 return;
             }
             if (State == PlaybackState.Playing && CanCurrentlyPlay())

@@ -6,11 +6,12 @@ using UnityEngine.UI;
 
 namespace PhotonVR.UI
 {
-    // Coordinates are derived from the video clock, never from wall time. A seek only
-    // reconstructs the short interval in which a bullet could still be on screen.
+    // Coordinates are derived from the video clock in VOD mode, or wall clock in live mode.
+    // A VOD seek only reconstructs the short interval in which a bullet could still be on screen.
     public sealed class SpatialDanmakuLayer : MonoBehaviour
     {
         private const float Oversample = 2.0f;
+        private const int MaxRealtimeQueue = 64;
 
         private sealed class Bullet
         {
@@ -23,15 +24,24 @@ namespace PhotonVR.UI
             public bool Personal;
         }
 
+        private struct RealtimeBullet
+        {
+            public string Text;
+            public bool Personal;
+        }
+
         private RectTransform _viewport;
         private readonly List<Bullet> _active = new List<Bullet>(20);
         private readonly Stack<Bullet> _pool = new Stack<Bullet>(20);
+        private readonly Queue<RealtimeBullet> _realtimeQueue = new Queue<RealtimeBullet>(MaxRealtimeQueue);
         private readonly float[] _tails = new float[7];
         private IReadOnlyList<DanmakuItem> _items;
         private int _next, _baseSize = 40, _fontSize = 80, _lanes = 5;
         private float _speed = 1f;
         private double _last = -1;
+        private double _lastWall = -1;
         private bool _enabled = true;
+        private bool _liveMode;
         private float Width => _viewport.sizeDelta.x;
         private float Height => _viewport.sizeDelta.y;
         // Limit the character rate on wide windows. A line should not race past on a landscape clip.
@@ -39,10 +49,11 @@ namespace PhotonVR.UI
         private int LaneCount => Mathf.Clamp(Mathf.FloorToInt(.42f * Height / (_fontSize * 1.4f)), 1, _lanes);
         public int ActiveBulletCount => _active.Count;
         public int ScheduledCount => _items?.Count ?? 0;
+        public bool IsLiveMode => _liveMode;
         public bool DanmakuEnabled
         {
             get => _enabled;
-            set { if (_enabled != value) { _enabled = value; ResetPositions(); } }
+            set { if (_enabled != value) { _enabled = value; _realtimeQueue.Clear(); ResetPositions(); } }
         }
 
         private void Awake() => EnsureCanvas();
@@ -92,22 +103,43 @@ namespace PhotonVR.UI
 
         public void LoadItems(IReadOnlyList<DanmakuItem> sorted)
         {
+            if (_liveMode && sorted != null) return;
             _items = sorted;
+            _realtimeQueue.Clear();
             ResetPositions();
         }
 
         public void ClearAll() => LoadItems(null);
 
+        public void SetLiveMode(bool live)
+        {
+            if (_liveMode == live) return;
+            _liveMode = live;
+            _realtimeQueue.Clear();
+            ResetPositions();
+        }
+
+        public void PushRealtime(string text, bool isPersonal = false)
+        {
+            if (!_enabled || !_liveMode) return;
+            string clean = DanmakuTimeline.Clean(text);
+            if (string.IsNullOrEmpty(clean)) return;
+            while (_realtimeQueue.Count >= MaxRealtimeQueue) _realtimeQueue.Dequeue();
+            _realtimeQueue.Enqueue(new RealtimeBullet { Text = clean, Personal = isPersonal });
+        }
+
         private void ResetPositions()
         {
             for (int i = _active.Count - 1; i >= 0; --i) Recycle(i);
             _last = -1;
+            _lastWall = -1;
             _next = 0;
         }
 
         public void Tick(double seconds)
         {
-            if (!_enabled || _items == null || !(seconds >= 0) || double.IsInfinity(seconds) || seconds == _last) return;
+            if (_liveMode || !_enabled || _items == null || !(seconds >= 0) || double.IsInfinity(seconds) || seconds == _last) return;
+            EnsureCanvas();
             if (_last < 0 || seconds < _last - .08 || seconds > _last + .6)
             {
                 ResetPositions();
@@ -122,51 +154,83 @@ namespace PhotonVR.UI
             }
             else if (seconds < _last) return;
             _last = seconds;
+            AdvanceActive(seconds);
+            while (_next < _items.Count && _items[_next].TimeSeconds <= seconds)
+            {
+                var item = _items[_next++];
+                TrySpawnBullet(item.TimeSeconds, seconds, item.Text, item.IsPersonal);
+            }
+        }
+
+        public void TickRealtime(double wallSeconds)
+        {
+            if (!_liveMode || !_enabled || !(wallSeconds >= 0) || double.IsInfinity(wallSeconds) || double.IsNaN(wallSeconds)) return;
+            EnsureCanvas();
+            if (_lastWall >= 0 && (wallSeconds < _lastWall - 0.1 || wallSeconds > _lastWall + 5.0))
+            {
+                ResetPositions();
+            }
+            _lastWall = wallSeconds;
+            AdvanceActive(wallSeconds);
+            while (_realtimeQueue.Count > 0)
+            {
+                var next = _realtimeQueue.Peek();
+                if (!TrySpawnBullet(wallSeconds, wallSeconds, next.Text, next.Personal))
+                {
+                    break;
+                }
+                _realtimeQueue.Dequeue();
+            }
+        }
+
+        private void AdvanceActive(double nowSeconds)
+        {
             for (int i = 0; i < _tails.Length; i++) _tails[i] = float.NegativeInfinity;
             for (int i = _active.Count - 1; i >= 0; --i)
             {
                 var b = _active[i];
-                float x = Position(b.Start, seconds);
+                float x = Position(b.Start, nowSeconds);
                 if (x + b.Width < -.5f * Width) { Recycle(i); continue; }
                 Place(b, x);
             }
-            while (_next < _items.Count && _items[_next].TimeSeconds <= seconds)
+        }
+
+        private bool TrySpawnBullet(double startSeconds, double nowSeconds, string text, bool isPersonal)
+        {
+            float x = Position(startSeconds, nowSeconds);
+            if (x + MaxLineWidth < -.5f * Width) return true;
+            int lane = 0;
+            while (lane < LaneCount && _tails[lane] + 48 * Oversample > x) lane++;
+            if (lane == LaneCount || _active.Count >= 20)
             {
-                var item = _items[_next++];
-                float x = Position(item.TimeSeconds, seconds);
-                if (x + MaxLineWidth < -.5f * Width) continue;
-                int lane = 0;
-                while (lane < LaneCount && _tails[lane] + 48 * Oversample > x) lane++;
-                if (lane == LaneCount || _active.Count >= 20)
-                {
-                    if (!item.IsPersonal) continue;
-                    // Prioritize an explicit local submission over a saturated public lane.
-                    lane = LaneCount - 1;
-                    for (int i = _active.Count - 1; i >= 0; --i)
-                        if (_active[i].Lane == lane || _active.Count >= 20) Recycle(i);
-                    _tails[lane] = float.NegativeInfinity;
-                }
-                var b = _pool.Count > 0 ? _pool.Pop() : Create();
-                b.Start = item.TimeSeconds;
-                b.Lane = lane;
-                b.Personal = item.IsPersonal;
-                if (b.Label.fontSize != _fontSize)
-                {
-                    b.Label.fontSize = _fontSize;
-                    float stroke = Mathf.Max(2.5f, _fontSize * .045f);
-                    b.Label.GetComponent<Outline>().effectDistance = new Vector2(stroke,-stroke);
-                }
-                b.Label.text = item.Text;
-                b.Label.color = b.Personal ? new Color(.57f,1f,.92f) : new Color(1,1,1,.95f);
-                b.Crisp?.Sync(force: false);
-                float measured = b.Crisp != null ? b.Crisp.GetPreferredWidth() : b.Label.preferredWidth;
-                b.Width = measured + 12 * Oversample;
-                if (x + b.Width < -.5f * Width) { _pool.Push(b); continue; }
-                b.Rect.sizeDelta = new Vector2(b.Width, _fontSize * 1.4f);
-                Place(b,x);
-                b.Label.gameObject.SetActive(true);
-                _active.Add(b);
+                if (!isPersonal) return false;
+                // Prioritize an explicit local submission over a saturated public lane.
+                lane = LaneCount - 1;
+                for (int i = _active.Count - 1; i >= 0; --i)
+                    if (_active[i].Lane == lane || _active.Count >= 20) Recycle(i);
+                _tails[lane] = float.NegativeInfinity;
             }
+            var b = _pool.Count > 0 ? _pool.Pop() : Create();
+            b.Start = startSeconds;
+            b.Lane = lane;
+            b.Personal = isPersonal;
+            if (b.Label.fontSize != _fontSize)
+            {
+                b.Label.fontSize = _fontSize;
+                float stroke = Mathf.Max(2.5f, _fontSize * .045f);
+                b.Label.GetComponent<Outline>().effectDistance = new Vector2(stroke, -stroke);
+            }
+            b.Label.text = text;
+            b.Label.color = b.Personal ? new Color(.57f, 1f, .92f) : new Color(1, 1, 1, .95f);
+            b.Crisp?.Sync(force: false);
+            float measured = b.Crisp != null ? b.Crisp.GetPreferredWidth() : b.Label.preferredWidth;
+            b.Width = measured + 12 * Oversample;
+            if (x + b.Width < -.5f * Width) { _pool.Push(b); return true; }
+            b.Rect.sizeDelta = new Vector2(b.Width, _fontSize * 1.4f);
+            Place(b, x);
+            b.Label.gameObject.SetActive(true);
+            _active.Add(b);
+            return true;
         }
 
         // The timeline admits at most 32 text elements per entry.

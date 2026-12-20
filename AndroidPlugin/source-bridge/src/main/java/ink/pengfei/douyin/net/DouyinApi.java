@@ -306,6 +306,18 @@ public final class DouyinApi {
         public boolean hasMore;
         public String searchId = "";
         public String backtrace = "";
+        public boolean loginRequired;
+        public boolean verificationRequired;
+        public int httpStatus;
+        public int statusCode;
+        public String debugNote = "";
+    }
+
+    public static final class LiveSearchPageResult {
+        public final List<LiveRoom> rooms = new ArrayList<>();
+        public int nextOffset;
+        public boolean hasMore;
+        public boolean loginRequired;
         public boolean verificationRequired;
         public int httpStatus;
         public int statusCode;
@@ -432,6 +444,9 @@ public final class DouyinApi {
     private void rememberSearchResult(String cacheKey, SearchPageResult res) {
         synchronized (SEARCH_LOCK) {
             long now = System.currentTimeMillis();
+            if (res.loginRequired) {
+                return;
+            }
             if (res.verificationRequired) {
                 searchBlockStreak = Math.min(searchBlockStreak + 1, 3);
                 long cooldown = searchBlockStreak * 60_000L; // 60s -> 120s -> 180s
@@ -444,6 +459,200 @@ public final class DouyinApi {
                 SEARCH_CACHE.put(cacheKey, new CachedSearch(res));
             }
         }
+    }
+
+    private void recordSearchRiskBlock(String tag, String debugNote) {
+        synchronized (SEARCH_LOCK) {
+            long now = System.currentTimeMillis();
+            searchBlockStreak = Math.min(searchBlockStreak + 1, 3);
+            long cooldown = searchBlockStreak * 60_000L;
+            searchBlockedUntil = now + cooldown;
+            if (!loggedIn()) rotateVerifyFp();
+            Diag.w(tag, "risk-control triggered, cooldown " + (cooldown / 1000L) + "s (" + debugNote + ")");
+        }
+    }
+
+    /** 直播关键词搜索（/aweme/v1/web/live/search/）；未登录返回 loginRequired=true 且不触发风控冷却。 */
+    public LiveSearchPageResult searchLive(String keyword, int offset, int count) throws IOException {
+        LiveSearchPageResult res = new LiveSearchPageResult();
+        res.nextOffset = Math.max(0, offset);
+        if (keyword == null) return res;
+        String kw = keyword.trim();
+        if (kw.isEmpty()) return res;
+        bootstrap();
+
+        if (!loggedIn()) {
+            res.loginRequired = true;
+            res.statusCode = 2483;
+            res.httpStatus = 200;
+            res.debugNote = "login-required";
+            Diag.i("live-search", res.debugNote);
+            return res;
+        }
+
+        synchronized (SEARCH_LOCK) {
+            long now = System.currentTimeMillis();
+            if (now < searchBlockedUntil) {
+                res.verificationRequired = true;
+                res.debugNote = "风控冷却中，剩余 " + Math.max(1L, (searchBlockedUntil - now + 999L) / 1000L) + " 秒";
+                return res;
+            }
+            long jitter = (long) (Math.random() * SEARCH_JITTER_MS);
+            long wait = searchLastAt + SEARCH_MIN_GAP_MS + jitter - now;
+            if (wait > 0) {
+                sleepQuietly(wait);
+            }
+            searchLastAt = System.currentTimeMillis();
+        }
+
+        int safeCount = Math.max(6, Math.min(count <= 0 ? 12 : count, 20));
+        int safeOffset = Math.max(0, offset);
+        String encodedKw = Http.enc(kw);
+
+        Map<String, String> p = base();
+        p.put("search_channel", "aweme_live");
+        p.put("enable_history", "1");
+        p.put("keyword", kw);
+        p.put("search_source", "tab_search");
+        p.put("query_correct_type", "1");
+        p.put("is_filter_search", "0");
+        p.put("from_group_id", "");
+        p.put("offset", String.valueOf(safeOffset));
+        p.put("count", String.valueOf(safeCount));
+        p.put("need_filter_settings", safeOffset == 0 ? "1" : "0");
+        p.put("list_type", "single");
+        String fp = ensureVerifyFp();
+        p.put("verifyFp", fp);
+        p.put("fp", fp);
+        String ms = cookies.get("msToken");
+        if (ms != null && !ms.isEmpty()) p.put("msToken", ms);
+
+        String referer = HOST + "/search/" + encodedKw + "?type=live";
+        Http.Resp r = getAuthedJson(HOST, "/aweme/v1/web/live/search/", p, referer);
+        res.httpStatus = r == null ? -1 : r.status;
+        if (r != null) {
+            String turing = r.header("X-Vc-Bdturing-Parameters");
+            if (r.status == 403 || (turing != null && !turing.isEmpty())) {
+                res.verificationRequired = true;
+                res.debugNote = "waf status=" + r.status;
+                recordSearchRiskBlock("live-search", res.debugNote);
+                return res;
+            }
+            if (r.text == null || r.text.trim().isEmpty()) {
+                res.verificationRequired = true;
+                res.debugNote = "empty-body status=" + r.status;
+                recordSearchRiskBlock("live-search", res.debugNote);
+                return res;
+            }
+        }
+        JSONObject o = json(r);
+        if (o == null) {
+            res.verificationRequired = true;
+            res.debugNote = "null-json status=" + res.httpStatus;
+            recordSearchRiskBlock("live-search", res.debugNote);
+            return res;
+        }
+        int sc = o.optInt("status_code", 0);
+        res.statusCode = sc;
+        if (sc == 2483) {
+            res.loginRequired = true;
+            res.debugNote = "login-required sc=2483";
+            Diag.i("live-search", res.debugNote);
+            return res;
+        }
+        JSONObject nilInfo = o.optJSONObject("search_nil_info");
+        String nilType = nilInfo == null ? "" : nilInfo.optString("search_nil_type", "");
+        if ("verify_check".equals(nilType) || "verify_code".equals(nilType)
+                || "risk_control".equals(nilType) || "captcha".equals(nilType)
+                || sc == 2154 || sc == 10000 || sc == 8) {
+            res.verificationRequired = true;
+            res.debugNote = "verify sc=" + sc + " nil=" + nilType;
+            recordSearchRiskBlock("live-search", res.debugNote);
+            return res;
+        }
+
+        int cursor = o.optInt("cursor", safeOffset + safeCount);
+        res.nextOffset = cursor > safeOffset ? cursor : safeOffset + safeCount;
+        res.hasMore = o.optInt("has_more", 0) != 0 || o.optBoolean("has_more", false);
+
+        Set<String> seen = new HashSet<>();
+        int rawCount = 0;
+        JSONArray data = o.optJSONArray("data");
+        if (data == null) data = o.optJSONArray("live_list");
+        if (data != null) {
+            rawCount = data.length();
+            for (int i = 0; i < data.length(); i++) {
+                collectSearchLiveRoom(data.optJSONObject(i), seen, res.rooms);
+            }
+        }
+        if (!res.rooms.isEmpty()) {
+            synchronized (SEARCH_LOCK) {
+                searchBlockStreak = 0;
+            }
+        }
+        res.debugNote = "sc=" + sc + " raw=" + rawCount + " rooms=" + res.rooms.size();
+        Diag.i("live-search", "offset=" + safeOffset + " " + res.debugNote + " more=" + res.hasMore);
+        return res;
+    }
+
+    private static void collectSearchLiveRoom(JSONObject row, Set<String> seen, List<LiveRoom> dest) {
+        if (row == null) return;
+        JSONObject lives = row.optJSONObject("lives");
+        JSONObject cellRoom = row.optJSONObject("cell_room");
+        JSONObject aweme = row.optJSONObject("aweme_info");
+        if (cellRoom == null && aweme != null) cellRoom = aweme.optJSONObject("cell_room");
+
+        JSONObject rawRoom = parseEmbeddedObject(lives, "rawdata");
+        if (rawRoom == null) rawRoom = parseEmbeddedObject(cellRoom, "rawdata");
+        if (rawRoom == null) rawRoom = row.optJSONObject("room");
+        if (rawRoom == null) rawRoom = row.optJSONObject("room_info");
+        if (rawRoom == null && lives != null) rawRoom = lives.optJSONObject("room");
+        if (rawRoom == null && row.has("stream_url")) rawRoom = row;
+        if (rawRoom == null) return;
+        if (rawRoom.optInt("status", 2) == 4) return;
+
+        LiveRoom room = LiveRoom.from(rawRoom);
+        if (room == null) return;
+
+        // Backfill owner/webRid metadata from outer wrapper if rawdata omitted it
+        JSONObject author = lives != null ? lives.optJSONObject("author") : null;
+        if (author == null && lives != null) author = lives.optJSONObject("user_info");
+        if (author == null) author = row.optJSONObject("user_info");
+        if (author == null && aweme != null) author = aweme.optJSONObject("author");
+        if (author != null) {
+            if (room.nick.isEmpty()) room.nick = author.optString("nickname", "");
+            if (room.avatar.isEmpty()) room.avatar = Aweme.firstUrl(author.optJSONObject("avatar_thumb"));
+            if (room.ownerId.isEmpty()) room.ownerId = Aweme.optId(author, "uid");
+            if (room.ownerSecUid.isEmpty()) room.ownerSecUid = author.optString("sec_uid", "");
+            if (room.webRid.isEmpty()) room.webRid = author.optString("web_rid", "");
+        }
+        if (room.webRid.isEmpty() && lives != null) room.webRid = lives.optString("web_rid", "");
+        if (room.webRid.isEmpty() && cellRoom != null) room.webRid = cellRoom.optString("web_rid", "");
+        if (room.webRid.isEmpty()) room.webRid = row.optString("web_rid", "");
+
+        String key = !room.id.isEmpty() ? room.id : ("rid:" + room.webRid);
+        if (key.equals("rid:")) return;
+        boolean usable = (!room.id.isEmpty() && room.playable()) || room.webRid.matches("[0-9]{1,22}");
+        if (usable && seen.add(key)) {
+            dest.add(room);
+        }
+    }
+
+    private static JSONObject parseEmbeddedObject(JSONObject parent, String key) {
+        if (parent == null) return null;
+        JSONObject obj = parent.optJSONObject(key);
+        if (obj != null) return obj;
+        Object raw = parent.opt(key);
+        if (raw instanceof String) {
+            String s = ((String) raw).trim();
+            if (s.startsWith("{")) {
+                try {
+                    return new JSONObject(s);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return null;
     }
 
     private boolean querySearchEndpoint(String path, String channel, String source,
@@ -509,6 +718,13 @@ public final class DouyinApi {
         JSONObject nilInfo = o.optJSONObject("search_nil_info");
         String nilType = nilInfo == null ? "" : nilInfo.optString("search_nil_type", "");
         int sc = o.optInt("status_code", 0);
+        if (sc == 2483) {
+            out.loginRequired = true;
+            out.statusCode = sc;
+            out.debugNote = "login-required sc=2483";
+            Diag.i("search", out.debugNote);
+            return false;
+        }
         if ("verify_check".equals(nilType) || "verify_code".equals(nilType)
                 || "risk_control".equals(nilType) || "captcha".equals(nilType)
                 || sc == 2154 || sc == 10000 || sc == 8) {
@@ -776,6 +992,7 @@ public final class DouyinApi {
     }
 
     private List<LiveRoom> liveList(String path, int count, boolean recommend) throws IOException {
+        bootstrap();
         int currentOffset;
         synchronized (liveOffsetLock) {
             currentOffset = recommend ? liveFeedOffset : liveFollowOffset;
@@ -800,8 +1017,13 @@ public final class DouyinApi {
         p.put("msToken", cookies.get("msToken"));
         Http.Resp r = getJson(LIVE_HOST, path, p, LIVE_HOST + "/", false);
         JSONObject o = json(r);
-        if (o == null) return new ArrayList<>();
+        if (o == null) {
+            Diag.w("live-feed", "http=" + (r == null ? -1 : r.status) + " null-json offset=" + currentOffset);
+            return new ArrayList<>();
+        }
         List<LiveRoom> list = LiveRoom.list(o.optJSONArray("data"));
+        Diag.i("live-feed", "http=" + r.status + " sc=" + o.optInt("status_code", 0)
+                + " offset=" + currentOffset + " rooms=" + list.size());
         if (!list.isEmpty()) {
             synchronized (liveOffsetLock) {
                 if (recommend) liveFeedOffset += list.size();
@@ -859,6 +1081,7 @@ public final class DouyinApi {
 
     private FollowingLivePage followingLivePage(int offset, int count, boolean allowLookup) throws IOException {
         if (!loggedIn()) throw new FollowingLiveException("请先扫码登录");
+        bootstrap();
         Map<String, String> p = base();
         p.put("scene", "aweme_pc_follow_top");
         p.put("version_code", "170400");
@@ -922,21 +1145,35 @@ public final class DouyinApi {
 
     public LiveRoom liveRoom(String webRid) throws IOException {
         if (webRid == null || !webRid.matches("[0-9]{1,22}")) throw new IOException("直播间号格式有误");
+        bootstrap();
         Map<String, String> p = liveParams();
         p.put("web_rid", webRid);
         p.put("is_need_double_stream", "false");
-        JSONObject o = json(getJson(LIVE_HOST, "/webcast/room/web/enter/", p,
-                LIVE_HOST + "/" + webRid, false));
-        if (o == null || o.optInt("status_code", 0) != 0) throw new IOException("直播间加载失败");
+        Http.Resp r = getJson(LIVE_HOST, "/webcast/room/web/enter/", p,
+                LIVE_HOST + "/" + webRid, false);
+        JSONObject o = json(r);
+        int sc = o == null ? -1 : o.optInt("status_code", 0);
+        if (o == null || sc != 0) {
+            Diag.w("live-room", "rid=" + webRid + " http=" + (r == null ? -1 : r.status) + " sc=" + sc);
+            throw new IOException("直播间加载失败");
+        }
         JSONObject data = o.optJSONObject("data");
         JSONArray list = data == null ? null : data.optJSONArray("data");
         JSONObject payload = list == null ? null : list.optJSONObject(0);
-        if (payload == null || payload.optInt("status", 2) != 2) return null;
+        int roomStatus = payload == null ? -1 : payload.optInt("status", 2);
+        if (payload == null || roomStatus != 2) {
+            Diag.i("live-room", "rid=" + webRid + " ended status=" + roomStatus);
+            return null;
+        }
         LiveRoom room = LiveRoom.from(payload);
-        if (room.id.isEmpty() || !room.playable()) return null;
+        if (room.id.isEmpty() || !room.playable()) {
+            Diag.w("live-room", "rid=" + webRid + " unplayable id=" + room.id);
+            return null;
+        }
         room.webRid = webRid;
         JSONObject owner = data.optJSONObject("user");
         if (owner != null && room.nick.isEmpty()) room.nick = owner.optString("nickname", "");
+        Diag.i("live-room", "rid=" + webRid + " ok id=" + room.id + " hls=" + room.hlsMap.size());
         return room;
     }
 

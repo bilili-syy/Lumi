@@ -51,7 +51,7 @@ namespace PhotonVR.UI
             if (home==null) return;
             foreach (var label in new[]{authorName,likeCount,replyCount,brightnessLabel}) SpatialFontUtility.ApplyChineseFont(label);
             home.Clicked += () => Browse("home");
-            dismissChannels.Clicked += CloseTools;
+            if (dismissChannels != null) dismissChannels.Clicked += CloseTools;
             search.Clicked += () => Browse("search");
             profile.Clicked += () => Browse("me");
             creator.Clicked += () => Browse("author");
@@ -158,7 +158,7 @@ namespace PhotonVR.UI
         internal void SyncRailActive(string view)
         {
             bool browsing = _openTools != null && queuePanel != null && _openTools == queuePanel.gameObject;
-            if (home != null) home.IsActive = (_openTools != null && _openTools == dockPlaybackContent) || (browsing && view == "home");
+            if (home != null) home.IsActive = (_openTools != null && _openTools == dockPlaybackContent) || (browsing && (view == "home" || view == "live"));
             if (search != null) search.IsActive = browsing && view == "search";
             if (profile != null) profile.IsActive = browsing && view == "me";
         }
@@ -232,6 +232,17 @@ namespace PhotonVR.UI
                 _displayedMetadata=item;
                 string name=string.IsNullOrEmpty(item.Author) ? _session.ActiveSource?.DisplayName ?? "本地" : item.Author;
                 authorName.text=name.Replace('\n',' ').Replace('\r',' ');
+                if (item.IsLive)
+                {
+                    _likes = 0;
+                    if (btnLike != null) btnLike.Interactable = false;
+                    authorAvatar.SetSource(item.AuthorAvatarUrl);
+                    if (likeCount != null) likeCount.text = "";
+                    if (replyCount != null) replyCount.text = "聊天";
+                    _lastLike = _currentLiked;
+                    return;
+                }
+                if (btnLike != null) btnLike.Interactable = true;
                 long comments=0;
                 _likes=0;
                 string avatar=null;
@@ -241,6 +252,7 @@ namespace PhotonVR.UI
                 replyCount.text=CompactCount(comments);
                 _lastLike=!_currentLiked;
             }
+            if (item.IsLive) return;
             if (_lastLike!=_currentLiked)
             {
                 _lastLike=_currentLiked;

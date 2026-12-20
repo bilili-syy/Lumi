@@ -165,7 +165,7 @@ namespace PhotonVR.UI
             _request.downloadHandler = new DownloadHandlerBuffer();
             _request.timeout = 7;
             _request.redirectLimit = 2;
-            _request.SetRequestHeader("Accept", "image/jpeg,image/png");
+            _request.SetRequestHeader("Accept", "image/jpeg,image/png,image/webp,*/*;q=0.8");
             transfers++;
             try
             {
@@ -181,7 +181,7 @@ namespace PhotonVR.UI
                     if (bytes != null && bytes.Length > 0)
                     {
                         var tex = new Texture2D(2, 2, TextureFormat.RGBA32, mipChain: true, linear: false);
-                        if (tex.LoadImage(bytes, markNonReadable: false))
+                        if (SpatialImageDecoder.TryLoadImage(tex, bytes, 512))
                         {
                             tex.wrapMode = TextureWrapMode.Clamp;
                             tex.filterMode = FilterMode.Trilinear;

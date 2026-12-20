@@ -42,6 +42,7 @@ namespace PhotonVR.Core
         private float _revealProgress;
         private bool _targetReady;
         private float _placeholderAlphaAtReveal;
+        private float _initialPlaceholderAlpha;
 
         public VideoTransitionPhase Phase { get; private set; }
         public long ActiveRequestId { get; private set; }
@@ -51,6 +52,7 @@ namespace PhotonVR.Core
         public bool HasSnapshot { get; private set; }
         public float WaitElapsedSeconds { get; private set; }
         public float AnimProgress { get; private set; } // 0..1
+        public float SwipeProgress { get { return _swipeProgress; } }
 
         public float OutgoingAlpha { get; private set; }
         public float IncomingAlpha { get; private set; }
@@ -87,6 +89,9 @@ namespace PhotonVR.Core
 
         public void BeginSwitch(long requestId, int direction, bool capturedSnapshot)
         {
+            float prevPlaceholderAlpha = Phase != VideoTransitionPhase.Idle ? IncomingPlaceholderAlpha : 0f;
+            bool preservePlaceholder = ImmediateCardSwipe && !capturedSnapshot && prevPlaceholderAlpha > 0.1f;
+
             ActiveRequestId = requestId;
             Direction = Math.Max(-1, Math.Min(1, direction));
             HasSnapshot = capturedSnapshot;
@@ -98,6 +103,7 @@ namespace PhotonVR.Core
             _revealProgress = 0f;
             _targetReady = false;
             _placeholderAlphaAtReveal = 0f;
+            _initialPlaceholderAlpha = preservePlaceholder ? Math.Max(0f, Math.Min(1f, prevPlaceholderAlpha)) : 0f;
             Phase = VideoTransitionPhase.WaitingForFirstFrame;
 
             _waitExitOffsetFrac = 0f;
@@ -107,7 +113,7 @@ namespace PhotonVR.Core
 
             OutgoingAlpha = _waitExitAlpha;
             IncomingAlpha = 0f;
-            IncomingPlaceholderAlpha = 0f;
+            IncomingPlaceholderAlpha = _initialPlaceholderAlpha;
             OutgoingOffsetFrac = 0f;
             IncomingOffsetFrac = (ImmediateCardSwipe && !ReducedMotion && Direction != 0)
                 ? (-Direction * ImmediateSwipeSlideFraction)
@@ -191,6 +197,8 @@ namespace PhotonVR.Core
             AnimProgress = 1f;
             _swipeProgress = 1f;
             _revealProgress = 1f;
+            _initialPlaceholderAlpha = 0f;
+            _placeholderAlphaAtReveal = 0f;
             OutgoingAlpha = 0f;
             IncomingAlpha = 1f;
             IncomingPlaceholderAlpha = 0f;
@@ -260,7 +268,8 @@ namespace PhotonVR.Core
                 // Smoothly fade in the frosted dark placeholder card as it slides into view
                 // Avoid a dark flash on preloaded clips. Slow decoders still get a landing surface.
                 float phT = Math.Max(0f, Math.Min(1f, (WaitElapsedSeconds - .085f) / .155f));
-                IncomingPlaceholderAlpha = phT * phT * (3f - 2f * phT);
+                float ph = phT * phT * (3f - 2f * phT);
+                IncomingPlaceholderAlpha = _initialPlaceholderAlpha + (1f - _initialPlaceholderAlpha) * ph;
             }
             else
             {
@@ -274,6 +283,22 @@ namespace PhotonVR.Core
 
         private void UpdateWaitingGlide()
         {
+            if (ImmediateCardSwipe && (ReducedMotion || Direction == 0))
+            {
+                float phT = Math.Max(0f, Math.Min(1f, (WaitElapsedSeconds - 0.085f) / 0.155f));
+                float ph = phT * phT * (3f - 2f * phT);
+                IncomingPlaceholderAlpha = _initialPlaceholderAlpha + (1f - _initialPlaceholderAlpha) * ph;
+                OutgoingAlpha = HasSnapshot ? (1f - 0.75f * ph) : 0f;
+                OutgoingOffsetFrac = 0f;
+                IncomingOffsetFrac = 0f;
+                OutgoingScale = 1f;
+                IncomingScale = 1f;
+                OutgoingDepthOffsetMeters = 0f;
+                IncomingDepthOffsetMeters = 0f;
+                _swipeProgress = Math.Min(1f, WaitElapsedSeconds / ImmediateSwipeDurationSeconds);
+                return;
+            }
+
             if (!HasSnapshot)
             {
                 OutgoingAlpha = 0f;
@@ -304,7 +329,7 @@ namespace PhotonVR.Core
 
             OutgoingAlpha = HasSnapshot ? (_waitExitAlpha * (1f - alphaEased)) : 0f;
             IncomingAlpha = alphaEased;
-            IncomingPlaceholderAlpha = 0f;
+            IncomingPlaceholderAlpha = _placeholderAlphaAtReveal * (1f - alphaEased);
 
             if (ReducedMotion || Direction == 0)
             {

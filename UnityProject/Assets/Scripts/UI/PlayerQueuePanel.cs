@@ -12,9 +12,18 @@ namespace PhotonVR.UI
 {
     public sealed partial class PlayerQueuePanel : MonoBehaviour
     {
+        private enum SearchScope
+        {
+            OnlineVideo = 0,
+            LiveRoom = 1,
+            CurrentQueue = 2
+        }
+
         [SerializeField] private Texture2D[] localCovers;
         private static readonly string[] HomeLabels = {"推荐","关注","本地","播放队列","最近看过","继续观看","分类"};
         private static readonly string[] HomeKeys = {"recommend","followFeed","local","current","recent","resume","categories"};
+        private static readonly string[] LiveLabels = {"推荐直播","关注直播","搜索直播"};
+        private static readonly string[] LiveKeys = {"liveRecommend","liveFollowing","liveSearchEntry"};
         private static readonly string[] MeLabels = {"作品","喜欢","收藏","关注","粉丝","观看历史","本机记录"};
         private static readonly string[] MeKeys = {"mine","liked","saved","following","followers","history","recent"};
         private static readonly string[] Categories = {"美食","旅行","音乐","影视","运动","科技"};
@@ -32,13 +41,15 @@ namespace PhotonVR.UI
         private DiscoveryImage portrait;
         private string section, value, term = "", error, priorTab, priorView, feedback;
         private int start, previousStart;
-        private bool busy, online, global, followingBusy, hotPending, continuous = true, showingHot, selfLoaded;
+        private bool busy, online, followingBusy, hotPending, continuous = true, showingHot, selfLoaded;
+        private SearchScope searchScope = SearchScope.OnlineVideo;
+        private bool _preferLiveSearchOnce;
         private long _boundIdentityEpoch = -1;
         // R15: Preserved search session state within the SAME identity epoch so closing & reopening Search resumes cleanly.
         private bool _hasSavedSearch;
         private long _savedSearchEpoch = -1;
         private string _savedSearchTerm = "";
-        private bool _savedSearchGlobal;
+        private SearchScope _savedSearchScope = SearchScope.OnlineVideo;
         private string _savedSearchSection = "filter";
         private MediaPageResult _savedSearchPage;
         private int _savedSearchStart;
@@ -54,15 +65,63 @@ namespace PhotonVR.UI
             : Mathf.Lerp(0.94f, 1f, 1f - (1f - entranceProgress) * (1f - entranceProgress) * (1f - entranceProgress));
         private bool Search => View == "search";
         private bool Home => View == "home";
+        private bool Live => View == "live";
         private bool Me => View == "me";
         private bool People => section == "following" || section == "followers";
         private int Count => People ? people.Count : page.Items.Count;
         private bool profileReady;
-        private bool NeedLogin => section == "followFeed" || (Me && section != "recent");
+        private bool NeedLogin => section == "followFeed" || (section == "liveFollowing" && !(owner != null && owner.LiveSource != null && owner.LiveSource.IsMockMode)) || (Me && section != "recent");
         private bool Restricted => NeedLogin && !owner.SignedIn;
         private bool CanFollow => profileReady && View == "author" && person != null && !person.self && !string.IsNullOrEmpty(person.secUid);
         private bool IsHistory => section == "recent" || section == "resume";
+        private bool HasOnlineVideo => owner != null && owner.Online != null;
+        private bool HasLiveSearch => owner != null && owner.LiveSource != null && owner.LiveSource.IsAvailable;
+        private bool CanSwitchSearchScope => HasOnlineVideo || HasLiveSearch;
+        private bool IsLiveSearchMode => Search && searchScope == SearchScope.LiveRoom;
+        private bool IsRemoteSearchSection => section == "search" || section == "liveSearch";
         public void Configure(Texture2D[] covers) => localCovers = covers;
+
+        private SearchScope DefaultSearchScope(bool preferLive = false)
+        {
+            if (preferLive && HasLiveSearch) return SearchScope.LiveRoom;
+            if (HasOnlineVideo) return SearchScope.OnlineVideo;
+            if (HasLiveSearch) return SearchScope.LiveRoom;
+            return SearchScope.CurrentQueue;
+        }
+
+        private SearchScope NormalizeSearchScope(SearchScope scope)
+        {
+            if (scope == SearchScope.OnlineVideo && !HasOnlineVideo)
+                return HasLiveSearch ? SearchScope.LiveRoom : SearchScope.CurrentQueue;
+            if (scope == SearchScope.LiveRoom && !HasLiveSearch)
+                return HasOnlineVideo ? SearchScope.OnlineVideo : SearchScope.CurrentQueue;
+            return scope;
+        }
+
+        private SearchScope NextSearchScope(SearchScope current)
+        {
+            for (int step = 1; step <= 3; step++)
+            {
+                var candidate = (SearchScope)(((int)current + step) % 3);
+                if (candidate == SearchScope.OnlineVideo && !HasOnlineVideo) continue;
+                if (candidate == SearchScope.LiveRoom && !HasLiveSearch) continue;
+                return candidate;
+            }
+            return SearchScope.CurrentQueue;
+        }
+
+        private void NavigateToLiveSearch()
+        {
+            bool reuseSavedLive = _hasSavedSearch && owner != null && _savedSearchEpoch == owner.IdentityEpoch &&
+                                  _savedSearchScope == SearchScope.LiveRoom;
+            if (!reuseSavedLive)
+            {
+                _hasSavedSearch = false;
+                _savedSearchPage = null;
+            }
+            _preferLiveSearchOnce = true;
+            Navigate("search");
+        }
 
         private void Awake()
         {
@@ -82,7 +141,21 @@ namespace PhotonVR.UI
             for (int i=0;i<7;i++)
             {
                 int slot=i;
-                buttons["Section"+i].Clicked += () => Load((Home ? HomeKeys : MeKeys)[slot]);
+                buttons["Section"+i].Clicked += () =>
+                {
+                    if (Live)
+                    {
+                        if (slot < LiveKeys.Length)
+                        {
+                            if (LiveKeys[slot] == "liveSearchEntry") NavigateToLiveSearch();
+                            else Load(LiveKeys[slot]);
+                        }
+                    }
+                    else
+                    {
+                        Load((Home ? HomeKeys : MeKeys)[slot]);
+                    }
+                };
             }
             for (int i=0;i<6;i++)
             {
@@ -90,7 +163,12 @@ namespace PhotonVR.UI
                 buttons["Keyword"+i].Clicked += () => { if(slot<keywords.Count) Submit(keywords[slot]); };
             }
             buttons["BrowseHome"].Clicked += () => Navigate("home");
-            buttons["BrowseSearch"].Clicked += () => Navigate("search");
+            if (buttons.TryGetValue("BrowseLive", out var liveTabButton)) liveTabButton.Clicked += () => Navigate("live");
+            buttons["BrowseSearch"].Clicked += () => {
+                if (Live && !(_hasSavedSearch && owner != null && _savedSearchEpoch == owner.IdentityEpoch))
+                    _preferLiveSearchOnce = true;
+                Navigate("search");
+            };
             buttons["BrowseMe"].Clicked += () => Navigate("me");
             buttons["BrowseAction"].Clicked += Action;
             buttons["BrowseBack"].Clicked += Back;
@@ -99,9 +177,18 @@ namespace PhotonVR.UI
             buttons["SearchSubmit"].Clicked += () => Submit(term);
             buttons["SearchScope"].Clicked += () => {
                 EndEdit();
-                global = !global;
-                if (global && !string.IsNullOrWhiteSpace(term)) Load("search", term);
-                else Filter(term);
+                searchScope = NextSearchScope(searchScope);
+                if (!string.IsNullOrWhiteSpace(term))
+                {
+                    if (searchScope == SearchScope.OnlineVideo) Load("search", term);
+                    else if (searchScope == SearchScope.LiveRoom) Load("liveSearch", term);
+                    else Filter(term);
+                }
+                else
+                {
+                    if (searchScope == SearchScope.LiveRoom) ResetLiveSearchPrompt("");
+                    else Filter("");
+                }
             };
             buttons["QueueClose"].Clicked += () => owner.ExitLibrary();
             buttons["QueueNext"].Clicked += () => Turn(1);
@@ -120,9 +207,11 @@ namespace PhotonVR.UI
             _hasSavedSearch = false;
             _savedSearchEpoch = -1;
             _savedSearchTerm = "";
+            _savedSearchScope = SearchScope.OnlineVideo;
             _savedSearchPage = null;
             _savedSearchStart = 0;
             _savedSearchSection = "filter";
+            _preferLiveSearchOnce = false;
             term = "";
             person = null;
             previousPerson = null;
@@ -147,8 +236,8 @@ namespace PhotonVR.UI
             _hasSavedSearch = true;
             _savedSearchEpoch = owner.IdentityEpoch;
             _savedSearchTerm = term ?? "";
-            _savedSearchGlobal = global;
-            _savedSearchSection = section ?? "filter";
+            _savedSearchScope = searchScope;
+            _savedSearchSection = section ?? (searchScope == SearchScope.LiveRoom ? "liveFilter" : "filter");
             _savedSearchStart = start;
             _savedSearchOnline = online;
             _savedSearchContinuous = continuous;
@@ -172,7 +261,7 @@ namespace PhotonVR.UI
                 term = "";
                 continuous = true;
             }
-            global = owner.Online != null;
+            searchScope = DefaultSearchScope();
             priorView = null;
             selfLoaded = false;
             entranceProgress = SpatialGlassButton.ReducedMotion ? 1f : 0f;
@@ -193,20 +282,25 @@ namespace PhotonVR.UI
             owner?.SyncRailActive(View);
             if (Home) Load(owner.PlayingSelection ? "current" : owner.PlayingOnline ?
                 (owner.Online.Channel == DouyinChannel.Following ? "followFeed" : "recommend") : "local");
+            else if (Live) Load(owner.LiveSource != null && owner.IsPlayingLive && owner.LiveSource.Mode == LiveFeedMode.Following ? "liveFollowing" : "liveRecommend");
             else if (Me) Load(owner.SignedIn ? "mine" : "recent");
             else if (Search)
             {
-                if (_hasSavedSearch && owner != null && _savedSearchEpoch == owner.IdentityEpoch)
+                bool preferLive = _preferLiveSearchOnce;
+                _preferLiveSearchOnce = false;
+                bool canRestoreSaved = _hasSavedSearch && owner != null && _savedSearchEpoch == owner.IdentityEpoch &&
+                                       (!preferLive || _savedSearchScope == SearchScope.LiveRoom);
+                if (canRestoreSaved)
                 {
                     term = _savedSearchTerm;
-                    global = owner.Online != null && _savedSearchGlobal;
+                    searchScope = NormalizeSearchScope(_savedSearchScope);
                     section = _savedSearchSection;
-                    value = section == "search" ? term : "";
+                    value = IsRemoteSearchSection ? term : "";
                     start = _savedSearchStart;
                     online = _savedSearchOnline;
                     continuous = _savedSearchContinuous;
                     error = feedback = null;
-                    if (section == "search" && _savedSearchPage != null)
+                    if (IsRemoteSearchSection && _savedSearchPage != null)
                     {
                         page = new MediaPageResult
                         {
@@ -215,6 +309,10 @@ namespace PhotonVR.UI
                             NextCursor = _savedSearchPage.NextCursor
                         };
                         Render();
+                    }
+                    else if (searchScope == SearchScope.LiveRoom)
+                    {
+                        ResetLiveSearchPrompt(term);
                     }
                     else
                     {
@@ -225,8 +323,9 @@ namespace PhotonVR.UI
                 else
                 {
                     term = "";
-                    global = owner.Online != null;
-                    Filter(term);
+                    searchScope = DefaultSearchScope(preferLive);
+                    if (searchScope == SearchScope.LiveRoom) ResetLiveSearchPrompt("");
+                    else Filter("");
                     LoadHot();
                 }
             }
@@ -261,8 +360,16 @@ namespace PhotonVR.UI
                 owner?.SyncRailActive(View);
                 Render();
             }
-            else if (Search && section=="search") Filter(term);
-            else if (Search && term.Length > 0) Filter("");
+            else if (Search && IsRemoteSearchSection)
+            {
+                if (searchScope == SearchScope.LiveRoom) ResetLiveSearchPrompt(term);
+                else Filter(term);
+            }
+            else if (Search && term.Length > 0)
+            {
+                if (searchScope == SearchScope.LiveRoom) ResetLiveSearchPrompt("");
+                else Filter("");
+            }
             else if (!Home) Navigate("home");
             else owner.ExitLibrary();
         }
@@ -337,7 +444,56 @@ namespace PhotonVR.UI
                     if (profileReady) person=author.Profile;
                     Render();
                 }
-                if (key=="local" || key=="sameAuthor" || IsHistory)
+                if (key == "liveRecommend" || key == "liveFollowing")
+                {
+                    if (owner.LiveSource == null || !owner.LiveSource.IsAvailable)
+                    {
+                        error = "请在头显个人版中使用在线直播";
+                        return;
+                    }
+                    online = true;
+                    LiveFeedMode mode = key == "liveFollowing" ? LiveFeedMode.Following : LiveFeedMode.Recommend;
+                    string cursor = append ? page.NextCursor : "";
+                    var liveResult = await owner.LiveSource.FetchRoomsPageAsync(mode, cursor, 12, ct);
+                    ct.ThrowIfCancellationRequested();
+                    if (owner.IdentityEpoch != capturedEpoch) return;
+                    if (liveResult == null) { error = "直播加载失败，请重试"; return; }
+                    if (liveResult.Error != PlaybackErrorKind.None)
+                    {
+                        error = string.IsNullOrEmpty(liveResult.ErrorMessage) ? "直播加载失败，请重试" : liveResult.ErrorMessage;
+                        return;
+                    }
+                    var ids = new HashSet<string>();
+                    foreach (var existing in page.Items) ids.Add(existing.Id);
+                    page.Items.AddRange(MediaSourceHelpers.Deduplicate(liveResult.Items, ids));
+                    page.NextCursor = liveResult.NextCursor ?? "";
+                    page.HasMore = liveResult.HasMore && (cursor != page.NextCursor || mode == LiveFeedMode.Recommend);
+                }
+                else if (key == "liveSearch")
+                {
+                    if (owner.LiveSource == null || !owner.LiveSource.IsAvailable)
+                    {
+                        error = "请在头显个人版中使用在线直播搜索";
+                        return;
+                    }
+                    online = true;
+                    string cursor = append ? page.NextCursor : "";
+                    var liveResult = await owner.LiveSource.SearchRoomsAsync(argument, cursor, 12, ct);
+                    ct.ThrowIfCancellationRequested();
+                    if (owner.IdentityEpoch != capturedEpoch) return;
+                    if (liveResult == null) { error = "直播搜索失败，请重试或直接输入直播间号"; return; }
+                    if (liveResult.Error != PlaybackErrorKind.None)
+                    {
+                        error = FormatLiveSearchError(liveResult.ErrorMessage);
+                        return;
+                    }
+                    var ids = new HashSet<string>();
+                    foreach (var existing in page.Items) ids.Add(existing.Id);
+                    page.Items.AddRange(MediaSourceHelpers.Deduplicate(liveResult.Items, ids));
+                    page.NextCursor = liveResult.NextCursor ?? "";
+                    page.HasMore = liveResult.HasMore && !string.IsNullOrEmpty(page.NextCursor) && cursor != page.NextCursor;
+                }
+                else if (key=="local" || key=="sameAuthor" || IsHistory)
                 {
                     online=key=="sameAuthor" && owner.PlayingOnline;
                     var items=online ? owner.Playback.CopyQueueSnapshot() : IsHistory ? await owner.RecentItems(key=="resume",ct) : await owner.LocalItems(ct);
@@ -364,7 +520,13 @@ namespace PhotonVR.UI
                     var result=await owner.Online.BrowseAsync(key,argument,cursor,ct);
                     ct.ThrowIfCancellationRequested();
                     if (owner.IdentityEpoch != capturedEpoch) return;
-                    if (!string.IsNullOrEmpty(result.Error)) { error=result.Error; return; }
+                    if (!string.IsNullOrEmpty(result.Error))
+                    {
+                        error = key == "search" && IsRiskControlError(result.Error)
+                            ? result.Error + "\n可点「范围」切换至「当前队列」或「抖音直播」（支持房间号直达）"
+                            : result.Error;
+                        return;
+                    }
                     if (People)
                     {
                         var ids=new HashSet<string>();
@@ -383,7 +545,7 @@ namespace PhotonVR.UI
                 }
                 start=first < Count ? first : Mathf.Max(0,(Count-1)/8*8);
                 if (append && previousCount >= Count) feedback="本页没有新内容";
-                if (!append && first==0 && (key=="current" || key=="recommend" || key=="followFeed" || key=="local"))
+                if (!append && first==0 && (key=="current" || key=="recommend" || key=="followFeed" || key=="local" || key=="liveRecommend" || key=="liveFollowing"))
                 {
                     int current=MinimalPlayerController.FindItemIndex(page.Items, owner.Playback.CommittedItem);
                     if(current>=0) start=current/8*8;
@@ -426,6 +588,66 @@ namespace PhotonVR.UI
                 return;
             }
             var item=page.Items[index];
+            if (item != null && item.IsLive)
+            {
+                if (owner.LiveSource == null) { feedback = "当前构建暂不支持直播"; Render(); return; }
+                LiveFeedMode liveMode = section == "liveFollowing" ? LiveFeedMode.Following : LiveFeedMode.Recommend;
+                bool activeSameLiveQueue = owner.Playback != null &&
+                                           owner.Playback.ActiveSource == owner.LiveSource &&
+                                           (section == "liveFilter" || owner.LiveSource.Mode == liveMode);
+                if (activeSameLiveQueue)
+                {
+                    int at = MinimalPlayerController.FindItemIndex(owner.Playback.CopyQueueSnapshot(), item);
+                    if (at >= 0)
+                    {
+                        owner.ExitLibrary();
+                        if (at != owner.Playback.CurrentIndex) owner.Playback.SelectIndex(at);
+                        return;
+                    }
+                }
+                if (item.NeedsStreamResolve)
+                {
+                    CancelPage();
+                    pending = new CancellationTokenSource();
+                    var ct = pending.Token;
+                    long capturedEpoch = owner.IdentityEpoch;
+                    busy = true;
+                    feedback = "正在进入直播间…";
+                    Render();
+                    try
+                    {
+                        MediaItem resolved = await owner.LiveSource.ResolveLiveRoomAsync(item.LiveWebRid, ct);
+                        if (ct.IsCancellationRequested || owner.IdentityEpoch != capturedEpoch) return;
+                        if (resolved == null || string.IsNullOrEmpty(resolved.Uri))
+                        {
+                            feedback = "主播已下播或暂不可观看";
+                            return;
+                        }
+                        page.Items[index] = resolved;
+                        owner.PlaySelectedLive(liveMode, page, index);
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (Exception ex)
+                    {
+                        if (!ct.IsCancellationRequested)
+                        {
+                            feedback = "进入直播间失败，请重试";
+                            Debug.LogWarning("[Library] LiveResolve " + ex.GetType().Name);
+                        }
+                    }
+                    finally
+                    {
+                        if (!ct.IsCancellationRequested && (owner == null || owner.IdentityEpoch == capturedEpoch))
+                        {
+                            busy = false;
+                            Render();
+                        }
+                    }
+                    return;
+                }
+                owner.PlaySelectedLive(liveMode, page, index);
+                return;
+            }
             if (IsHistory && string.IsNullOrEmpty(item.Uri))
             {
                 if (owner.Online == null) { feedback="该视频暂不可用"; Render(); return; }
@@ -451,16 +673,29 @@ namespace PhotonVR.UI
             bool auto = AutoOption && continuous;
             owner.PlaySelected(useActive ? "current" : section,value,page,index,online,auto);
         }
-        private bool AutoOption => Count > 0 && !People && !IsHistory && (View=="author" || section=="search" || section=="filter" && term.Length>0 || Me);
+        private bool AutoOption => Count > 0 && !People && !IsHistory && section != "liveSearch" && section != "liveFilter" && (View=="author" || section=="search" || section=="filter" && term.Length>0 || Me);
+        private static bool IsRiskControlError(string msg) =>
+            !string.IsNullOrEmpty(msg) && (msg.Contains("安全验证") || msg.Contains("风控") || msg.Contains("验证"));
+
+        private static string FormatLiveSearchError(string msg)
+        {
+            if (string.IsNullOrEmpty(msg)) return "直播搜索失败，请重试或直接输入直播间号";
+            if (IsRiskControlError(msg) && !msg.Contains("房间号"))
+                return msg + "\n可直接输入直播间号进入";
+            return msg;
+        }
+
         private async void Action()
         {
             if (Home) { owner.QuickControls(); return; }
+            if (Live) { Load(section); return; }
             if (Me) { if(owner.Online!=null) owner.ManageAccount(); else Navigate("home"); return; }
             if (Search)
             {
                 EndEdit();
                 showingHot=!showingHot;
                 if (showingHot) { LoadHot(); Render(); }
+                else if (searchScope == SearchScope.LiveRoom) ResetLiveSearchPrompt("");
                 else Filter("");
                 return;
             }
@@ -503,7 +738,8 @@ namespace PhotonVR.UI
             {
                 _hasSavedSearch = false;
                 _savedSearchPage = null;
-                Filter("");
+                if (searchScope == SearchScope.LiveRoom) ResetLiveSearchPrompt("");
+                else Filter("");
                 return;
             }
             if (!Confirm()) return;
@@ -515,7 +751,8 @@ namespace PhotonVR.UI
             if (Editing) { EndEdit(); Render(); return; }
             Editing=true;
             showingHot=false;
-            if (TouchScreenKeyboard.isSupported) keyboard=TouchScreenKeyboard.Open(term,TouchScreenKeyboardType.Default,false,false,false,false,"输入标题、作者或关键词",64);
+            string placeholder = IsLiveSearchMode ? "输入主播名、关键词或房间号" : "输入标题、作者或关键词";
+            if (TouchScreenKeyboard.isSupported) keyboard=TouchScreenKeyboard.Open(term,TouchScreenKeyboardType.Default,false,false,false,false,placeholder,64);
             Render();
         }
         private void EndEdit()
@@ -523,11 +760,43 @@ namespace PhotonVR.UI
             if (keyboard!=null) keyboard.active=false;
             keyboard=null; Editing=false;
         }
+        private static string ClampSearchTerm(string input)
+        {
+            string s = input ?? "";
+            if (s.Length > 64) s = s.Substring(0, char.IsHighSurrogate(s[63]) ? 63 : 64);
+            return s;
+        }
+        private void ResetLiveSearchPrompt(string input)
+        {
+            CancelPage();
+            term = ClampSearchTerm(input);
+            section = "liveFilter";
+            value = "";
+            online = true;
+            feedback = error = null;
+            confirmUntil = 0;
+            start = 0;
+            var liveInQueue = new List<MediaItem>();
+            if (owner?.Playback != null)
+            {
+                foreach (var item in owner.Playback.CopyQueueSnapshot())
+                {
+                    if (item != null && item.IsLive) liveInQueue.Add(item);
+                }
+            }
+            page = new MediaPageResult { Items = liveInQueue.Count > 0 ? DiscoveryCatalog.Filter(liveInQueue, term) : liveInQueue };
+            if (Search) CaptureSearchSnapshot();
+            Render();
+        }
+        private void ApplySearchTyping(string input)
+        {
+            if (IsLiveSearchMode) ResetLiveSearchPrompt(input);
+            else Filter(input);
+        }
         public void Filter(string input)
         {
             CancelPage();
-            term=input ?? "";
-            if (term.Length>64) term=term.Substring(0,char.IsHighSurrogate(term[63]) ? 63 : 64);
+            term=ClampSearchTerm(input);
             section="filter"; value=""; online=owner.PlayingOnline;
             feedback=error=null; confirmUntil=0; start=0;
             page=new MediaPageResult { Items=DiscoveryCatalog.Filter(owner.Playback.CopyQueueSnapshot(),term) };
@@ -539,10 +808,24 @@ namespace PhotonVR.UI
             EndEdit();
             term=(query ?? "").Trim();
             showingHot=false;
-            if (term.Length==0) { Filter(""); return; }
+            if (term.Length==0)
+            {
+                if (IsLiveSearchMode) ResetLiveSearchPrompt("");
+                else Filter("");
+                return;
+            }
             owner.RememberSearch(term);
-            if (!Search) { View="search"; global=owner.Online!=null; owner?.SyncRailActive(View); LoadHot(); }
-            if(global) Load("search",term); else Filter(term);
+            if (!Search)
+            {
+                View="search";
+                searchScope=DefaultSearchScope(preferLive: false);
+                owner?.SyncRailActive(View);
+                LoadHot();
+            }
+            searchScope = NormalizeSearchScope(searchScope);
+            if (searchScope == SearchScope.OnlineVideo) Load("search", term);
+            else if (searchScope == SearchScope.LiveRoom) Load("liveSearch", term);
+            else Filter(term);
         }
         private void Update()
         {
@@ -559,17 +842,17 @@ namespace PhotonVR.UI
                 {
                     string kText = (keyboard.text ?? term ?? "").Trim();
                     if (kText.Length > 0) Submit(kText);
-                    else { EndEdit(); Filter(""); }
+                    else { EndEdit(); ApplySearchTyping(""); }
                 }
                 else if (status!=TouchScreenKeyboard.Status.Visible) { EndEdit(); Render(); }
-                else if (term!=keyboard.text) Filter(keyboard.text);
+                else if (term!=keyboard.text) ApplySearchTyping(keyboard.text);
                 return;
             }
             foreach (char c in Input.inputString)
             {
                 if (c=='\r'||c=='\n') { Submit(term); break; }
-                if (c=='\b' && term.Length>0) Filter(term.Substring(0,term.Length-(term.Length>1 && char.IsSurrogatePair(term,term.Length-2) ? 2 : 1)));
-                else if (!char.IsControl(c) && term.Length<64) Filter(term+c);
+                if (c=='\b' && term.Length>0) ApplySearchTyping(term.Substring(0,term.Length-(term.Length>1 && char.IsSurrogatePair(term,term.Length-2) ? 2 : 1)));
+                else if (!char.IsControl(c) && term.Length<64) ApplySearchTyping(term+c);
             }
         }
     }

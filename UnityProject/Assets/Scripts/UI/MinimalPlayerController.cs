@@ -307,8 +307,9 @@ namespace PhotonVR.UI
         {
             Transform topBarRoot = topGlassPlate != null ? topGlassPlate.parent : (btnLogin != null ? btnLogin.transform.parent : null);
             Transform topDiv = topBarRoot != null ? topBarRoot.Find("TopDivider") : null;
+            Transform channelPlate = dockPlaybackContent != null ? dockPlaybackContent.transform.Find("ChannelPlate") : null;
 
-            float plateWidth = showLoginSlot ? 0.92f : 0.68f;
+            float plateWidth = showLoginSlot ? 1.14f : 0.92f;
             const float plateHeight = 0.104f;
             if (topGlassPlate != null)
             {
@@ -320,29 +321,53 @@ namespace PhotonVR.UI
                 matInst.SetFloat("_AspectRatio", plateWidth / plateHeight);
             }
 
+            float dockWidth = showLoginSlot ? 1.22f : 1.00f;
+            const float dockHeight = 0.15f;
+            if (channelPlate != null)
+            {
+                channelPlate.localScale = new Vector3(dockWidth, dockHeight, 1f);
+                var dockRenderer = channelPlate.GetComponent<MeshRenderer>();
+                if (dockRenderer != null && dockRenderer.sharedMaterial != null)
+                {
+                    dockRenderer.material.SetFloat("_AspectRatio", dockWidth / dockHeight);
+                }
+            }
+
             if (showLoginSlot)
             {
-                if (btnRecommend != null) SetLocalX(btnRecommend.transform, -0.335f);
-                if (btnFollowing != null) SetLocalX(btnFollowing.transform, -0.125f);
-                if (btnLocal != null) SetLocalX(btnLocal.transform, 0.085f);
+                if (btnRecommend != null) SetLocalX(btnRecommend.transform, -0.465f);
+                if (btnFollowing != null) SetLocalX(btnFollowing.transform, -0.283f);
+                if (btnLive != null) SetLocalX(btnLive.transform, -0.101f);
+                if (btnLocal != null) SetLocalX(btnLocal.transform, 0.081f);
                 if (topDiv != null)
                 {
-                    SetLocalX(topDiv, 0.208f);
+                    SetLocalX(topDiv, 0.192f);
                     topDiv.gameObject.SetActive(true);
                 }
                 if (btnLogin != null)
                 {
-                    SetLocalX(btnLogin.transform, 0.335f);
+                    SetLocalX(btnLogin.transform, 0.315f);
                     btnLogin.gameObject.SetActive(true);
+                }
+                if (dismissChannels != null)
+                {
+                    SetLocalX(dismissChannels.transform, 0.478f);
+                    dismissChannels.gameObject.SetActive(true);
                 }
             }
             else
             {
-                if (btnRecommend != null) SetLocalX(btnRecommend.transform, -0.21f);
-                if (btnFollowing != null) SetLocalX(btnFollowing.transform, 0.00f);
-                if (btnLocal != null) SetLocalX(btnLocal.transform, 0.21f);
+                if (btnRecommend != null) SetLocalX(btnRecommend.transform, -0.335f);
+                if (btnFollowing != null) SetLocalX(btnFollowing.transform, -0.153f);
+                if (btnLive != null) SetLocalX(btnLive.transform, 0.029f);
+                if (btnLocal != null) SetLocalX(btnLocal.transform, 0.211f);
                 if (topDiv != null) topDiv.gameObject.SetActive(false);
                 if (btnLogin != null) btnLogin.gameObject.SetActive(false);
+                if (dismissChannels != null)
+                {
+                    SetLocalX(dismissChannels.transform, 0.374f);
+                    dismissChannels.gameObject.SetActive(true);
+                }
             }
 
             if (tabIndicator != null)
@@ -509,6 +534,7 @@ namespace PhotonVR.UI
                     videoBackend.OnCancelForegroundCacheRequested = id => _douyinSource.CancelForegroundDownload(id);
                 }
             }
+            InitializeLiveSystem();
             LoadPersistedResumeStore();
 
             // Round 3 Stage A1: Restore handoff from Quest 2D System Panel if present; otherwise boot normal default source
@@ -560,13 +586,14 @@ namespace PhotonVR.UI
         {
             BindPlayerBars();
             BindDanmaku();
+            BindLiveButtons();
             if (btnRecommend != null) btnRecommend.Clicked += () => RequestDouyinChannel(DouyinChannel.Recommend, false);
             if (btnFollowing != null) btnFollowing.Clicked += () => RequestDouyinChannel(DouyinChannel.Following, false);
             if (btnLocal != null) btnLocal.Clicked += RequestLocalSource;
             if (btnLogin != null) btnLogin.Clicked += () => { CloseTools(); ToggleQrLoginPanel(); };
             if (btnLike != null) btnLike.Clicked += OnLikeButtonClicked;
             if (btnComments != null) btnComments.Clicked += ToggleCommentDrawer;
-            if (btnDanmaku != null) btnDanmaku.Clicked += ToggleDanmaku;
+            if (btnDanmaku != null) btnDanmaku.Clicked += OnDanmakuButtonClicked;
             if (btnEnvironment != null) btnEnvironment.Clicked += ToggleScenePickerModal;
             if (btnAmbilight != null) btnAmbilight.Clicked += CycleAmbilightMode;
             if (btnCurved != null) btnCurved.Clicked += ToggleCurvedScreen;
@@ -687,7 +714,7 @@ namespace PhotonVR.UI
             bool hudIsHidden = hudVisibility != null && hudVisibility.IsHidden;
             if (!hudIsHidden)
             {
-                if (seekBar != null && videoBackend != null)
+                if (!IsPlayingLive && seekBar != null && seekBar.gameObject.activeSelf && videoBackend != null)
                 {
                     seekBar.UpdateProgress(videoBackend.CurrentTimeSeconds, videoBackend.DurationSeconds);
                 }
@@ -702,7 +729,12 @@ namespace PhotonVR.UI
                 }
             }
 
-            if (danmakuLayer != null && videoBackend != null && _session != null)
+            if (IsPlayingLive)
+            {
+                TickLivePlayback();
+                if (danmakuPanel != null && danmakuPanel.isActiveAndEnabled) UpdateDanmakuPanel();
+            }
+            else if (danmakuLayer != null && videoBackend != null && _session != null)
             {
                 TickDanmaku();
             }
@@ -756,6 +788,11 @@ namespace PhotonVR.UI
                 else if (Input.GetKeyDown(KeyCode.UpArrow)) commentDrawer.Scroll(-2);
                 return;
             }
+            if (Input.GetKeyDown(KeyCode.Escape) && _openTools != null)
+            {
+                CloseTools();
+                return;
+            }
 
             if (Input.GetKeyDown(KeyCode.DownArrow) || Input.GetKeyDown(KeyCode.S))
             {
@@ -788,7 +825,7 @@ namespace PhotonVR.UI
             else if (Input.GetKeyDown(KeyCode.Q)) DumpQ0TelemetrySummary();
             else if (Input.GetKeyDown(KeyCode.V)) ToggleCurvedScreen();
             else if (Input.GetKeyDown(KeyCode.O)) ToggleMoreMenu();
-            else if (Input.GetKeyDown(KeyCode.Y)) ToggleDanmaku();
+            else if (Input.GetKeyDown(KeyCode.Y)) OnDanmakuButtonClicked();
             else if (Input.GetKeyDown(KeyCode.I)) OpenDanmaku();
             else if (Input.GetKeyDown(KeyCode.H)) WakeHud("key_h");
             else if (Input.GetKeyDown(KeyCode.U)) RequestDouyinChannel(DouyinChannel.Following, false);
@@ -908,7 +945,11 @@ namespace PhotonVR.UI
                     else if (cmd == InputSwipeCommand.PreviousVideo) { TriggerPreviousVideo(); }
 
                     if (primaryPressed) ToggleEnvironment();
-                    if (secondaryPressed) ToggleAmbilight();
+                    if (secondaryPressed)
+                    {
+                        if (_openTools != null) CloseTools();
+                        else ToggleAmbilight();
+                    }
                 }
             }
 
@@ -1030,6 +1071,7 @@ namespace PhotonVR.UI
             if (pauseStatus)
             {
                 CancelPreload();
+                StopLiveChatSession(clearRoomFilter: false);
                 SaveCurrentProgress();
             }
             if (_session != null) _session.SetAppFocus(!pauseStatus);
@@ -1040,6 +1082,10 @@ namespace PhotonVR.UI
                 if (QuestPanelHandoffBridge.TryConsumeFromPanel(out panelHandoff))
                 {
                     await ApplyPanelHandoffAsync(panelHandoff);
+                }
+                else if (IsPlayingLive)
+                {
+                    StartLiveChatForItem(_session.CommittedItem);
                 }
             }
         }
@@ -1143,9 +1189,21 @@ namespace PhotonVR.UI
             _preloadCandidate = null;
             _preloadingOnline = false;
             SaveCurrentProgressInMemory();
-            if (_douyinSource != null)
+            if (targetItem == null || !targetItem.IsLive)
             {
-                _douyinSource.SetActiveStreamId(targetItem != null ? targetItem.Id : "");
+                StopLiveChatSession(clearRoomFilter: true);
+                if (_douyinSource != null)
+                {
+                    _douyinSource.SetActiveStreamId(targetItem != null ? targetItem.Id : "");
+                }
+            }
+            else
+            {
+                if (_douyinSource != null)
+                {
+                    _douyinSource.SetActiveStreamId("");
+                }
+                _liveSource?.SetActiveLiveRoomId(targetItem.LiveRoomId ?? "");
             }
             PrepareSwitchSnapshot(direction);
         }
@@ -1169,7 +1227,15 @@ namespace PhotonVR.UI
         {
             if (danmakuPanel != null && danmakuPanel.isActiveAndEnabled) CloseTools();
             ClearToast();
-            ResetTimeline();
+            bool pendingLive = pendingItem != null && pendingItem.IsLive;
+            if (pendingLive)
+            {
+                StopLiveChatSession(clearRoomFilter: false);
+            }
+            else
+            {
+                ResetTimeline();
+            }
             _r2SwitchStartCount++;
             if (screenController != null && videoBackend != null)
             {
@@ -1177,6 +1243,10 @@ namespace PhotonVR.UI
                     reqId,
                     videoBackend.OutputTexture,
                     videoBackend.HasRenderedFrameForCurrentVideo);
+            }
+            if (pendingLive)
+            {
+                RefreshHudState();
             }
         }
 
@@ -1205,6 +1275,10 @@ namespace PhotonVR.UI
 
         private void OnSessionErrorOccurred(PlaybackErrorInfo err)
         {
+            if (err != null && err.Kind == PlaybackErrorKind.StreamEnded)
+            {
+                StopLiveChatSession(clearRoomFilter: false);
+            }
             if (_telemetry != null) _telemetry.Record(TelemetryStage.SwitchFailed, _session != null ? _session.CurrentSwitchSeq : 0);
             if (screenController != null) screenController.CancelTransitionToLive();
             if (ambientSampler != null)
@@ -1245,7 +1319,7 @@ namespace PhotonVR.UI
         private void SaveCurrentProgressInMemory()
         {
             if (!_resumePersistenceEnabled || _session == null || _session.CommittedItem == null || videoBackend == null || _resumeStore == null) return;
-            if (_session.CommittedItem==_skipHistoryItem) return;
+            if (_session.CommittedItem.IsLive || _session.CommittedItem==_skipHistoryItem) return;
             // Q2.2: Record ONLY when backend has rendered the committed item (never write 0s from an unrendered pending item!)
             if (!videoBackend.HasRenderedFrameForCurrentVideo) return;
             _resumeStore.RecordProgress(_session.CommittedItem.Id, videoBackend.CurrentTimeSeconds, videoBackend.DurationSeconds);
@@ -1281,12 +1355,17 @@ namespace PhotonVR.UI
         {
             if (key == "collection") return -1;
             if (string.Equals(key, "following", StringComparison.Ordinal)) return 1;
-            if (string.Equals(key, "local", StringComparison.Ordinal)) return 2;
+            if (string.Equals(key, "live", StringComparison.Ordinal)) return 2;
+            if (string.Equals(key, "local", StringComparison.Ordinal)) return 3;
             return 0;
         }
 
         private string GetActiveChannelKey()
         {
+            if (_session != null && _liveSource != null && _session.ActiveSource == _liveSource)
+            {
+                return "live";
+            }
             if (_session != null && _douyinSource != null && _session.ActiveSource == _douyinSource)
             {
                 if (_douyinSource.IsCollection) return "collection";
@@ -1299,7 +1378,7 @@ namespace PhotonVR.UI
         {
             if (_session == null || _session.QueueCount <= 0) return;
             string key = GetActiveChannelKey();
-            if (key == "collection") return;
+            if (key == "collection" || key == "live") return;
             _channelSnapshots[key] = new ChannelQueueSnapshot
             {
                 Items = _session.CopyQueueSnapshot(),
@@ -1414,19 +1493,20 @@ namespace PhotonVR.UI
         {
             if (_session == null || _localSource == null || _channelGuard == null) return;
             string activeKey = GetActiveChannelKey();
+            int localTabIdx = GetChannelTabIndex("local");
             bool alreadyLocal = !_localSelection && _session.ActiveSource == _localSource && _session.State != PlaybackState.Error && _session.QueueCount > 0;
-            if (_telemetry != null) _telemetry.Record(TelemetryStage.TabClicked, 2, 0, 0.0);
+            if (_telemetry != null) _telemetry.Record(TelemetryStage.TabClicked, localTabIdx, 0, 0.0);
 
             if (alreadyLocal)
             {
                 _channelGuard.CancelPendingCandidate();
-                if (tabIndicator != null) tabIndicator.SetCommittedChannel(2, immediate: false);
+                if (tabIndicator != null) tabIndicator.SetCommittedChannel(localTabIdx, immediate: false);
                 return;
             }
 
             // Q3: Local source ALSO uses the unified candidate pipeline so current video keeps playing
             // while StreamingAssets samples finish copying/scanning!
-            if (tabIndicator != null) tabIndicator.SetCandidateTarget(2, isLoading: true);
+            if (tabIndicator != null) tabIndicator.SetCandidateTarget(localTabIdx, isLoading: true);
 
             ChannelQueueSnapshot cachedSnap = null;
             if (_channelSnapshots.TryGetValue("local", out cachedSnap) &&
@@ -1438,7 +1518,7 @@ namespace PhotonVR.UI
                 snapPage.Items.AddRange(cachedSnap.Items);
                 _localSelection = false;
                 _session.CommitPrefetchedSource(_localSource, snapPage, cachedSnap.Index);
-                if (tabIndicator != null) tabIndicator.SetCommittedChannel(2, immediate: false);
+                if (tabIndicator != null) tabIndicator.SetCommittedChannel(localTabIdx, immediate: false);
                 RefreshHudState(forceSync: true);
                 return;
             }
@@ -1461,7 +1541,7 @@ namespace PhotonVR.UI
                     SaveActiveChannelSnapshot();
                     _localSelection = false;
                     _session.CommitPrefetchedSource(_localSource, page);
-                    if (tabIndicator != null) tabIndicator.SetCommittedChannel(2, immediate: false);
+                    if (tabIndicator != null) tabIndicator.SetCommittedChannel(localTabIdx, immediate: false);
                     RefreshHudState(forceSync: true);
                 },
                 showToast: ShowToast);
@@ -1535,9 +1615,21 @@ namespace PhotonVR.UI
             if (rayInteractor != null) rayInteractor.ForceCancelActiveInteraction();
             if (_inputResolver != null) _inputResolver.IsModalOrCommentsFocused = true;
 
-            string mediaId = (_session != null && _session.CommittedItem != null) ? _session.CommittedItem.Id : "";
-            ICommentCapability cap = _session != null ? (_session.ActiveSource as ICommentCapability) : null;
-            commentDrawer.OpenForMedia(mediaId, cap, OnCommentDrawerClosed);
+            if (IsPlayingLive)
+            {
+                MediaItem liveItem = _session.CommittedItem;
+                commentDrawer.OpenForLiveChat(
+                    liveItem.Title,
+                    liveItem.ViewerCount,
+                    _liveChatBuffer != null ? _liveChatBuffer.Messages : null,
+                    OnCommentDrawerClosed);
+            }
+            else
+            {
+                string mediaId = (_session != null && _session.CommittedItem != null) ? _session.CommittedItem.Id : "";
+                ICommentCapability cap = _session != null ? (_session.ActiveSource as ICommentCapability) : null;
+                commentDrawer.OpenForMedia(mediaId, cap, OnCommentDrawerClosed);
+            }
 
             if (rayInteractor != null)
             {
@@ -1719,7 +1811,8 @@ namespace PhotonVR.UI
                 if (danmakuLayer != null)
                 {
                     danmakuLayer.DanmakuEnabled = _danmakuWanted;
-                    if (_danmakuWanted) StartTimeline();
+                    if (IsPlayingLive) danmakuLayer.SetLiveMode(true);
+                    else if (_danmakuWanted) StartTimeline();
                 }
                 WakeHud("exit_immersive");
                 ApplyFoveatedRenderingForHud(true);
@@ -1745,7 +1838,7 @@ namespace PhotonVR.UI
                 {
                     RefreshHudState(forceSync: true);
                 }
-                if (seekBar != null && videoBackend != null)
+                if (!IsPlayingLive && seekBar != null && seekBar.gameObject.activeSelf && videoBackend != null)
                 {
                     seekBar.UpdateProgress(videoBackend.CurrentTimeSeconds, videoBackend.DurationSeconds);
                 }
@@ -1986,8 +2079,10 @@ namespace PhotonVR.UI
                     PlayerPrefs.DeleteKey("photonvr.discovery.account");
                     PlayerPrefs.DeleteKey(PrefKeyResumePrefix + "account");
                     _skipHistoryItem = _session?.CommittedItem;
+                    StopLiveChatSession(clearRoomFilter: true);
                     SyncIdentityContext(forceReload: true, isExplicitLogout: true);
-                    if (PlayingOnline || _localSelection) RequestLocalSource();
+                    bool playingLive = _liveSource != null && _session != null && _session.ActiveSource == _liveSource;
+                    if (PlayingOnline || _localSelection || playingLive) RequestLocalSource();
                     RefreshHudState(forceSync: true);
                 });
 
@@ -2054,17 +2149,28 @@ namespace PhotonVR.UI
             if (_session == null) return;
             if (_douyinSource == null || !DouyinMediaSource.IsNativeBridgeAvailable)
             {
-                RequestLocalSource();
+                if (_liveSource != null && _liveSource.IsAvailable && _session.ActiveSource != _liveSource)
+                {
+                    RequestLiveChannel(LiveFeedMode.Recommend);
+                }
+                else
+                {
+                    RequestLocalSource();
+                }
                 return;
             }
             if (_session.ActiveSource == _localSource)
             {
                 RequestDouyinChannel(DouyinChannel.Recommend, false);
             }
-            else if (_douyinSource.Channel == DouyinChannel.Recommend && _douyinSource.IsLoggedIn())
+            else if (_session.ActiveSource == _douyinSource && _douyinSource.Channel == DouyinChannel.Recommend && _douyinSource.IsLoggedIn())
             {
-                // R2: Only visit Following in cycle when logged in; unauthenticated cycles cleanly Recommend <-> Local!
+                // R2: Only visit Following in cycle when logged in; unauthenticated skips straight to Live/Local!
                 RequestDouyinChannel(DouyinChannel.Following, false);
+            }
+            else if (_session.ActiveSource == _douyinSource && _liveSource != null && _liveSource.IsAvailable)
+            {
+                RequestLiveChannel(LiveFeedMode.Recommend);
             }
             else
             {
@@ -2094,12 +2200,13 @@ namespace PhotonVR.UI
         private void OnCommittedItemChanged(MediaItem item)
         {
             _skipHistoryItem=null;
-            RecordVideo(item);
-            _currentLiked = PlayingOnline && item!=null && _douyinSource.IsLiked(item.Id);
+            bool isLive = item != null && item.IsLive;
+            if (!isLive) RecordVideo(item);
+            _currentLiked = !isLive && PlayingOnline && item!=null && _douyinSource.IsLiked(item.Id);
             if (btnLike != null) btnLike.IsActive = _currentLiked;
 
             // Q2.1: Pin current & previous item against cache LRU eviction so instant reverse-swipe hits disk!
-            if (_douyinSource != null && _session != null && _session.ActiveSource == _douyinSource && item != null)
+            if (!isLive && _douyinSource != null && _session != null && _session.ActiveSource == _douyinSource && item != null)
             {
                 MediaItem prevItem = _session.CurrentIndex > 0 ? _session.PeekItemAt(_session.CurrentIndex - 1) : null;
                 _douyinSource.PinPlaybackIds(item.Id, prevItem != null ? prevItem.Id : "");
@@ -2109,6 +2216,16 @@ namespace PhotonVR.UI
             {
                 tabIndicator.SetCommittedChannel(GetChannelTabIndex(GetActiveChannelKey()), immediate: false);
             }
+
+            if (isLive)
+            {
+                if (!IsSameActiveLiveRoom(item)) ResetTimeline();
+                StartLiveChatForItem(item);
+                _refreshPlaybackHud = true;
+                return;
+            }
+
+            StopLiveChatSession(clearRoomFilter: true);
 
             // Restore handoff seek position from 2D Panel first, otherwise mid-clip resume point (M2)
             if (item != null && _pendingHandoffSeekSec > 0.4 &&
@@ -2154,7 +2271,17 @@ namespace PhotonVR.UI
             {
                 ambientSampler.ResetAmbient();
             }
-            ResetTimeline();
+            if (!IsPlayingLive) ResetTimeline();
+        }
+
+        private MediaItem GetHudDisplayItem()
+        {
+            if (_session == null) return null;
+            if (_session.State == PlaybackState.Preparing && _session.PendingItem != null && _session.PendingItem.IsLive)
+            {
+                return _session.PendingItem;
+            }
+            return _session.CommittedItem ?? _session.PendingItem;
         }
 
         private void RefreshHudState(bool forceSync = false)
@@ -2173,7 +2300,9 @@ namespace PhotonVR.UI
             bool isDouyin = PlayingOnline && !_douyinSource.IsCollection;
             if (btnRecommend != null) btnRecommend.IsActive = isDouyin && _douyinSource.Channel == DouyinChannel.Recommend;
             if (btnFollowing != null) btnFollowing.IsActive = isDouyin && _douyinSource.Channel == DouyinChannel.Following;
+            if (btnLive != null) btnLive.IsActive = _liveSource != null && _session.ActiveSource == _liveSource;
             if (btnLocal != null) btnLocal.IsActive = !_localSelection && _session.ActiveSource == _localSource;
+            RefreshLiveHudVisuals();
             if (btnComments != null) btnComments.IsActive = commentDrawer != null && commentDrawer.IsOpen;
             if (btnDanmaku != null) btnDanmaku.IsActive = danmakuLayer != null && danmakuLayer.DanmakuEnabled;
             if (btnEnvironment != null)
@@ -2231,7 +2360,7 @@ namespace PhotonVR.UI
             }
 
             if (statusLabel == null) return;
-            MediaItem displayItem = _session.CommittedItem ?? _session.PendingItem;
+            MediaItem displayItem = GetHudDisplayItem();
             UpdateMetadata(displayItem);
             string fullStatus = displayItem?.Title ?? "正在加载…";
             if (fullStatus.IndexOfAny(TitleBreaks) >= 0) fullStatus = fullStatus.Replace('\n', ' ').Replace('\r', ' ');
@@ -2300,6 +2429,7 @@ namespace PhotonVR.UI
                 _boundDouyinSource = null;
             }
             ResetTimeline();
+            DisposeLiveSystem();
             if (rayInteractor != null) rayInteractor.VideoSwipeRequested -= OnVideoSwipe;
             Application.lowMemory -= OnLowMemory;
             CancelPreload();

@@ -73,6 +73,17 @@ namespace PhotonVR.Rendering
             set { _transition.ReducedMotion = value; }
         }
         public bool IsTransitionActive { get { return _transition.Phase != VideoTransitionPhase.Idle; } }
+        public bool CanAcceptVideoSwipe
+        {
+            get
+            {
+                if (_transition.Phase == VideoTransitionPhase.Idle) return true;
+                if (_transition.Phase != VideoTransitionPhase.WaitingForFirstFrame) return false;
+                if (_transition.AnimProgress >= 0.85f) return true;
+                return (_transition.Direction == 0 || _transition.ReducedMotion)
+                    && _transition.WaitElapsedSeconds >= VideoTransitionState.ImmediateSwipeDurationSeconds * 0.85f;
+            }
+        }
 
         private const string PrefKeyNormalDist = "photonvr.layout.normalDist";
         private const string PrefKeyNormalScale = "photonvr.layout.normalScale";
@@ -322,7 +333,7 @@ namespace PhotonVR.Rendering
 
         public void PreviewSwipe(float fraction, float velocity = 0f)
         {
-            if (IsTransitionActive || ReducedMotion) return;
+            if (!CanAcceptVideoSwipe || ReducedMotion) return;
             _swipePreview = true;
             _previewSpeed = velocity;
             GetCurrentSizeMeters(out _, out float height);
@@ -337,6 +348,12 @@ namespace PhotonVR.Rendering
             if (screenQuadTransform != null) screenQuadTransform.localPosition = offset;
             if (glowQuadTransform != null) glowQuadTransform.localPosition = offset;
             if (danmakuLayer != null) danmakuLayer.transform.localPosition = offset;
+            if (loadingCardTransform != null && loadingCardTransform.gameObject.activeSelf)
+            {
+                Vector3 p = loadingCardTransform.localPosition;
+                float baseY = _transition.Phase != VideoTransitionPhase.Idle ? _transition.IncomingOffsetFrac * _incomingHeight : 0f;
+                loadingCardTransform.localPosition = new Vector3(offset.x, baseY + offset.y, p.z);
+            }
         }
 
         public void EndSwipePreview() => _swipePreview = false;
@@ -484,6 +501,9 @@ namespace PhotonVR.Rendering
             {
                 return false;
             }
+            _swipePreview = false;
+            _directionKickOffset = 0f;
+            _directionKickVelocity = 0f;
             // Snap live quad to exact incoming aspect BEFORE fading in so there is zero texture stretch!
             _currentAspect = _targetAspect;
             GetCurrentSizeMeters(out _, out _incomingHeight);
@@ -496,6 +516,9 @@ namespace PhotonVR.Rendering
         public void CancelTransitionToLive()
         {
             _hasPreCapturedSnapshot = false;
+            _swipePreview = false;
+            _directionKickOffset = 0f;
+            _directionKickVelocity = 0f;
             _transition.CancelToLive();
             ApplyTransitionVisuals();
         }
@@ -503,8 +526,11 @@ namespace PhotonVR.Rendering
         private void ApplyTransitionVisuals()
         {
             bool active = _transition.Phase != VideoTransitionPhase.Idle;
+            float dragY = (_transition.Phase == VideoTransitionPhase.WaitingForFirstFrame && (_swipePreview || _directionKickOffset != 0f))
+                ? _directionKickOffset
+                : 0f;
 
-            float yIn = active ? _transition.IncomingOffsetFrac * _incomingHeight : 0f;
+            float yIn = (active ? _transition.IncomingOffsetFrac * _incomingHeight : 0f) + dragY;
             if (danmakuLayer != null && !active) danmakuLayer.transform.localPosition = Vector3.zero;
             float zIn = active ? _transition.IncomingDepthOffsetMeters : 0f;
             float sIn = active ? _transition.IncomingScale : 1f;

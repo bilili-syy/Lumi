@@ -43,6 +43,14 @@
 - 点赞、评论（可拖动的评论面板，默认贴在视频右侧）、时间轴弹幕（字号 / 速度 / 密度可调）
 - 亮度实时调节，播放进度与队列自动续播
 
+**直播模块（v1.1.0 新增）**
+
+- **直播发现与快捷入口**：发现页新增「直播」主标签（推荐直播 / 关注直播 / 搜索直播），顶部快捷控制栏新增「直播」入口，支持右上角 `×` 按钮或手柄 **B 键**随时关闭返回短视频
+- **直播搜索与直达**：支持关键词搜索直播间，也支持直接输入**直播间号**或**直播链接**直达开播房间
+- **高清晰度原生 HLS 渲染**：Android 原生 `MediaPlayer` + `SurfaceTexture` → 零分配 PBO 直传纹理，配合 Trilinear Mipmap 与 FidelityFX CAS 锐化，最高支持 2K / 4K 直播画质
+- **清晰度切换与房间信息**：顶栏内置直播清晰度胶囊 Tab 栏，一键无缝切换画质；支持 WebP 封面解码与真实在线人数显示
+- **实时互动与切播体验**：支持实时直播弹幕与右侧停靠直播聊天抽屉；跟手上下滑动切播，自带方向加载过渡动画
+
 **为头显做的观感**
 
 - **视频边缘羽化**：基于 alpha 的柔和边缘，屏幕像“浮”在空间里而不是一块硬边的板子
@@ -75,11 +83,11 @@
 ## 安装
 
 1. 打开头显的 **开发者模式**（Meta Horizon 手机 App → 设备 → 开发者模式）
-2. 从 [Releases](https://github.com/bilili-syy/Lumi/releases) 下载最新的 `Lumi-x.y.apk`（由 GitHub Actions 自动构建）
+2. 从 [Releases](https://github.com/bilili-syy/Lumi/releases) 下载最新的 `Lumi-x.y.z.apk`（由 GitHub Actions 自动构建）
 3. 用数据线或无线 adb 安装：
 
    ```bash
-   adb install -r Lumi-1.0.apk
+   adb install -r Lumi-1.1.0.apk
    ```
 
    也可以用 SideQuest 拖进去安装。
@@ -183,6 +191,7 @@ ArtSources/            场景美术素材的来源说明（Poly Haven CC0）
 ### 几个值得一看的实现
 
 - **视频链路**：Unity `VideoPlayer` → 头显本地 `127.0.0.1` HTTP 流代理（`LocalStreamProxy`），代理负责补齐请求头、透传 `Range` 实现秒开与拖动进度、多 CDN 候选自动回退，并预取开头一段（`StreamPrefix`）减少首帧等待
+- **直播链路**：本地 HLS 流代理（`LiveStreamProxy`）→ 原生 `AndroidLivePlayer`（`SurfaceTexture` + 零分配 PBO 纹理上传 + Trilinear Mipmap）→ `SpatialVideoScreen.shader` FidelityFX CAS 锐化，支持多档清晰度即时切换与 WebSocket 实时弹幕/聊天拉取（`DouyinLiveBridge`）
 - **边缘羽化**：`Rendering/PhotonFeatherState.cs` + 对应 Shader，按屏幕物理尺寸换算羽化宽度，缩放屏幕时边缘不变形
 - **环境光**：`Rendering/AmbientLightSampler.cs` 低频采样视频边缘颜色，平滑后驱动屏幕外圈的光晕
 - **曲面屏**：`Rendering/SpatialCurvedMeshGenerator.cs` 按曲率实时生成网格，UV 与抓取命中同步

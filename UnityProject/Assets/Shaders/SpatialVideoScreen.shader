@@ -11,6 +11,7 @@ Shader "PhotonVR/SpatialVideoScreen"
         _FlipY ("Vertical Flip (0 or 1)", Float) = 0
         _Brightness ("Brightness", Range(0.0, 1.5)) = 1.0
         _FadeAlpha ("Fade Alpha", Range(0.0, 1.0)) = 1.0
+        _Sharpness ("Sharpness", Range(0.0, 1.0)) = 0.38
     }
 
     SubShader
@@ -66,7 +67,10 @@ Shader "PhotonVR/SpatialVideoScreen"
                 float _FlipY;
                 float _Brightness;
                 float _FadeAlpha;
+                float _Sharpness;
             CBUFFER_END
+
+            float4 _MainTex_TexelSize;
 
             // R16 globals driven by PhotonFeatherState
             float _PhotonImmersive;
@@ -98,6 +102,43 @@ Shader "PhotonVR/SpatialVideoScreen"
                     return float2(uv.y, 1.0 - uv.x);
                 }
                 return uv;
+            }
+
+            // 5-tap AMD FidelityFX CAS (Contrast-Adaptive Sharpening)
+            half3 SampleVideoCAS(float2 uv, float sharpness)
+            {
+                half3 e = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, uv).rgb;
+                if (sharpness <= 0.001)
+                {
+                    return e;
+                }
+
+                float2 texel = _MainTex_TexelSize.xy;
+                if (texel.x <= 0.0 || texel.y <= 0.0)
+                {
+                    return e;
+                }
+
+                float2 minUV = texel * 0.5;
+                float2 maxUV = 1.0 - minUV;
+
+                half3 b = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, clamp(uv + float2(0.0, -texel.y), minUV, maxUV)).rgb;
+                half3 d = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, clamp(uv + float2(-texel.x, 0.0), minUV, maxUV)).rgb;
+                half3 f = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, clamp(uv + float2(texel.x, 0.0), minUV, maxUV)).rgb;
+                half3 h = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, clamp(uv + float2(0.0, texel.y), minUV, maxUV)).rgb;
+
+                float3 mnRGB = min(min(min((float3)d, (float3)e), min((float3)f, (float3)b)), (float3)h);
+                float3 mxRGB = max(max(max((float3)d, (float3)e), max((float3)f, (float3)b)), (float3)h);
+
+                float3 rcpMRGB = rcp(max(mxRGB, 0.0001));
+                float3 ampRGB = sqrt(saturate(min(mnRGB, 1.0 - mxRGB) * rcpMRGB));
+
+                float peak = -lerp(0.0, 0.2, saturate(sharpness));
+                float3 wRGB = ampRGB * peak;
+
+                float3 rcpWeightRGB = rcp(1.0 + 4.0 * wRGB);
+                float3 outRGB = saturate((((float3)b + (float3)d + (float3)f + (float3)h) * wRGB + (float3)e) * rcpWeightRGB);
+                return (half3)outRGB;
             }
 
             Varyings vert(Attributes IN)
@@ -160,7 +201,7 @@ Shader "PhotonVR/SpatialVideoScreen"
                 }
 
                 float2 sampleUV = ApplyDisplayUV(IN.uv, _RotationDeg, _FlipY);
-                half3 videoCol = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, sampleUV).rgb * (half)_Brightness;
+                half3 videoCol = SampleVideoCAS(sampleUV, _Sharpness) * (half)_Brightness;
 
                 return half4(videoCol, (half)(coverage * _FadeAlpha));
             }

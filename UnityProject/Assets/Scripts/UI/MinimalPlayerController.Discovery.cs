@@ -146,7 +146,7 @@ namespace PhotonVR.UI
         }
         private void RecordVideo(MediaItem item)
         {
-            if (item == null || !_resumePersistenceEnabled || (_session.ActiveSource != _localSource && !PlayingOnline)) return;
+            if (item == null || item.IsLive || !_resumePersistenceEnabled || (_session.ActiveSource != _localSource && !PlayingOnline)) return;
             bool online = PlayingOnline;
             var list = _catalog.videos;
             list.RemoveAll(v => v.id == item.Id && v.online == online);
@@ -194,6 +194,7 @@ namespace PhotonVR.UI
         {
             if (_session == null || queuePanel == null) return;
             SyncIdentityContext();
+            if (view == "home" && _openTools == dockPlaybackContent) { CloseTools(); return; }
             if (_openTools == queuePanel.gameObject && queuePanel.View == view) { ExitLibrary(); return; }
             _channelGuard.CancelPendingCandidate();
             tabIndicator?.RevertToCommitted();

@@ -65,11 +65,12 @@ namespace PhotonVR.Editor
                 label.verticalOverflow=VerticalWrapMode.Truncate;
                 return b;
             }
-            // Symmetric inner grid [-0.816, +0.816] (span 1.632m, consistent 0.016m gaps).
-            Button("BrowseHome","主页",-.742f,.492f,.148f);
-            Button("BrowseSearch","搜索",-.578f,.492f,.148f);
-            Button("BrowseMe","我的",-.414f,.492f,.148f);
-            Copy(root.transform,"Heading",0f,.492f,600,38,Color.white,TextAnchor.MiddleCenter).fontStyle=FontStyle.Bold;
+            // Symmetric inner grid [-0.816, +0.816] (span 1.632m).
+            Button("BrowseHome","主页",-.750f,.492f,.132f);
+            Button("BrowseLive","直播",-.606f,.492f,.132f);
+            Button("BrowseSearch","搜索",-.462f,.492f,.132f);
+            Button("BrowseMe","我的",-.318f,.492f,.132f);
+            Copy(root.transform,"Heading",.10f,.492f,480,38,Color.white,TextAnchor.MiddleCenter).fontStyle=FontStyle.Bold;
             Button("BrowseAction","快捷控制",.576f,.492f,.248f);
             Button("QueueClose","×",.766f,.492f,.100f,.076f,40);
             Button("Query","输入关键词",-.284f,.390f,1.064f);

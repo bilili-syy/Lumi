@@ -379,7 +379,7 @@ namespace PhotonVR.UI
 
             if (_mode == InteractionMode.VideoSwipe)
             {
-                if (!primary.Valid || primary.Node != _ownerHand || primary.GripHeld || screenController.IsTransitionActive)
+                if (!primary.Valid || primary.Node != _ownerHand || primary.GripHeld || screenController == null || !screenController.CanAcceptVideoSwipe)
                     ForceCancelActiveInteraction();
                 else if (primary.TrigHeld || primary.TrigUp)
                 {
@@ -584,7 +584,7 @@ namespace PhotonVR.UI
                         return;
                     }
 
-                    if (hitVideoSurface && !screenController.IsTransitionActive)
+                    if (hitVideoSurface && screenController.CanAcceptVideoSwipe)
                     {
                         BeginVideoSwipe(hit.point, primary.Node);
                         return;
@@ -651,7 +651,7 @@ namespace PhotonVR.UI
 
         public void BeginVideoSwipe(Vector3 hit, XRNode hand)
         {
-            if (screenController == null || screenController.IsTransitionActive || IsDraggingActive) return;
+            if (screenController == null || !screenController.CanAcceptVideoSwipe || IsDraggingActive) return;
             if (_conflictResolver != null && (_conflictResolver.IsModalOrCommentsFocused || _conflictResolver.IsWaitingForReleaseAfterModal)) return;
             _mode = InteractionMode.VideoSwipe;
             _ownerHand = hand;
@@ -666,7 +666,7 @@ namespace PhotonVR.UI
         public void TrackVideoSwipe(Ray ray, bool released)
         {
             if (_mode != InteractionMode.VideoSwipe) return;
-            if (!_swipePlane.Raycast(ray, out float distance) || distance > maxRayDistance || screenController.IsTransitionActive)
+            if (!_swipePlane.Raycast(ray, out float distance) || distance > maxRayDistance || screenController == null || !screenController.CanAcceptVideoSwipe)
             {
                 ForceCancelActiveInteraction();
                 return;

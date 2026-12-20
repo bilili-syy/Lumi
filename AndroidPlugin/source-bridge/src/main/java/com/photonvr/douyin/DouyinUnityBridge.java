@@ -1,6 +1,14 @@
 package com.photonvr.douyin;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.os.Handler;
+import android.os.Looper;
+import android.webkit.CookieManager;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import ink.pengfei.douyin.App;
 import ink.pengfei.douyin.model.Aweme;
 import ink.pengfei.douyin.model.CommentItem;
@@ -8,20 +16,26 @@ import ink.pengfei.douyin.model.Friend;
 import ink.pengfei.douyin.model.UserProfile;
 import ink.pengfei.douyin.net.CookieStore;
 import ink.pengfei.douyin.net.DouyinApi;
+import ink.pengfei.douyin.net.Http;
 import ink.pengfei.douyin.util.Diag;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Thread-safe Unity Android bridge for personal-use Douyin playback on Meta Quest & PICO.
@@ -37,28 +51,34 @@ public final class DouyinUnityBridge {
     private static final Object INIT_LOCK = new Object();
     private static volatile DouyinUnityBridge instance;
 
+    private final Context appContext;
     private final CookieStore cookieStore;
     private final DouyinApi api;
     private final VideoCacheManager videoCache;
     private final LocalStreamProxy streamProxy;
+    private final DouyinLiveBridge liveBridge;
     private final LoginCompanionServer loginCompanion;
     private final ExecutorService executor;
     private final ExecutorService browseExecutor;
     private final ExecutorService resolveExecutor;
     private final Set<String> seenFeedIds = Collections.synchronizedSet(new HashSet<String>());
     private final Map<String, Aweme> awemeCache = new ConcurrentHashMap<String, Aweme>();
+    private final AtomicInteger webCookieWarmSession = new AtomicInteger(-1);
     private volatile int feedRefreshIndex = 1;
     private volatile JSONObject pendingMfaData;
     private volatile String pendingMfaToken = "";
 
     private DouyinUnityBridge(Context context) {
         Context appCtx = context.getApplicationContext();
+        this.appContext = appCtx;
         App.init(appCtx);
         Diag.init(appCtx);
         this.cookieStore = new CookieStore(appCtx);
         this.api = new DouyinApi(this.cookieStore);
         this.videoCache = new VideoCacheManager(appCtx, this.cookieStore);
         this.streamProxy = new LocalStreamProxy(this.cookieStore, this.videoCache);
+        this.liveBridge = new DouyinLiveBridge(this.api, this.cookieStore, this.streamProxy.getLiveProxy(),
+                this::maybeRefreshBrowserCookiesForSearch);
         this.loginCompanion = new LoginCompanionServer(this);
         this.executor = Executors.newFixedThreadPool(4, r -> {
             Thread t = new Thread(r, "PhotonVR-DouyinApi");
@@ -92,6 +112,61 @@ public final class DouyinUnityBridge {
 
     public static DouyinUnityBridge get() {
         return instance;
+    }
+
+    /**
+     * Decodes Android-supported image formats (WebP, HEIC, PNG, JPEG, GIF) via native BitmapFactory,
+     * optionally downscales to fit maxDim preserving aspect ratio, and encodes to PNG (if alpha) or JPEG (90).
+     * Never throws across JNI; returns null on invalid input, OOM, or decode/encode failure.
+     */
+    public static byte[] transcodeImageToJpeg(byte[] rawBytes, int maxDim) {
+        if (rawBytes == null || rawBytes.length == 0) {
+            return null;
+        }
+        Bitmap decoded = null;
+        Bitmap scaled = null;
+        try {
+            decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length);
+            if (decoded == null) {
+                return null;
+            }
+            int w = decoded.getWidth();
+            int h = decoded.getHeight();
+            if (w <= 0 || h <= 0) {
+                return null;
+            }
+
+            Bitmap target = decoded;
+            int maxSide = Math.max(w, h);
+            if (maxDim > 0 && maxSide > maxDim) {
+                float scale = (float) maxDim / (float) maxSide;
+                int dstW = Math.max(1, Math.round(w * scale));
+                int dstH = Math.max(1, Math.round(h * scale));
+                scaled = Bitmap.createScaledBitmap(decoded, dstW, dstH, true);
+                if (scaled != null) {
+                    target = scaled;
+                }
+            }
+
+            ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(rawBytes.length, 65536));
+            boolean hasAlpha = target.hasAlpha();
+            Bitmap.CompressFormat fmt = hasAlpha ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG;
+            int quality = hasAlpha ? 100 : 90;
+            if (!target.compress(fmt, quality, out)) {
+                return null;
+            }
+            byte[] encoded = out.toByteArray();
+            return encoded.length > 0 ? encoded : null;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (scaled != null && scaled != decoded) {
+                try { scaled.recycle(); } catch (Throwable ignored) {}
+            }
+            if (decoded != null) {
+                try { decoded.recycle(); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     public boolean isLoggedIn() {
@@ -134,6 +209,8 @@ public final class DouyinUnityBridge {
     }
 
     public void logout() {
+        webCookieWarmSession.set(-1);
+        liveBridge.onLogout();
         seenFeedIds.clear();
         awemeCache.clear();
         feedRefreshIndex = 1;
@@ -330,12 +407,20 @@ public final class DouyinUnityBridge {
             return;
         }
         if (section.equals("search")) {
+            maybeRefreshBrowserCookiesForSearch();
             JSONObject page = cursor.isEmpty() ? new JSONObject() : new JSONObject(cursor);
             int offset = page.optInt("offset", 0);
             DouyinApi.SearchPageResult results = api.searchVideos(value, offset, page.optString("id", ""), page.optString("trace", ""));
+            if (results.loginRequired) {
+                putError(out, "请先登录抖音后再搜索");
+                out.put("authExpired", false);
+                return;
+            }
             if (results.verificationRequired) {
                 long cd = api.searchCooldownRemainingSec();
-                putError(out, cd > 0 ? ("搜索触发安全验证，请约 " + cd + " 秒后再试") : "搜索需要平台验证，请稍后再试");
+                putError(out, cd > 0
+                        ? ("搜索触发抖音安全验证，请约 " + cd + " 秒后再试，或切换至「当前队列」")
+                        : "搜索触发抖音安全验证，请稍后再试或切换至「当前队列」");
                 return;
             }
             if (results.httpStatus < 200 || results.httpStatus >= 300 || results.statusCode != 0) { putError(out, "搜索暂不可用"); return; }
@@ -618,6 +703,170 @@ public final class DouyinUnityBridge {
         streamProxy.cancelWarmUp(awemeId);
         videoCache.cancelBackgroundPrefetches();
         streamProxy.abortStreamsExcept(awemeId);
+        if (awemeId != null && !awemeId.isEmpty()) {
+            streamProxy.getLiveProxy().abortRoomsExcept(awemeId);
+        }
+    }
+
+    public void fetchLiveFeedAsync(int count, boolean reset, JsonCallback callback) {
+        liveBridge.fetchLiveFeedAsync(count, reset, callback);
+    }
+
+    public void fetchFollowingLiveAsync(int offset, int count, JsonCallback callback) {
+        liveBridge.fetchFollowingLiveAsync(offset, count, callback);
+    }
+
+    public void enterLiveRoomAsync(String webRid, JsonCallback callback) {
+        liveBridge.enterLiveRoomAsync(webRid, callback);
+    }
+
+    public void searchLiveAsync(String keyword, int offset, int count, JsonCallback callback) {
+        liveBridge.searchLiveAsync(keyword, offset, count, callback);
+    }
+
+    /**
+     * One-shot, strictly compliant Chromium WebView cookie sync when a logged-in session lacks a real UIFID cookie.
+     * Seeds existing Douyin cookies into CookieManager, loads https://www.douyin.com/ briefly to obtain legitimate
+     * browser-issued UIFID/msToken cookies, and immediately aborts & destroys the WebView if any verification/CAPTCHA
+     * challenge URL appears (never automating or bypassing anti-bot challenges).
+     */
+    private void maybeRefreshBrowserCookiesForSearch() {
+        int session = api.loginSessionVersion();
+        if (session == 0 || cookieStore.has("UIFID") || appContext == null) {
+            return;
+        }
+        if (webCookieWarmSession.getAndSet(session) == session) {
+            return;
+        }
+        try {
+            if (harvestWebViewCookies()) {
+                return;
+            }
+            Looper mainLooper = Looper.getMainLooper();
+            if (mainLooper == null || Looper.myLooper() == mainLooper) return;
+            final CountDownLatch latch = new CountDownLatch(1);
+            final WebView[] holder = new WebView[1];
+            Handler mainHandler = new Handler(mainLooper);
+            mainHandler.post(() -> {
+                try {
+                    CookieManager cm = CookieManager.getInstance();
+                    if (cm == null) {
+                        latch.countDown();
+                        return;
+                    }
+                    cm.setAcceptCookie(true);
+                    seedDouyinCookiesToManager(cm);
+
+                    WebView wv = new WebView(appContext);
+                    holder[0] = wv;
+                    WebSettings ws = wv.getSettings();
+                    if (ws != null) {
+                        ws.setJavaScriptEnabled(true);
+                        ws.setDomStorageEnabled(true);
+                        ws.setUserAgentString(Http.UA);
+                    }
+                    wv.setWebViewClient(new WebViewClient() {
+                        @Override
+                        public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                            if (isVerificationChallengeUrl(url)) {
+                                Diag.w("search", "webview warmup stopped on verification challenge");
+                                view.stopLoading();
+                                latch.countDown();
+                            }
+                        }
+
+                        @Override
+                        public void onPageFinished(WebView view, String url) {
+                            if (isVerificationChallengeUrl(url)) {
+                                latch.countDown();
+                                return;
+                            }
+                            if (harvestWebViewCookies()) {
+                                Diag.i("search", "webview synced browser UIFID cookie");
+                                latch.countDown();
+                            }
+                        }
+                    });
+                    wv.loadUrl("https://www.douyin.com/");
+                } catch (Throwable ignored) {
+                    latch.countDown();
+                }
+            });
+            try {
+                latch.await(3500L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            harvestWebViewCookies();
+            mainHandler.post(() -> {
+                WebView wv = holder[0];
+                holder[0] = null;
+                if (wv != null) {
+                    try { wv.stopLoading(); } catch (Throwable ignored) {}
+                    try { wv.destroy(); } catch (Throwable ignored) {}
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void seedDouyinCookiesToManager(CookieManager cm) {
+        String jar = cookieStore.header();
+        if (jar == null || jar.isEmpty()) return;
+        for (String pair : jar.split(";")) {
+            String trimmed = pair.trim();
+            if (!trimmed.isEmpty() && trimmed.contains("=")) {
+                cm.setCookie("https://www.douyin.com", trimmed + "; Domain=.douyin.com; Path=/");
+            }
+        }
+        cm.flush();
+    }
+
+    private boolean harvestWebViewCookies() {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            if (cm == null) return false;
+            String raw = cm.getCookie("https://www.douyin.com/");
+            if (raw == null || raw.isEmpty()) return false;
+            for (String pair : raw.split(";")) {
+                int eq = pair.indexOf('=');
+                if (eq <= 0) continue;
+                String name = pair.substring(0, eq).trim();
+                String val = pair.substring(eq + 1).trim();
+                if (val.isEmpty()) continue;
+                if ("UIFID".equals(name) || "msToken".equals(name)
+                        || "ttwid".equals(name) || "s_v_web_id".equals(name)
+                        || "__ac_signature".equals(name)) {
+                    cookieStore.put(name, val);
+                }
+            }
+            return cookieStore.has("UIFID");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isVerificationChallengeUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        String lower = url.toLowerCase(Locale.ROOT);
+        return lower.contains("verify") || lower.contains("captcha")
+                || lower.contains("bdturing") || lower.contains("sec.douyin.com");
+    }
+
+    public String resolveLiveStreamUrl(String roomId, String qualityKey) {
+        return liveBridge.resolveLiveStreamUrl(roomId, qualityKey);
+    }
+
+    public void startLiveDanmaku(String roomId, String webRid, JsonCallback onChatMessage) {
+        liveBridge.startLiveDanmaku(roomId, webRid, onChatMessage);
+    }
+
+    public void stopLiveDanmaku() {
+        liveBridge.stopLiveDanmaku();
+    }
+
+    public void setActiveLiveRoomId(String roomId) {
+        liveBridge.setActiveLiveRoomId(roomId);
     }
 
     public void cancelBackgroundPrefetches() {
@@ -654,6 +903,7 @@ public final class DouyinUnityBridge {
     }
 
     public void shutdown() {
+        liveBridge.shutdown();
         loginCompanion.stop();
         streamProxy.stop();
         videoCache.shutdown();

@@ -30,7 +30,7 @@ Material:
     m_Ints: []
     m_Floats:
     - _AmbientInfluence: 0.08
-    - _AspectRatio: 3.4551725
+    - _AspectRatio: 8.133333
     - _BorderWidth: 0.003
     - _CornerRadius: 0.235
     - _FollowHud: 1

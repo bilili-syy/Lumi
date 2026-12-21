@@ -70,9 +70,22 @@ public class Aweme {
         return Boolean.TRUE.equals(cachedHw4kHevc);
     }
 
-    /** auto 模式下仅在物理输出分辨率超过 1080p、硬件支持 4K 解码且网络未拥塞时才自动选 4K。 */
+    /** XR 设备镜像分辨率不能代表实际眼缓冲尺寸。 */
+    private static boolean isHighResolutionHeadset() {
+        String model = Build.MODEL;
+        return "Quest 3".equalsIgnoreCase(model) || "Quest_3".equalsIgnoreCase(model)
+                || "eureka".equalsIgnoreCase(model) || "PICO 4 Ultra".equalsIgnoreCase(model)
+                || "PICO4 Ultra".equalsIgnoreCase(model) || "PICO 4 Ultra Enterprise".equalsIgnoreCase(model)
+                || "PICO_4_Ultra".equalsIgnoreCase(model) || "PICO PICO 4 Ultra".equalsIgnoreCase(model)
+                || "Meta Quest 3".equalsIgnoreCase(model) || "Oculus Quest 3".equalsIgnoreCase(model)
+                || "A9210".equalsIgnoreCase(model) || "PICO A9210".equalsIgnoreCase(model)
+                || "Quest 3S".equalsIgnoreCase(model) || "Meta Quest 3S".equalsIgnoreCase(model)
+                || "Oculus Quest 3S".equalsIgnoreCase(model) || "panther".equalsIgnoreCase(model);
+    }
+
     private static boolean shouldAutoUse4k() {
         if (autoCapAt1080p || !hasHardware4kHevcDecoder()) return false;
+        if (isHighResolutionHeadset()) return true; // Android mirror dimensions do not describe the XR display.
         try {
             ink.pengfei.douyin.App app = ink.pengfei.douyin.App.get();
             if (app == null) return false;
@@ -143,7 +156,7 @@ public class Aweme {
 
         /** Portrait >2160px tall (e.g. 2160x3840) triggers TextureView YUV stride corruption on Android TV SoCs. */
         boolean exceedsTextureHeight() {
-            return height > 2160;
+            return height > 2160 && !(height <= 3840 && width <= 2160 && isHighResolutionHeadset());
         }
 
         boolean riskyOnCurrentApi() {
@@ -173,8 +186,17 @@ public class Aweme {
             if (!r.hevc || hwHevc) sorted.add(r);
         }
         if (sorted.isEmpty()) sorted.addAll(compatible);
+        // Never put a known UHD rendition ahead of an available data-saving fallback,
+        // including when only the UHD rendition has a signed play URL.
+        boolean restrictFallbacks = false;
+        if (!maxQuality && target == 1080) {
+            for (Rendition r : sorted) {
+                if (r.pixels <= 1088) { restrictFallbacks = true; break; }
+            }
+            if (restrictFallbacks) sorted.removeIf(r -> r.pixels > 1088);
+        }
         java.util.Collections.sort(sorted, (a, b) -> {
-            // Always prefer safe TextureView renditions (height <= 2160, 8-bit on Android <= 9)
+            // Keep legacy TextureView and HDR decoder safeguards outside the verified XR path.
             if (a.riskyOnCurrentApi() != b.riskyOnCurrentApi()) {
                 return Boolean.compare(a.riskyOnCurrentApi(), b.riskyOnCurrentApi());
             }
@@ -238,8 +260,10 @@ public class Aweme {
             }
         }
         // Tier 3: remaining non-web-prime fallback URLs
-        for (String url : playUrls) {
-            if (url != null && !url.contains("-web-prime.") && out.size() < 6) out.add(url);
+        if (!restrictFallbacks) {
+            for (String url : playUrls) {
+                if (url != null && !url.contains("-web-prime.") && out.size() < 6) out.add(url);
+            }
         }
         // Tier 4: generic play fallback
         String play = videoUri.isEmpty() ? "" : "https://www.douyin.com/aweme/v1/play/?video_id="

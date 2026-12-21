@@ -37,6 +37,9 @@ Material:
     - _FeatherWidth: 0.042
     - _FlipY: 0
     - _RotationDeg: 0
+    - _Sharpness: 0.38
+    - _StereoLayout: 1
+    - _SwapEyes: 0
     m_Colors: []
   m_BuildTextureStacks: []
   m_AllowLocking: 1

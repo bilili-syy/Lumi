@@ -50,6 +50,18 @@ public final class DouyinUnityBridge {
 
     private static final Object INIT_LOCK = new Object();
     private static volatile DouyinUnityBridge instance;
+    private static volatile String videoQuality = "auto";
+    private final Map<String, String> playbackKeys = new ConcurrentHashMap<>();
+
+    public static void setVideoQuality(String value) {
+        videoQuality = "4k".equals(value) || "1080p".equals(value) ? value : "auto";
+    }
+
+    private String playbackKey(String id) {
+        if (id == null) return null;
+        String key = playbackKeys.get(id);
+        return key != null ? key : id;
+    }
 
     private final Context appContext;
     private final CookieStore cookieStore;
@@ -213,6 +225,7 @@ public final class DouyinUnityBridge {
         liveBridge.onLogout();
         seenFeedIds.clear();
         awemeCache.clear();
+        playbackKeys.clear();
         feedRefreshIndex = 1;
         api.logout();
     }
@@ -679,7 +692,7 @@ public final class DouyinUnityBridge {
         resolveExecutor.execute(() -> {
             JSONObject out = new JSONObject();
             try {
-                String path = videoCache.ensureDownloadedBlocking(awemeId);
+                String path = videoCache.ensureDownloadedBlocking(playbackKey(awemeId));
                 out.put("ok", path != null && !path.isEmpty());
                 out.put("id", awemeId);
                 out.put("localPath", path != null ? path : "");
@@ -692,7 +705,7 @@ public final class DouyinUnityBridge {
 
     public void prefetchVideoAsync(final String awemeId) {
         // One bounded prefix, scheduled only after playback settles.
-        streamProxy.warmUpEdgeUrlAsync(awemeId);
+        streamProxy.warmUpEdgeUrlAsync(playbackKey(awemeId));
     }
 
     public void cancelVideoPreload() {
@@ -700,9 +713,10 @@ public final class DouyinUnityBridge {
     }
 
     public void setActiveStreamId(final String awemeId) {
-        streamProxy.cancelWarmUp(awemeId);
+        String key = playbackKey(awemeId);
+        streamProxy.cancelWarmUp(key);
         videoCache.cancelBackgroundPrefetches();
-        streamProxy.abortStreamsExcept(awemeId);
+        streamProxy.abortStreamsExcept(key);
         if (awemeId != null && !awemeId.isEmpty()) {
             streamProxy.getLiveProxy().abortRoomsExcept(awemeId);
         }
@@ -876,11 +890,11 @@ public final class DouyinUnityBridge {
     }
 
     public void cancelForegroundDownload(final String awemeId) {
-        videoCache.cancelForegroundDownload(awemeId);
+        videoCache.cancelForegroundDownload(playbackKey(awemeId));
     }
 
     public void pinPlaybackIds(final String currentId, final String previousId) {
-        videoCache.pinPlaybackIds(currentId, previousId);
+        videoCache.pinPlaybackIds(playbackKey(currentId), playbackKey(previousId));
     }
 
     public void commitCandidateFeedSession(final String nextCursor) {
@@ -916,30 +930,23 @@ public final class DouyinUnityBridge {
         JSONArray arr = new JSONArray();
         if (items == null) return arr;
 
-        List<Aweme> valid = new ArrayList<>();
+        // Capture one preference per page. Keep disk and proxy ranges from different qualities separate.
+        final String ratio = videoQuality;
         for (Aweme a : items) {
             if (a == null || a.isAd || a.images || !a.playable()) continue;
-            List<String> candidates = a.playCandidates("1080p");
+            List<String> candidates = a.playCandidates(ratio);
             if (candidates == null || candidates.isEmpty()) continue;
             if (updateSeenSet) {
                 seenFeedIds.add(a.id);
             }
             awemeCache.put(a.id, a);
-            videoCache.registerCandidates(a.id, candidates);
-            valid.add(a);
-        }
-
-        // Hybrid fast-start playback:
-        // 1. If already cached locally on disk -> return local file path directly (<5ms zero-network start).
-        // 2. Otherwise -> return loopback LocalStreamProxy (127.0.0.1) URL for immediate HTTP Range progressive streaming
-        //    (starts in ~0.5-1.5s even on 60-180MB 1080p videos, and auto-upgrades to disk serving once background prefetch finishes!).
-        for (int i = 0; i < valid.size(); i++) {
-            Aweme a = valid.get(i);
-            List<String> candidates = a.playCandidates("1080p");
-            String proxyUrl = streamProxy.registerAndGetLocalUrl(a.id, candidates);
-            String playableUri = videoCache.getCachedFilePathIfReady(a.id);
+            String key = "1080p".equals(ratio) ? a.id : a.id + "_" + ratio;
+            playbackKeys.put(a.id, key);
+            videoCache.registerCandidates(key, candidates);
+            String proxyUrl = streamProxy.registerAndGetLocalUrl(key, candidates);
+            String playableUri = videoCache.getCachedFilePathIfReady(key);
             if (playableUri.isEmpty()) {
-                playableUri = (proxyUrl != null && !proxyUrl.isEmpty()) ? proxyUrl : ("douyincache://" + a.id);
+                playableUri = (proxyUrl != null && !proxyUrl.isEmpty()) ? proxyUrl : ("douyincache://" + key);
             }
 
             JSONObject obj = new JSONObject();

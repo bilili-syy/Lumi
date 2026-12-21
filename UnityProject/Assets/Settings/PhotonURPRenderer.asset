@@ -41,7 +41,7 @@ MonoBehaviour:
   - {fileID: -7425553985545384966}
   - {fileID: 2410970286263930632}
   m_RendererFeatureMap: 
-  m_UseNativeRenderPass: 0
+  m_UseNativeRenderPass: 1
   xrSystemData: {fileID: 0}
   postProcessData: {fileID: 0}
   m_AssetVersion: 3
@@ -68,7 +68,7 @@ MonoBehaviour:
   m_DepthAttachmentFormat: 0
   m_DepthTextureFormat: 0
   m_AccurateGbufferNormals: 0
-  m_IntermediateTextureMode: 1
+  m_IntermediateTextureMode: 0
 --- !u!114 &2410970286263930632
 MonoBehaviour:
   m_ObjectHideFlags: 0

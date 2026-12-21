@@ -12,6 +12,8 @@ Shader "PhotonVR/SpatialVideoScreen"
         _Brightness ("Brightness", Range(0.0, 1.5)) = 1.0
         _FadeAlpha ("Fade Alpha", Range(0.0, 1.0)) = 1.0
         _Sharpness ("Sharpness", Range(0.0, 1.0)) = 0.38
+        _StereoLayout ("Stereo layout", Float) = 1
+        _SwapEyes ("Swap eyes", Float) = 0
     }
 
     SubShader
@@ -68,6 +70,7 @@ Shader "PhotonVR/SpatialVideoScreen"
                 float _Brightness;
                 float _FadeAlpha;
                 float _Sharpness;
+                float _StereoLayout, _SwapEyes;
             CBUFFER_END
 
             float4 _MainTex_TexelSize;
@@ -104,42 +107,7 @@ Shader "PhotonVR/SpatialVideoScreen"
                 return uv;
             }
 
-            // 5-tap AMD FidelityFX CAS (Contrast-Adaptive Sharpening)
-            half3 SampleVideoCAS(float2 uv, float sharpness)
-            {
-                half3 e = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, uv).rgb;
-                if (sharpness <= 0.001)
-                {
-                    return e;
-                }
-
-                float2 texel = _MainTex_TexelSize.xy;
-                if (texel.x <= 0.0 || texel.y <= 0.0)
-                {
-                    return e;
-                }
-
-                float2 minUV = texel * 0.5;
-                float2 maxUV = 1.0 - minUV;
-
-                half3 b = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, clamp(uv + float2(0.0, -texel.y), minUV, maxUV)).rgb;
-                half3 d = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, clamp(uv + float2(-texel.x, 0.0), minUV, maxUV)).rgb;
-                half3 f = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, clamp(uv + float2(texel.x, 0.0), minUV, maxUV)).rgb;
-                half3 h = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, clamp(uv + float2(0.0, texel.y), minUV, maxUV)).rgb;
-
-                float3 mnRGB = min(min(min((float3)d, (float3)e), min((float3)f, (float3)b)), (float3)h);
-                float3 mxRGB = max(max(max((float3)d, (float3)e), max((float3)f, (float3)b)), (float3)h);
-
-                float3 rcpMRGB = rcp(max(mxRGB, 0.0001));
-                float3 ampRGB = sqrt(saturate(min(mnRGB, 1.0 - mxRGB) * rcpMRGB));
-
-                float peak = -lerp(0.0, 0.2, saturate(sharpness));
-                float3 wRGB = ampRGB * peak;
-
-                float3 rcpWeightRGB = rcp(1.0 + 4.0 * wRGB);
-                float3 outRGB = saturate((((float3)b + (float3)d + (float3)f + (float3)h) * wRGB + (float3)e) * rcpWeightRGB);
-                return (half3)outRGB;
-            }
+            #include "SpatialVideoSampling.hlsl"
 
             Varyings vert(Attributes IN)
             {
@@ -201,7 +169,7 @@ Shader "PhotonVR/SpatialVideoScreen"
                 }
 
                 float2 sampleUV = ApplyDisplayUV(IN.uv, _RotationDeg, _FlipY);
-                half3 videoCol = SampleVideoCAS(sampleUV, _Sharpness) * (half)_Brightness;
+                half3 videoCol = PhotonVideoCAS(sampleUV, ddx(sampleUV), ddy(sampleUV), _Sharpness) * (half)_Brightness;
 
                 return half4(videoCol, (half)(coverage * _FadeAlpha));
             }

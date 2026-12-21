@@ -35,12 +35,12 @@ Material:
     m_Floats:
     - _AspectRatio: 0.5625
     - _CornerRadius: 0.042
-    - _FarHalfWidth: 0.05
-    - _FarIntensity: 0.176
+    - _FarHalfWidth: 0.097440004
+    - _FarIntensity: 0.36
     - _FeatherWidth: 0.075
     - _MarginNorm: 0.24
-    - _NearHalfWidth: 0.018
-    - _NearIntensity: 0.374
+    - _NearHalfWidth: 0.0336
+    - _NearIntensity: 0.72
     - _Saturation: 1.06
     - _TransitionVisibility: 1
     m_Colors: []

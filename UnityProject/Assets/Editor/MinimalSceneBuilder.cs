@@ -366,7 +366,7 @@ namespace PhotonVR.Editor
             }
             // R16: Photon-aligned daily More menu (场景 / 边缘 / 回正位置); low-frequency items live under 高级.
             var btnEnv = Setting("Scene", "场景", 0);
-            var btnAmbilight = Setting("Ambilight", "边缘", 1);
+            var btnAmbilight = Setting("Ambilight", "流光:标准", 1);
             var btnRecenter = Setting("Recenter", "回正位置", 2);
             var btnAdvanced = CreateGroupedTabButton(moreMenuRoot.transform, "Btn_Advanced", "高级",
                 new Vector3(-.081f, -.12f, -.006f), new Vector2(.152f, .06f), new Vector2(.156f, .075f), moreBtnMat,
@@ -375,17 +375,17 @@ namespace PhotonVR.Editor
                 new Vector3(.081f, -.12f, -.006f), new Vector2(.152f, .06f), new Vector2(.156f, .075f), moreBtnMat,
                 new Color(.62f,.62f,.62f,.28f), new Color(1,1,1,.34f), new Color(1,1,1,.22f), 26, FontStyle.Normal);
 
-            // R16: Advanced popover now holds immersive, curvature, danmaku, reset and (dev builds only) the diagnostic lab.
+            // R16+: Advanced popover holds display settings, immersive, curvature, danmaku, reset and (dev builds only) the diagnostic lab.
             var advancedMenuRoot = new GameObject("AdvancedMenuGlassPanel");
             advancedMenuRoot.transform.SetParent(bottomDockChrome.transform, false);
             advancedMenuRoot.transform.localPosition = new Vector3(0f, 0f, -.004f);
-            var advPlate = CreateCleanQuad("AdvancedPlate", advancedMenuRoot.transform, new Vector3(0, 0, .008f), new Vector3(.36f, .56f, 1),
-                CreateGlassPanelMaterial("Mat_AdvancedPlate.mat", .36f / .56f, .1f, new Color(.048f, .054f, .068f, .84f), 0, true, 3100));
+            var advPlate = CreateCleanQuad("AdvancedPlate", advancedMenuRoot.transform, new Vector3(0, 0, .008f), new Vector3(.36f, .64f, 1),
+                CreateGlassPanelMaterial("Mat_AdvancedPlate.mat", .36f / .64f, .1f, new Color(.048f, .054f, .068f, .84f), 0, true, 3100));
             Object.DestroyImmediate(advPlate.GetComponent<Collider>());
             var advGuard = new GameObject("AdvancedGuardCollider");
             advGuard.transform.SetParent(advancedMenuRoot.transform, false);
             advGuard.transform.localPosition = new Vector3(0f, 0f, 0.004f);
-            advGuard.AddComponent<BoxCollider>().size = new Vector3(.36f, .56f, .025f);
+            advGuard.AddComponent<BoxCollider>().size = new Vector3(.36f, .64f, .025f);
             advGuard.AddComponent<SpatialHudPlate>().IsMorePopover = true;
             SpatialGlassButton Advanced(string key, string text, float y)
             {
@@ -393,13 +393,14 @@ namespace PhotonVR.Editor
                     new Vector3(0f, y, -.006f), new Vector2(.315f, .06f), new Vector2(.32f, .075f), moreBtnMat,
                     new Color(.62f,.62f,.62f,.102f), new Color(1,1,1,.28f), new Color(.62f,.89f,.94f,.30f), 28, FontStyle.Normal);
             }
-            var btnImmersive = Advanced("Immersive", "沉浸观看", .22f);
-            var btnCurved = Advanced("Curved", "曲面屏", .14f);
-            var btnDanmakuSettings = Advanced("DanmakuSettings", "弹幕设置", .06f);
-            var btnResetLayout = Advanced("ResetLayout", "恢复默认", -.02f);
-            var btnVisualDiag = Advanced("VisualDiag", "清晰度诊断", -.10f);
+            var btnDisplaySettings = Advanced("DisplaySettings", "显示", .26f);
+            var btnImmersive = Advanced("Immersive", "沉浸观看", .18f);
+            var btnCurved = Advanced("Curved", "曲面屏", .10f);
+            var btnDanmakuSettings = Advanced("DanmakuSettings", "弹幕设置", .02f);
+            var btnResetLayout = Advanced("ResetLayout", "恢复默认", -.06f);
+            var btnVisualDiag = Advanced("VisualDiag", "清晰度诊断", -.14f);
             var btnAdvancedBack = CreateGroupedTabButton(advancedMenuRoot.transform, "Btn_AdvancedBack", "返回更多",
-                new Vector3(0f, -.20f, -.006f), new Vector2(.315f, .062f), new Vector2(.32f, .075f), moreBtnMat,
+                new Vector3(0f, -.24f, -.006f), new Vector2(.315f, .062f), new Vector2(.32f, .075f), moreBtnMat,
                 new Color(.62f, .62f, .62f, .28f), new Color(1, 1, 1, .34f), new Color(1, 1, 1, .22f), 26, FontStyle.Normal);
             advancedMenuRoot.SetActive(false);
 
@@ -751,6 +752,7 @@ namespace PhotonVR.Editor
             SetLayerRecursive(chrome.Rail, hudLayer);
             var browser = BuildQueuePanel(bottomDockChrome.transform, moreBtnMat);
             var danmakuPanel = BuildDanmakuPanel(bottomDockChrome.transform, moreBtnMat);
+            var displaySettingsPanel = BuildDisplaySettingsPanel(bottomDockChrome.transform, moreBtnMat);
             var visualDiagPanel = BuildVisualDiagnosticPanel(bottomDockChrome.transform);
             ApplyModalTextMaterial(bottomDockChrome, moreTextMat);
             ApplyModalTextMaterial(browser.gameObject, modalTextMat);
@@ -792,6 +794,23 @@ namespace PhotonVR.Editor
             hudVisibility.Configure(new[] { chrome.Header, chrome.Rail, bottomDockChrome, grabObj }, rayInteractor);
 
             var screenCtrl = screenRoot.AddComponent<SpatialScreenController>();
+            var dome = new GameObject("MrPassthroughDimmerDome");
+            dome.layer = 0;
+            dome.AddComponent<MeshFilter>();
+            var wash = dome.AddComponent<MeshRenderer>();
+            wash.allowOcclusionWhenDynamic = false;
+            wash.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            wash.receiveShadows = false;
+            wash.sharedMaterial = CreateOrLoadMaterial("Mat_MrAmbientWash.mat", "PhotonVR/MrAmbientWashDome");
+            wash.enabled = false;
+            ambient.ConfigureWash(wash, screenCtrl, cam);
+
+            var badge = CreateCleanQuad("CenterPlaybackToast", screenRoot.transform, new Vector3(0, 0, -.024f),
+                Vector3.one * .16f, CreateOrLoadMaterial("Mat_CenterPlaybackToast.mat", "PhotonVR/CenterPlaybackToast"));
+            Object.DestroyImmediate(badge.GetComponent<Collider>());
+            badge.layer = hudLayer;
+            var playbackToast = badge.AddComponent<SpatialCenterPlaybackToast>();
+            badge.SetActive(false);
             screenCtrl.Configure(videoQuad.transform, glowQuad.transform, screenMat, glowMat, screenCurve, glowCurve);
             screenCtrl.ConfigureTransitionLayer(
                 snapshotQuad.transform, snapshotMat, snapshotCurve, subtleLoadingRoot,
@@ -803,18 +822,31 @@ namespace PhotonVR.Editor
                 cornerTransforms,
                 danmakuLayer);
 
+            Shader compBlitShader = Shader.Find("PhotonVR/SpatialVideoCompositionBlit");
+            Shader punchThroughShader = Shader.Find("PhotonVR/SpatialVideoPunchThrough");
+            var videoCompCtrl = screenRoot.AddComponent<VideoCompositionLayerController>();
+            videoCompCtrl.Configure(screenCtrl, compBlitShader, punchThroughShader);
+
             var envCtrl = sysObj.AddComponent<EnvironmentModeController>();
             var playerCtrl = sysObj.AddComponent<MinimalPlayerController>();
+            var panorama = new GameObject("SpatialPanoramaDome").AddComponent<SpatialPanoramaDomeController>();
+            panorama.Configure(cam, screenRoot.transform, chrome.Header.transform, chrome.Rail.transform,
+                bottomDockChrome.transform, bottomDock.transform, badge.transform, cornerTransforms,
+                CreateOrLoadMaterial("Mat_SpatialVideoPanorama.mat", "PhotonVR/SpatialVideoPanorama"));
+            playerCtrl.WirePanorama(panorama);
+            playerCtrl.WirePlaybackToast(playbackToast);
             playerCtrl.WireReferences(cam, backend, screenCtrl, ambient, envCtrl, statusText, qrCtrl, danmakuLayer, commentDrawer, seekBar, rayInteractor, grabBar);
             playerCtrl.WireGlassButtons(
                 btnRecommend, btnFollowing, btnLocal, btnLogin,
                 chrome.Like, chrome.Comments, chrome.Danmaku, btnEnv, btnAmbilight, btnCurved,
                 btnPrev, chrome.Play, btnNext, btnMute, btnScaleDown, btnScaleUp, btnRecenter);
             playerCtrl.WireDanmaku(danmakuPanel, btnDanmakuSettings);
+            playerCtrl.WireDisplaySettings(displaySettingsPanel, btnDisplaySettings, videoCompCtrl);
             playerCtrl.WireVisualDiagnostic(visualDiagPanel, btnVisualDiag, advancedMenuRoot, btnAdvanced, btnAdvancedBack);
             playerCtrl.WirePlayerBars(chrome.Home, chrome.Search, chrome.Profile, chrome.Brightness, chrome.Creator,
                 chrome.Author, chrome.Likes, chrome.Replies, dismiss, browser, chrome.LightSlider,
                 chrome.Header.GetComponentInChildren<PlayerAvatar>(), chrome.BrightnessLabel, chrome.BrightnessReset);
+            playerCtrl.WireAmbientSliders(chrome.AmbientSlider, chrome.AmbientLabel, chrome.DimmingSlider, chrome.DimmingLabel);
             playerCtrl.WireP2Controls(
                 chrome.More, btnImmersive, moreMenuRoot, errorBannerRoot, errorLabel, dockGlassMat, hudVisibility, toastBannerRoot, toastLabel, btnReturnPanel, btnResetLayout, cornerHandles);
             playerCtrl.WireRound4Controls(tabIndicator);
@@ -829,6 +861,81 @@ namespace PhotonVR.Editor
                 new EditorBuildSettingsScene(MinimalScenePath, true)
             };
             return scene;
+        }
+
+        private static DisplaySettingsPanel BuildDisplaySettingsPanel(Transform parent, Material buttonMat)
+        {
+            var root = Child("DisplaySettingsPanel", parent);
+            var panel = root.AddComponent<DisplaySettingsPanel>();
+            const float w = 1.08f;
+            const float h = 0.96f;
+            var bg = CreateCleanQuad("DisplaySettingsPlate", root.transform, new Vector3(0f, 0f, .008f), new Vector3(w, h, 1f),
+                CreateGlassPanelMaterial("Mat_DisplaySettingsPlate.mat", w / h, .095f, new Color(.042f, .048f, .06f, .84f), .002f, true));
+            Object.DestroyImmediate(bg.GetComponent<Collider>());
+            bg.AddComponent<BoxCollider>().size = new Vector3(1f, 1f, .01f);
+            bg.AddComponent<SpatialHudPlate>();
+
+            Text Label(string name, string text, float x, float y, float width, int size, Color tint, FontStyle style = FontStyle.Normal)
+            {
+                var t = CreateWorldUiText(root.transform, name, new Vector3(x, y, -.014f), new Vector2(width * 1000f, 58f), text, size, TextAnchor.MiddleLeft, style, tint);
+                t.supportRichText = false;
+                t.raycastTarget = false;
+                return t;
+            }
+
+            SpatialGlassButton Button(string key, string label, float x, float y, float width, float height = .076f, int size = 26)
+            {
+                var b = CreateGroupedTabButton(root.transform, "Btn_" + key, label, new Vector3(x, y, -.008f),
+                    new Vector2(width, height), new Vector2(width + .006f, height + .012f), buttonMat,
+                    new Color(1f, 1f, 1f, .085f), new Color(1f, 1f, 1f, .29f), new Color(.62f, .89f, .87f, .36f), size, FontStyle.Normal);
+                b.ConfigureTabBehavior(true, false);
+                return b;
+            }
+
+            Label("DisplayHeading", "显示", -.34f, .414f, .30f, 34, TextPrimary, FontStyle.Bold);
+            var btnClose = Button("DisplayClose", "×", .452f, .414f, .076f, .076f, 36);
+            var quality = Button("OnlineQuality", "画质：自动", -.251f, .314f, .478f);
+            var eye = Button("EyeResolution", "清晰度：标准 1.0×", .251f, .314f, .478f);
+            var refreshSummary = Label("RefreshSummary", "刷新率  自动 · 当前 未知", 0f, .226f, .98f, 27, TextPrimary);
+            var btnRateAuto = Button("DisplayRateAuto", "自动", -.40f, .145f, .183f, .076f, 24);
+            var btnRate72 = Button("DisplayRate72", "72 Hz", -.20f, .145f, .183f, .076f, 24);
+            var btnRate80 = Button("DisplayRate80", "80 Hz", 0f, .145f, .183f, .076f, 24);
+            var btnRate90 = Button("DisplayRate90", "90 Hz", .20f, .145f, .183f, .076f, 22);
+            var btnRate120 = Button("DisplayRate120", "120 Hz", .40f, .145f, .183f, .076f, 22);
+
+            var videoSummary = Label("VideoSummary", "视频显示  兼容", 0f, .045f, .98f, 27, TextPrimary);
+            var btnVideoCompat = Button("DisplayVideoCompatible", "兼容", -.251f, -.040f, .478f, .076f, 27);
+            var btnVideoComp = Button("DisplayVideoComposition", "合成层（实验）", .251f, -.040f, .478f, .076f, 27);
+
+            // Phase C independent experimental toggles (default OFF; evaluated strictly at runtime)
+            var btnCylinderExp = Button("DisplayCylinderExperimental", "曲面合成层：关", -.251f, -.140f, .478f, .070f, 24);
+            var btnLiveDirect = Button("DisplayLiveDirectSurface", "直播直出：关", .251f, -.140f, .478f, .070f, 24);
+
+            var statusNotice = Label("DisplayStatusNotice", "实验功能默认关闭 · 冲突或异常时自动回退兼容渲染", 0f, -.228f, .98f, 22, new Color(.75f, .83f, .89f, .96f));
+            Label("DisplayHint", "画质对新加载的列表生效 · 120 Hz 下每眼倍率上限为 1.10×", 0f, -.294f, .98f, 21, TextPrimary);
+            var btnReset = Button("DisplayReset", "恢复默认", -.17f, -.394f, .30f, .068f, 26);
+            var btnBack = Button("DisplayBack", "返回高级", .17f, -.394f, .30f, .068f, 26);
+            panel.ConfigureQuality(quality, eye, btnRate80);
+            var formatEntry = Button("ProjectionSettings", "投影与立体", .126f, .414f, .44f, .070f, 24);
+            var formatStatus = Label("ProjectionStatus", "当前格式", 0, .304f, .98f, 25, TextPrimary);
+            var projection = Button("ProjectionMode", "投影模式", 0, .188f, .98f, .092f);
+            var stereo = Button("StereoLayout", "立体格式", 0, .064f, .98f, .092f);
+            var swap = Button("SwapEyes", "交换左右眼", -.251f, -.06f, .478f);
+            var center = Button("PanoramaRecenter", "视角回正", .251f, -.06f, .478f);
+            var rear = Button("PanoramaRearMR", "后方透视", 0, -.164f, .98f);
+            var hint = Label("PanoramaHint", "点按切换格式 · 拖动画面或使用右摇杆调整全景视角", 0, -.271f, .98f, 22, TextPrimary);
+            var autoFormat = Button("ProjectionAuto", "恢复自动识别", -.251f, -.39f, .478f);
+            var returnDisplay = Button("ProjectionBack", "返回显示", .251f, -.39f, .478f);
+            panel.ConfigureProjection(formatEntry, formatStatus, projection, stereo, swap, center, rear, hint, autoFormat, returnDisplay, bg.transform, btnClose);
+
+            panel.Configure(
+                refreshSummary, videoSummary, statusNotice,
+                btnRateAuto, btnRate72, btnRate90, btnRate120,
+                btnVideoCompat, btnVideoComp,
+                btnReset, btnBack, btnClose,
+                btnCylinderExp, btnLiveDirect);
+            root.SetActive(false);
+            return panel;
         }
 
         private static GameObject CreateCleanQuad(string name, Transform parent, Vector3 localPos, Vector3 localScale, Material mat)

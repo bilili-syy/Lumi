@@ -25,6 +25,8 @@ Shader "PhotonVR/PlayerChrome"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             TEXTURE2D(_MainTex); SAMPLER(sampler_MainTex);
             TEXTURE2D_X(_PhotonGlassBlurTex);
+            TEXTURE2D(_PhotonAmbientTex);
+            float _PhotonAmbientStrength, _PhotonIsMR;
             float _PhotonHudFadeOut, _PhotonGlassBackdropAvailable, _PhotonGlassDebugMode;
             CBUFFER_START(UnityPerMaterial)
                 half4 _Color;
@@ -82,6 +84,8 @@ Shader "PhotonVR/PlayerChrome"
                     c.rgb = lerp(blurred,c.rgb,_Color.a);
                     c.a = art.a;
                 }
+                if (_PhotonIsMR > .5 && _PhotonAmbientStrength > 0 && _Backdrop > .5)
+                    c.rgb += SAMPLE_TEXTURE2D(_PhotonAmbientTex, sampler_LinearClamp, i.uv).rgb * (_PhotonAmbientStrength * .14h);
                 c.a *= saturate(1 - _PhotonHudFadeOut);
                 return c;
             }

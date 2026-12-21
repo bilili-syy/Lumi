@@ -30,9 +30,9 @@ Material:
     m_Ints: []
     m_Floats:
     - _AmbientInfluence: 0.06
-    - _AspectRatio: 4.2647057
+    - _AspectRatio: 1.5425532
     - _BorderWidth: 0.006
-    - _CornerRadius: 0.22
+    - _CornerRadius: 0.09
     - _FollowHud: 1
     - _FresnelPower: 2.8
     - _PlayDome: 0

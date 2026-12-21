@@ -5,7 +5,11 @@ namespace PhotonVR.Core
     // Samples are expressed in screen heights, so the same gesture works on every screen size.
     public sealed class VideoSwipeGesture
     {
-        private bool _vertical;
+        public const float TapMaxRadius = .030f;
+        public const float VerticalPreviewStart = .032f;
+        public const double TapMaxDurationSeconds = .38;
+        public bool HasEnteredDragPreview { get; private set; }
+        private double _startTime;
         private float _lastY, _speed;
         private double _time;
         public float Offset { get; private set; }
@@ -14,16 +18,16 @@ namespace PhotonVR.Core
 
         public void Begin(double time)
         {
-            _time = time;
+            _startTime = _time = time;
             _lastY = _speed = Offset = Velocity = 0;
-            _vertical = false;
+            HasEnteredDragPreview = false;
             IsTap = true;
         }
 
         public int Sample(float x, float y, double time)
         {
             float travel = Math.Abs(y);
-            if (x*x + y*y >= .024f * .024f) IsTap = false;
+            if (x*x + y*y > TapMaxRadius * TapMaxRadius || time > _startTime + TapMaxDurationSeconds) IsTap = false;
             double dt = time - _time;
             if (dt > .1) _speed = 0;
             else if (dt > 0)
@@ -35,10 +39,10 @@ namespace PhotonVR.Core
             _lastY = y;
             _time = time;
             // Once a vertical drag starts, small lateral wrist motion should not reset the preview.
-            if (!_vertical && travel > .018f && travel > Math.Abs(x)*1.22f) _vertical = true;
-            if (!_vertical) return 0;
+            if (travel >= VerticalPreviewStart && travel > Math.Abs(x)*1.22f) HasEnteredDragPreview = true;
+            if (!HasEnteredDragPreview) return 0;
             int direction = y > 0 ? 1 : -1;
-            float distance = Math.Max(0, travel - .018f) * .86f;
+            float distance = Math.Max(0, travel - VerticalPreviewStart) * .86f;
             // Ease into the limit rather than stopping abruptly at 42%.
             float rubber = 1f / (1f + Math.Max(0, distance - .32f) * 10f);
             Offset = direction * (distance <= .32f ? distance : .42f - .1f * rubber);

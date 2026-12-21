@@ -11,6 +11,7 @@ using UnityEngine.XR.ARFoundation;
 using UnityEngine.XR.Management;
 using UnityEngine.XR.OpenXR;
 using UnityEngine.XR.OpenXR.Features;
+using UnityEngine.XR.OpenXR.Features.Extensions.PerformanceSettings;
 
 namespace PhotonVR.Editor
 {
@@ -178,11 +179,13 @@ namespace PhotonVR.Editor
                 {
                     if (f == null) continue;
                     string typeName = f.GetType().Name;
-                    bool shouldEnable = false;
+                    bool shouldEnable = f is XrPerformanceSettingsFeature;
+
+                    bool isMetaLayerSettings = string.Equals(typeName, "MetaCompositionLayerSettingsFeature", StringComparison.Ordinal);
 
                     if (typeName.IndexOf("HandTracking", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         typeName.IndexOf("Foveated", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        typeName.IndexOf("CompositionLayer", StringComparison.OrdinalIgnoreCase) >= 0)
+                        (!isMetaLayerSettings && typeName.IndexOf("CompositionLayer", StringComparison.OrdinalIgnoreCase) >= 0))
                     {
                         shouldEnable = true;
                     }
@@ -201,7 +204,8 @@ namespace PhotonVR.Editor
                             continue;
                         }
 
-                        if (typeName.IndexOf("MetaQuest", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        if (isMetaLayerSettings ||
+                            typeName.IndexOf("MetaQuest", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             typeName.IndexOf("MetaOpenXR", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             typeName.IndexOf("OculusTouch", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             typeName.IndexOf("ARCamera", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -229,8 +233,12 @@ namespace PhotonVR.Editor
                     }
                     else if (platform == XRBuildTool.XRTargetPlatform.Pico)
                     {
-                        if (typeName.IndexOf("PICO", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            typeName.IndexOf("Pico", StringComparison.OrdinalIgnoreCase) >= 0)
+                        // SDK 1.4.1 requires OpenXRExtensions for every OpenXRFeatureBase feature.
+                        // These features lack the PICO prefix and the package isn't present in Quest builds.
+                        bool picoExtension = f.GetType().Namespace == "Unity.XR.OpenXR.Features.PICOSupport" &&
+                            (typeName == "OpenXRExtensions" || typeName == "PassthroughFeature" || typeName == "DisplayRefreshRateFeature");
+                        if (picoExtension || typeName.IndexOf("PICO", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            typeName == "FoveationFeature")
                         {
                             shouldEnable = true;
                         }

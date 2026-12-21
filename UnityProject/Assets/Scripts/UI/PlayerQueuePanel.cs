@@ -687,6 +687,7 @@ namespace PhotonVR.UI
 
         private async void Action()
         {
+            if (Home && section == "local") { owner.ToggleVideoImport(); return; }
             if (Home) { owner.QuickControls(); return; }
             if (Live) { Load(section); return; }
             if (Me) { if(owner.Online!=null) owner.ManageAccount(); else Navigate("home"); return; }
@@ -827,6 +828,12 @@ namespace PhotonVR.UI
             else if (searchScope == SearchScope.LiveRoom) Load("liveSearch", term);
             else Filter(term);
         }
+        internal void ImportChanged(bool reload)
+        {
+            if (!isActiveAndEnabled || !Home || section != "local") return;
+            if (reload) Load("local"); else Render();
+        }
+
         private void Update()
         {
             if (entranceProgress < 1f)

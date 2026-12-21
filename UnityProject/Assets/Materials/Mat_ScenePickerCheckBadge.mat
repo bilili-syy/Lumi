@@ -39,6 +39,9 @@ Material:
     - _FlipY: 0
     - _FresnelPower: 2.6
     - _RotationDeg: 0
+    - _Sharpness: 0.38
+    - _StereoLayout: 1
+    - _SwapEyes: 0
     - _UseBackdrop: 0
     m_Colors:
     - _RimColor: {r: 0.92, g: 0.98, b: 1, a: 0.95}

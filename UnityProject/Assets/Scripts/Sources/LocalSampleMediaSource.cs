@@ -125,6 +125,7 @@ namespace PhotonVR.Sources
                             Title = string.IsNullOrEmpty(entry.role) ? entry.file : entry.role,
                             Author = "内置测试样片",
                             Uri = playablePath,
+                            DetectedFormat = VideoProjectionDetector.Detect(entry.file),
                             RotationDegrees = rot,
                             PixelAspectRatio = 1.0f,
                             IsDemo = false,
@@ -134,36 +135,76 @@ namespace PhotonVR.Sources
                 }
             }
 
-            // Also discover user-copied MP4 files inside app-specific directory (Section 5.2)
             string userDir = Path.Combine(Application.persistentDataPath, "UserVideos");
-            try
-            {
-                if (!Directory.Exists(userDir))
-                {
-                    Directory.CreateDirectory(userDir);
-                }
+            try { _cachedItems.AddRange(await Task.Run(() => Scan(userDir, ct), ct)); }
+            catch (IOException) { Debug.LogWarning("[Local] UserVideos unavailable"); }
+            catch (UnauthorizedAccessException) { Debug.LogWarning("[Local] UserVideos permission denied"); }
+        }
 
-                string[] userFiles = Directory.GetFiles(userDir, "*.mp4", SearchOption.TopDirectoryOnly);
-                Array.Sort(userFiles, StringComparer.OrdinalIgnoreCase);
-                foreach (string fullPath in userFiles)
-                {
-                    string fileName = Path.GetFileName(fullPath);
-                    _cachedItems.Add(new MediaItem
-                    {
-                        Id = "user_" + fileName,
-                        Title = "[本地] " + Path.GetFileNameWithoutExtension(fileName),
-                        Author = "用户本地视频",
-                        Uri = fullPath,
-                        PixelAspectRatio = 1.0f,
-                        IsDemo = false,
-                        Capabilities = Capabilities.Clone()
-                    });
-                }
-            }
-            catch (Exception ex)
+        public async Task RegisterImportAsync(string path, CancellationToken ct)
+        {
+            if (_buildingCatalog != null) await _buildingCatalog;
+            var item = await Task.Run(() => ReadLocalItem(path), ct);
+            ct.ThrowIfCancellationRequested();
+            if (item == null) throw new IOException("Invalid video reference");
+            _cachedItems.RemoveAll(existing => existing.Id == item.Id);
+            _cachedItems.Insert(0, item);
+        }
+
+        private List<MediaItem> Scan(string directory, CancellationToken ct)
+        {
+            Directory.CreateDirectory(directory);
+            var files = Directory.GetFiles(directory);
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+            var items = new List<MediaItem>();
+            foreach (string path in files)
             {
-                Debug.LogWarning("[LocalSampleMediaSource] Failed scanning UserVideos directory: " + ex.Message);
+                ct.ThrowIfCancellationRequested();
+                try { var item = ReadLocalItem(path); if (item != null) items.Add(item); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             }
+            return items;
+        }
+
+        private MediaItem ReadLocalItem(string path)
+        {
+            bool reference = path.EndsWith(".vrref", StringComparison.OrdinalIgnoreCase);
+            string name = reference ? Path.GetFileNameWithoutExtension(path) : Path.GetFileName(path);
+            switch (Path.GetExtension(name).ToLowerInvariant())
+            {
+                case ".mp4": case ".mov": case ".webm": case ".mkv": break;
+                default: return null;
+            }
+            string uri = path;
+            VideoProjectionInfo format;
+            if (!reference) format = VideoProjectionDetector.DetectFile(path);
+            else
+            {
+#if UNITY_ANDROID && !UNITY_EDITOR
+                if (new FileInfo(path).Length > 16384) return null;
+                uri = File.ReadAllText(path);
+                if (!uri.StartsWith("content://", StringComparison.Ordinal)) return null;
+                AndroidJNI.AttachCurrentThread();
+                try
+                {
+                    using var bridge = new AndroidJavaClass("com.photonvr.media.LocalFilePickerBridge");
+                    using var unity = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
+                    using var host = unity.GetStatic<AndroidJavaObject>("currentActivity");
+                    using var fd = bridge.CallStatic<AndroidJavaObject>("openMetadata", host, uri);
+                    if (fd == null) return null;
+                    try { format = VideoProjectionDetector.DetectFile("/proc/self/fd/" + fd.Call<int>("getFd"), name); }
+                    finally { fd.Call("close"); }
+                }
+                catch (AndroidJavaException) { return null; }
+                finally { AndroidJNI.DetachCurrentThread(); }
+#else
+                return null;
+#endif
+            }
+            return new MediaItem { Id = "user_" + name, Title = "[本地] " + Path.GetFileNameWithoutExtension(name),
+                Author = "用户本地视频", Uri = uri, DetectedFormat = format, SwapEyes = format.SwapEyes,
+                Capabilities = Capabilities.Clone() };
         }
 
         private static async Task<string> ReadStreamingTextAsync(string path, CancellationToken ct)

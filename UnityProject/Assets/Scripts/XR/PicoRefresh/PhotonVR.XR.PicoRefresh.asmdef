@@ -1,0 +1,9 @@
+{
+  "name": "PhotonVR.XR.PicoRefresh",
+  "references": ["PhotonVR.Runtime", "Unity.XR.OpenXR", "Unity.XR.OpenXR.Features.PICOSupport"],
+  "includePlatforms": ["Android"],
+  "defineConstraints": ["TARGET_PICO", "!TARGET_META_QUEST", "HAS_PICO_OPENXR"],
+  "versionDefines": [
+    { "name": "com.unity.xr.openxr.picoxr", "expression": "1.4.1", "define": "HAS_PICO_OPENXR" }
+  ]
+}

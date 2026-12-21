@@ -26,7 +26,8 @@ namespace PhotonVR.UI
             CornerResize = 2,
             TwoHandScale = 3,
             SeekScrub = 4,
-            VideoSwipe = 5
+            VideoSwipe = 5,
+            Panorama = 6
         }
 
         private struct HandSample
@@ -68,7 +69,42 @@ namespace PhotonVR.UI
         private bool _swallowingMoreCloseTrigger;
         private bool _waitReleaseAfterTrackingLoss;
 
-        public bool HideHudOnVideoBodyClick { get; set; } = true;
+        public bool IsVideoPressPending => _mode == InteractionMode.Panorama || (_mode == InteractionMode.VideoSwipe && !_gesture.HasEnteredDragPreview);
+        public SpatialPanoramaDomeController Panorama { get; set; }
+        private bool InPanorama => Panorama != null && Panorama.Active;
+        private Vector3 _panoramaStart, _panoramaLast;
+        private bool _rotating;
+        private double _panoramaDown;
+
+        public bool BeginPanoramaPress(Ray ray, XRNode hand)
+        {
+            if (!InPanorama || !Panorama.Covers(ray.direction) || IsDraggingActive || ToolsOpen || IsModalOpen() || screenController.IsTransitionActive) return false;
+            _mode = InteractionMode.Panorama;
+            _ownerHand = hand;
+            _panoramaStart = _panoramaLast = ray.direction;
+            _panoramaDown = Time.unscaledTimeAsDouble;
+            _rotating = false;
+            return true;
+        }
+
+        public void TrackPanoramaPress(Ray ray, bool released)
+        {
+            if (_mode != InteractionMode.Panorama) return;
+            if (!InPanorama || ToolsOpen || IsModalOpen() || screenController.IsTransitionActive) { ForceCancelActiveInteraction(); return; }
+            if (!_rotating && (ray.direction - _panoramaStart).sqrMagnitude > VideoSwipeGesture.TapMaxRadius * VideoSwipeGesture.TapMaxRadius) _rotating = true;
+            if (_rotating)
+            {
+                Vector2 before = SpatialPanoramaDomeController.DirectionAngles(_panoramaLast);
+                Vector2 now = SpatialPanoramaDomeController.DirectionAngles(ray.direction);
+                Panorama.Rotate(new Vector2(Mathf.DeltaAngle(before.x, now.x), now.y - before.y));
+                _panoramaLast = ray.direction;
+            }
+            if (!released) return;
+            _mode = InteractionMode.None;
+            if (!_rotating && Time.unscaledTimeAsDouble - _panoramaDown <= VideoSwipeGesture.TapMaxDurationSeconds) VideoTapRequested?.Invoke();
+        }
+        private bool ToolsOpen => _moreMenuRoot != null && _moreMenuRoot.gameObject.activeInHierarchy;
+        private Collider _lastNamedCollider;
 
         private SpatialGlassButton _hoveredButton;
         private SpatialWindowGrabBar _hoveredGrabBar;
@@ -93,6 +129,12 @@ namespace PhotonVR.UI
         private float _swipeHeight;
         private readonly VideoSwipeGesture _gesture = new VideoSwipeGesture();
         public event Action<int> VideoSwipeRequested;
+        public event Action VideoTapRequested;
+
+        public void PulseVideoTap()
+        {
+            SendHaptic(InputDevices.GetDeviceAtXRNode(_ownerHand), .16f, .020f);
+        }
 
         // Corner resize state (opposite corner pinned in 3D space)
         private SpatialCornerHandle _activeCorner;
@@ -198,7 +240,7 @@ namespace PhotonVR.UI
 
         public void ForceCancelActiveInteraction()
         {
-            if (_mode == InteractionMode.VideoSwipe && screenController != null) screenController.EndSwipePreview();
+            if (_mode == InteractionMode.VideoSwipe && _gesture.HasEnteredDragPreview && screenController != null) screenController.EndSwipePreview();
             if (_activeGrabBar != null)
             {
                 _activeGrabBar.EndDrag();
@@ -272,6 +314,11 @@ namespace PhotonVR.UI
             HandSample right = SampleHand(XRNode.RightHand, _rightDevices, ref _prevRightTrig, ref _prevRightGrip);
             HandSample left = SampleHand(XRNode.LeftHand, _leftDevices, ref _prevLeftTrig, ref _prevLeftGrip);
 
+            ProcessHands(left, right);
+        }
+
+        private void ProcessHands(HandSample left, HandSample right)
+        {
             bool hasXr = right.Valid || left.Valid;
             bool anyTrigDown = (right.Valid && right.TrigDown) || (left.Valid && left.TrigDown);
             bool anyTrigHeld = (right.Valid && right.TrigHeld) || (left.Valid && left.TrigHeld);
@@ -377,14 +424,22 @@ namespace PhotonVR.UI
                 return;
             }
 
+            if (_mode == InteractionMode.Panorama)
+            {
+                if (!primary.Valid || primary.Node != _ownerHand || anyGripHeld || (!primary.TrigHeld && !primary.TrigUp)) ForceCancelActiveInteraction();
+                else TrackPanoramaPress(primary.Ray, primary.TrigUp);
+                return;
+            }
+
             if (_mode == InteractionMode.VideoSwipe)
             {
-                if (!primary.Valid || primary.Node != _ownerHand || primary.GripHeld || screenController == null || !screenController.CanAcceptVideoSwipe)
+                if (!primary.Valid || primary.Node != _ownerHand || primary.GripHeld || ToolsOpen || screenController == null || !screenController.CanAcceptVideoSwipe)
                     ForceCancelActiveInteraction();
                 else if (primary.TrigHeld || primary.TrigUp)
                 {
                     TrackVideoSwipe(primary.Ray, primary.TrigUp);
-                    if (hasXr) DrawRay(primary.Ray, primary.Ray.GetPoint(Vector3.Distance(primary.WorldPos,_swipeAnchor)),true);
+                    if (hasXr && _pointerVisualAlpha > .01f)
+                        DrawRay(primary.Ray, primary.Ray.GetPoint(Vector3.Distance(primary.WorldPos, _swipeAnchor)), true);
                 }
                 else ForceCancelActiveInteraction();
                 return;
@@ -418,7 +473,16 @@ namespace PhotonVR.UI
                 return;
             }
 
-            // 7. Round 1 Wake-Before-Raycast Guard (Grip still works immediately to grab video even while HUD hidden!)
+            // A held close/wake/hide press must never be recaptured by the video, even from the other hand.
+            if (_swallowingMoreCloseTrigger)
+            {
+                if (anyTrigHeld) return;
+                _swallowingMoreCloseTrigger = false;
+            }
+            bool moreOpen = ToolsOpen;
+
+            // 7. A wake press owns the entire trigger cycle, including flat and panoramic video.
+            // Grip-only manipulation can still reach the hidden screen.
             bool anyGripDown = (right.Valid && right.GripDown) || (left.Valid && left.GripDown);
             if (_hudVisibility != null)
             {
@@ -450,21 +514,6 @@ namespace PhotonVR.UI
                 }
             }
 
-            // Swallow remainder of a press that just closed the "More" popover so it never leaks into blank-hide!
-            if (_swallowingMoreCloseTrigger)
-            {
-                if (!anyTrigHeld)
-                {
-                    _swallowingMoreCloseTrigger = false;
-                }
-                else
-                {
-                    return;
-                }
-            }
-
-            bool moreOpen = _moreMenuRoot != null && _moreMenuRoot.gameObject.activeInHierarchy;
-
             // 8. Idle Raycast & Hover/Click/Grab/Corner/Blank-Hide Dispatch
             bool pointerAllowed = _hudVisibility == null || !_hudVisibility.IsHidden;
             RaycastHit hit;
@@ -472,7 +521,7 @@ namespace PhotonVR.UI
             if (!didHit) HoverSeek(null);
             if (didHit)
             {
-                LastHitObjectName = hit.collider != null ? hit.collider.name : "";
+                CacheHitName(hit.collider);
                 var btn = hit.collider.GetComponentInParent<SpatialGlassButton>();
                 var corner = hit.collider.GetComponentInParent<SpatialCornerHandle>();
                 var grabBar = hit.collider.GetComponentInParent<SpatialWindowGrabBar>();
@@ -480,9 +529,8 @@ namespace PhotonVR.UI
                 HoverSeek(seekBar);
                 var hudPlate = hit.collider.GetComponentInParent<SpatialHudPlate>();
                 bool hitInsideMore = moreOpen && hit.collider.transform.IsChildOf(_moreMenuRoot);
-                bool hitVideoSurface = screenController != null &&
-                                       (string.Equals(hit.collider.name, "VideoScreenQuad", StringComparison.Ordinal) ||
-                                        string.Equals(hit.collider.name, "TransitionSnapshotQuad", StringComparison.Ordinal));
+                bool hitVideoSurface = screenController != null && (hit.transform == screenController.ScreenQuadTransform ||
+                    string.Equals(LastHitObjectName, "TransitionSnapshotQuad", StringComparison.Ordinal));
                 bool interactive = (btn != null && btn.Interactable) || corner != null || grabBar != null || seekBar != null;
 
                 if (hasXr && pointerAllowed && _pointerVisualAlpha > 0.01f)
@@ -523,7 +571,7 @@ namespace PhotonVR.UI
                 }
 
                 // Priority B: Grip anywhere on video/screen -> direct Single-Hand Window Move
-                if (primary.GripDown && defaultGrabBar != null && screenController != null)
+                if (!InPanorama && primary.GripDown && defaultGrabBar != null && screenController != null)
                 {
                     BeginSingleHandMove(defaultGrabBar, primary, hit.distance, startedByGrip: true, hasXr);
                     return;
@@ -584,24 +632,15 @@ namespace PhotonVR.UI
                         return;
                     }
 
-                    if (hitVideoSurface && screenController.CanAcceptVideoSwipe)
+                    if (!anyGripHeld && hit.transform.gameObject.layer != PhotonFrostedGlassFeature.HudLayerIndex && BeginPanoramaPress(primary.Ray, primary.Node)) return;
+                    if (hitVideoSurface)
                     {
-                        BeginVideoSwipe(hit.point, primary.Node);
+                        if (screenController.CanAcceptVideoSwipe) BeginVideoSwipe(hit.point, primary.Node);
                         return;
                     }
-                    // Blank areas hide immediately. A video tap is resolved on release.
-                    if (_hudVisibility != null && !_hudVisibility.IsHiddenOrFadingOut)
-                    {
-                        if (!hitVideoSurface || HideHudOnVideoBodyClick)
-                        {
-                            string hideReason = hitVideoSurface ? "video_body_click" : "backdrop_blank_click";
-                            if (_hudVisibility.RequestManualHide(hideReason, anyTrigHeld) && hasXr)
-                            {
-                                SendHaptic(primary.Device, 0.10f, 0.016f);
-                            }
-                            return;
-                        }
-                    }
+                    if (_hudVisibility != null && !_hudVisibility.IsHiddenOrFadingOut &&
+                        _hudVisibility.RequestManualHide("backdrop_blank_click", anyTrigHeld) && hasXr)
+                        SendHaptic(primary.Device, 0.10f, 0.016f);
                 }
             }
             else
@@ -632,6 +671,7 @@ namespace PhotonVR.UI
                         if (hasXr) SendHaptic(primary.Device, 0.10f, 0.016f);
                         return;
                     }
+                    if (!anyGripHeld && BeginPanoramaPress(primary.Ray, primary.Node)) return;
                     if (_hudVisibility != null && !_hudVisibility.IsHiddenOrFadingOut)
                     {
                         if (_hudVisibility.RequestManualHide("blank_space_click", anyTrigHeld) && hasXr)
@@ -649,9 +689,16 @@ namespace PhotonVR.UI
             }
         }
 
+        private void CacheHitName(Collider target)
+        {
+            if (_lastNamedCollider == target && !string.IsNullOrEmpty(LastHitObjectName)) return;
+            _lastNamedCollider = target;
+            LastHitObjectName = target.name;
+        }
+
         public void BeginVideoSwipe(Vector3 hit, XRNode hand)
         {
-            if (screenController == null || !screenController.CanAcceptVideoSwipe || IsDraggingActive) return;
+            if (InPanorama || screenController == null || !screenController.CanAcceptVideoSwipe || IsDraggingActive || ToolsOpen || IsModalOpen()) return;
             if (_conflictResolver != null && (_conflictResolver.IsModalOrCommentsFocused || _conflictResolver.IsWaitingForReleaseAfterModal)) return;
             _mode = InteractionMode.VideoSwipe;
             _ownerHand = hand;
@@ -660,28 +707,35 @@ namespace PhotonVR.UI
             screenController.GetCurrentSizeMeters(out _, out _swipeHeight);
             _gesture.Begin(Time.unscaledTimeAsDouble);
             if (_conflictResolver != null) _conflictResolver.IsDraggingSeekOrWindow = true;
-            _hudVisibility?.NotifyExplicitActivity("video_touch");
+
         }
 
         public void TrackVideoSwipe(Ray ray, bool released)
         {
             if (_mode != InteractionMode.VideoSwipe) return;
-            if (!_swipePlane.Raycast(ray, out float distance) || distance > maxRayDistance || screenController == null || !screenController.CanAcceptVideoSwipe)
+            if (!_swipePlane.Raycast(ray, out float distance) || distance > maxRayDistance || screenController == null ||
+                !screenController.CanAcceptVideoSwipe || ToolsOpen || IsModalOpen())
             {
                 ForceCancelActiveInteraction();
                 return;
             }
             Vector3 delta = screenController.transform.InverseTransformVector(ray.GetPoint(distance)-_swipeAnchor) / Mathf.Max(.1f,_swipeHeight);
+            bool wasDragging = _gesture.HasEnteredDragPreview;
             int direction = _gesture.Sample(delta.x, delta.y, Time.unscaledTimeAsDouble);
-            screenController.PreviewSwipe(_gesture.Offset, _gesture.Velocity);
+            if (_gesture.HasEnteredDragPreview)
+            {
+                if (!wasDragging) _hudVisibility?.NotifyExplicitActivity("video_drag");
+                screenController.PreviewSwipe(_gesture.Offset, _gesture.Velocity);
+            }
             if (!released) return;
-            bool commit = direction != 0;
             _mode = InteractionMode.None;
             if (_conflictResolver != null) _conflictResolver.IsDraggingSeekOrWindow = false;
-            if (commit) VideoSwipeRequested?.Invoke(direction);
-            screenController.EndSwipePreview();
-            if (!commit && _gesture.IsTap && HideHudOnVideoBodyClick)
-                _hudVisibility?.RequestManualHide("video_body_click", false);
+            if (_gesture.HasEnteredDragPreview)
+            {
+                if (direction != 0) VideoSwipeRequested?.Invoke(direction);
+                screenController.EndSwipePreview();
+            }
+            else if (_gesture.IsTap) VideoTapRequested?.Invoke();
         }
 
         private void BeginSingleHandMove(SpatialWindowGrabBar bar, HandSample hand, float hitDist, bool startedByGrip, bool hasXr)
@@ -987,7 +1041,7 @@ namespace PhotonVR.UI
             RaycastHit modalHit;
             if (TryRaycastModalOnly(primary.Ray, _exclusiveModalRoot, out modalHit))
             {
-                LastHitObjectName = modalHit.collider != null ? modalHit.collider.name : "";
+                CacheHitName(modalHit.collider);
                 if (hasXr) DrawRay(primary.Ray, modalHit.point, true);
 
                 var pill = modalHit.collider.GetComponentInParent<SpatialWindowGrabBar>();

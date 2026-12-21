@@ -296,8 +296,10 @@ namespace PhotonVR.UI
 
             if (_liveSource.TrySwitchQuality(item, qualityKey, out string newUrl) && !string.IsNullOrEmpty(newUrl))
             {
+                UnbindActiveLiveDirectSurface("live_quality_switch");
                 if (_session.SwitchCurrentQuality(qualityKey, newUrl))
                 {
+                    NotifyDisplaySwitchStarted(_session.CurrentSwitchSeq, isLive: true);
                     string label = FindLiveQualityLabel(item, qualityKey);
                     ShowToast("已切换画质：" + label);
                     RefreshLiveHudVisuals(force: true);

@@ -137,7 +137,7 @@ namespace PhotonVR.UI
             if (buttons.ContainsKey("BrowseLive")) ShowButton("BrowseLive",true,null,Live);
             ShowButton("BrowseSearch",true,null,Search);
             ShowButton("BrowseMe",true,null,Me);
-            string action=Home ? "快捷控制" : Live ? "刷新直播" : Me ? (owner.Online==null ? "返回主页" : owner.SignedIn ? "账号管理" : "登录抖音") :
+            string action=Home && section == "local" ? (owner.ImportingVideo ? "取消导入" : "导入本地视频") : Home ? "快捷控制" : Live ? "刷新直播" : Me ? (owner.Online==null ? "返回主页" : owner.SignedIn ? "账号管理" : "登录抖音") :
                 Search ? (showingHot ? "搜索历史" : "热门搜索") : followingBusy ? "处理中…" : !owner.SignedIn ? "登录关注" :
                 person!=null && person.followed ? (confirming ? "确认取关" : "取消关注") : "+ 关注";
             ShowButton("BrowseAction",author ? CanFollow : !Search || owner.Online!=null,action,CanFollow && !person.followed,!followingBusy || !author);

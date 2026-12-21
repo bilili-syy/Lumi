@@ -3,6 +3,9 @@ using System.Collections.Generic;
 
 namespace PhotonVR.Core
 {
+    public enum VideoProjectionMode { Auto, Flat2D, Curved2D, Equirect180, Equirect360 }
+    public enum VideoStereoLayout { Auto, Mono, SideBySide, TopBottom }
+
     public enum PlaybackOutputType
     {
         SampleableTexture = 0,
@@ -84,6 +87,23 @@ namespace PhotonVR.Core
         public string Title = "";
         public string Author = "";
         public string Uri = "";
+        public VideoProjectionMode Projection;
+        public VideoStereoLayout Stereo;
+        public bool SwapEyes;
+        public VideoProjectionInfo DetectedFormat;
+        public VideoProjectionMode ResolvedProjection => Projection != VideoProjectionMode.Auto ? Projection :
+            DetectedFormat.Projection != VideoProjectionMode.Auto ? DetectedFormat.Projection : VideoProjectionMode.Flat2D;
+        public VideoStereoLayout ResolvedStereo => Stereo != VideoStereoLayout.Auto ? Stereo :
+            DetectedFormat.Stereo != VideoStereoLayout.Auto ? DetectedFormat.Stereo : VideoStereoLayout.Mono;
+        public bool IsPanorama => ResolvedProjection == VideoProjectionMode.Equirect180 || ResolvedProjection == VideoProjectionMode.Equirect360;
+
+        public void ResetProjection()
+        {
+            Projection = VideoProjectionMode.Auto;
+            Stereo = VideoStereoLayout.Auto;
+            SwapEyes = DetectedFormat.SwapEyes;
+        }
+
         public int Width = 1080;
         public int Height = 1920;
         public int RotationDegrees = 0;
@@ -111,8 +131,10 @@ namespace PhotonVR.Core
             float par = PixelAspectRatio > 0.01f ? PixelAspectRatio : 1.0f;
             int normRot = ((RotationDegrees % 360) + 360) % 360;
             bool swap = normRot == 90 || normRot == 270;
-            float effW = swap ? h : w * par;
-            float effH = swap ? w * par : h;
+            float perEyeWidth = w * par * (ResolvedStereo == VideoStereoLayout.SideBySide ? 0.5f : 1f);
+            float perEyeHeight = h * (ResolvedStereo == VideoStereoLayout.TopBottom ? 0.5f : 1f);
+            float effW = swap ? perEyeHeight : perEyeWidth;
+            float effH = swap ? perEyeWidth : perEyeHeight;
             return effH > 0.01f ? effW / effH : 9f / 16f;
         }
     }

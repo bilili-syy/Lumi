@@ -1,5 +1,6 @@
 using PhotonVR.Core;
 using PhotonVR.Sources;
+using PhotonVR.Rendering;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -10,7 +11,13 @@ namespace PhotonVR.UI
         [SerializeField] private SpatialGlassButton home, search, profile, brightness, brightnessReset, creator, dismissChannels;
         [SerializeField] private Text authorName, likeCount, replyCount, brightnessLabel;
         [SerializeField] private PlayerQueuePanel queuePanel;
-        [SerializeField] private SpatialSeekBar lightSlider;
+        [SerializeField] private SpatialSeekBar lightSlider, ambientSlider, dimmingSlider;
+        [SerializeField] private Text ambientLabel, dimmingLabel;
+        private AmbientGlowMode _beforeAmbientMode;
+        private float _beforeIntensity;
+        private static readonly string[] BrightnessLabels = PercentLabels("视频亮度 ", 150);
+        private static readonly string[] AmbientLabels = PercentLabels("环境光亮度 ", 150);
+        private static readonly string[] DimmingLabels = PercentLabels("透视环境暗度 ", 85);
         [SerializeField] private PlayerAvatar authorAvatar;
         private MediaItem _displayedMetadata;
         private long _likes;
@@ -27,19 +34,121 @@ namespace PhotonVR.UI
             authorName=author; likeCount=likes; replyCount=replies; brightnessLabel=lightValueLabel; dismissChannels=dismiss; queuePanel=queue; lightSlider=light; authorAvatar=avatar;
         }
 
+        private static string[] PercentLabels(string prefix, int max)
+        {
+            var labels = new string[max + 1];
+            for (int i = 0; i <= max; i++) labels[i] = prefix + i + "%";
+            return labels;
+        }
+
+        public void WireAmbientSliders(SpatialSeekBar ambient, Text ambientValue, SpatialSeekBar dimming, Text dimmingValue)
+        {
+            ambientSlider = ambient;
+            ambientLabel = ambientValue;
+            dimmingSlider = dimming;
+            dimmingLabel = dimmingValue;
+        }
+
+        private static void SetLightLabel(Text label, string value)
+        {
+            if (label == null || label.text == value) return;
+            label.text = value;
+            label.GetComponent<SpatialCrispText>()?.Sync(force: false);
+        }
+
+        private bool IsMrLighting => environmentController != null && environmentController.CurrentScene == SpatialSceneId.PassthroughMR;
+
+        private void RefreshLightPanel()
+        {
+            if (ambientSampler == null || ambientSlider == null || dimmingSlider == null) return;
+            _beforeAmbientMode = ambientSampler.Mode;
+            _beforeIntensity = ambientSampler.AmbientIntensity;
+            float intensity = ambientSampler.AmbientEnabled ? _beforeIntensity : 0f;
+            ambientSlider.UpdateProgress(intensity, 1.5);
+            SetLightLabel(ambientLabel, AmbientLabels[Mathf.RoundToInt(intensity * 100f)]);
+            bool mr = IsMrLighting;
+            if (!mr && dimmingSlider.IsScrubbing) dimmingSlider.CancelScrubDrag();
+            dimmingSlider.gameObject.SetActive(mr);
+            dimmingSlider.UpdateProgress(ambientSampler.PassthroughDimming, .85);
+            SetLightLabel(dimmingLabel, mr ? DimmingLabels[Mathf.RoundToInt(ambientSampler.PassthroughDimming * 100f)] : "仅透视模式可调暗度");
+            UpdateLightReset();
+        }
+
+        private void UpdateLightReset()
+        {
+            if (brightnessReset == null) return;
+            brightnessReset.Interactable = Mathf.Abs(_committedBrightness - 1f) >= .005f ||
+                (ambientSampler != null && (!ambientSampler.AmbientEnabled || Mathf.Abs(ambientSampler.AmbientIntensity - 1f) >= .005f
+                 || (IsMrLighting && Mathf.Abs(ambientSampler.PassthroughDimming - .25f) >= .005f)));
+        }
+
+        private void SamplePausedLighting()
+        {
+            if (videoBackend != null && videoBackend.CanSampleTexture && ambientSampler != null)
+                ambientSampler.SampleFrame(videoBackend.OutputTexture, forceImmediate: true);
+        }
+
+        private void PreviewAmbient(double value)
+        {
+            float level = (float)value;
+            bool waking = !ambientSampler.AmbientEnabled || ambientSampler.AmbientIntensity <= 0f;
+            if (level > 0f && !ambientSampler.AmbientEnabled) ambientSampler.AmbientEnabled = true;
+            ambientSampler.SetLightPreview(level, ambientSampler.PassthroughDimming);
+            ambientSampler.RequestLightLog("ambient_preview");
+            if (level > 0f && waking) SamplePausedLighting();
+            SetLightLabel(ambientLabel, AmbientLabels[Mathf.RoundToInt(level * 100f)]);
+        }
+
+        private void BindAmbientSliders()
+        {
+            if (ambientSampler == null || ambientSlider == null || dimmingSlider == null) return;
+            ambientSlider.ScrubPreviewChanged += PreviewAmbient;
+            ambientSlider.SeekRequested += value =>
+            {
+                PreviewAmbient(value);
+                ambientSampler.AmbientIntensity = (float)value;
+                ambientSampler.RequestLightLog("ambient_commit");
+                RefreshLightPanel();
+                RefreshHudState();
+            };
+            ambientSlider.ScrubCanceled += _ =>
+            {
+                ambientSampler.Mode = _beforeAmbientMode;
+                ambientSampler.SetLightPreview(_beforeIntensity, ambientSampler.PassthroughDimming);
+                SamplePausedLighting();
+                RefreshLightPanel();
+            };
+            dimmingSlider.ScrubPreviewChanged += value =>
+            {
+                if (!IsMrLighting) return;
+                ambientSampler.SetLightPreview(ambientSampler.AmbientIntensity, (float)value);
+                ambientSampler.RequestLightLog("dimming_preview");
+                SetLightLabel(dimmingLabel, DimmingLabels[Mathf.RoundToInt((float)value * 100f)]);
+            };
+            dimmingSlider.SeekRequested += value =>
+            {
+                if (IsMrLighting)
+                {
+                    ambientSampler.PassthroughDimming = (float)value;
+                    ambientSampler.RequestLightLog("dimming_commit");
+                }
+                RefreshLightPanel();
+            };
+            dimmingSlider.ScrubCanceled += value =>
+            {
+                ambientSampler.SetLightPreview(ambientSampler.AmbientIntensity, (float)value);
+                RefreshLightPanel();
+            };
+            RefreshLightPanel();
+        }
+
         private void ApplyBrightnessDisplay(float gain, bool syncSlider)
         {
             float clamped = Mathf.Clamp(gain, 0.15f, 1.50f);
             screenController?.SetBrightness(clamped);
-            if (brightnessLabel != null)
-            {
-                brightnessLabel.text = $"视频亮度 {Mathf.RoundToInt(clamped * 100f)}%";
-                brightnessLabel.GetComponent<SpatialCrispText>()?.Sync(force: false);
-            }
-            if (brightnessReset != null)
-            {
-                brightnessReset.Interactable = Mathf.Abs(clamped - 1.0f) >= 0.005f;
-            }
+            NotifyDisplayVisualParamsChanged();
+            SetLightLabel(brightnessLabel, BrightnessLabels[Mathf.RoundToInt(clamped * 100f)]);
+            UpdateLightReset();
             if (syncSlider && lightSlider != null)
             {
                 lightSlider.UpdateProgress(clamped - 0.15f, 1.35);
@@ -49,7 +158,8 @@ namespace PhotonVR.UI
         private void BindPlayerBars()
         {
             if (home==null) return;
-            foreach (var label in new[]{authorName,likeCount,replyCount,brightnessLabel}) SpatialFontUtility.ApplyChineseFont(label);
+            foreach (var label in new[]{authorName,likeCount,replyCount,brightnessLabel,ambientLabel,dimmingLabel}) SpatialFontUtility.ApplyChineseFont(label);
+            BindAmbientSliders();
             home.Clicked += () => Browse("home");
             if (dismissChannels != null) dismissChannels.Clicked += CloseTools;
             search.Clicked += () => Browse("search");
@@ -67,8 +177,10 @@ namespace PhotonVR.UI
                     () => _glassDebugMode,
                     SetGlassDebugMode,
                     CloseTools,
-                    () => _xrAdapter != null ? _xrAdapter.GetDisplayDiagnostics() : "no_adapter");
-                Debug.Log("[PhotonR14] StartupMetrics " + visualDiagPanel.BuildMetricsReport().Replace('\n', ' '));
+                    () => _xrAdapter != null ? _xrAdapter.GetDisplayDiagnostics() : "no_adapter",
+                    GetRefreshRateDiagnosticLine,
+                    GetVideoCompositionDiagnosticLine,
+                    GetLiveDirectDiagnosticLine);
             }
             if (lightSlider != null)
             {
@@ -89,6 +201,15 @@ namespace PhotonVR.UI
                 brightnessReset.Clicked += () =>
                 {
                     _committedBrightness = 1.0f;
+                    if (ambientSampler != null)
+                    {
+                        ambientSampler.AmbientEnabled = true;
+                        ambientSampler.AmbientIntensity = 1f;
+                        if (IsMrLighting) ambientSampler.PassthroughDimming = .25f;
+                        SamplePausedLighting();
+                        RefreshLightPanel();
+                        RefreshHudState();
+                    }
                     ApplyBrightnessDisplay(_committedBrightness, syncSlider: true);
                 };
             }
@@ -102,6 +223,7 @@ namespace PhotonVR.UI
         private void UpdateChannelPanel()
         {
             screenController.GetCurrentSizeMeters(out float width, out float height);
+            if (InPanorama) { width = 1.32f; height = .76f; }
             float scale = home.transform.parent.localScale.x;
             var dock = dockPlaybackContent.transform;
             // Centre below the picture's midpoint. Only sidestep the rail when both overlap vertically.
@@ -120,7 +242,7 @@ namespace PhotonVR.UI
         {
             // R19: in the home theater the screen hangs far away on the wall, so a dock-relative panel lands
             // huge and off to the side. There the panel stands on its own in front of the viewer instead.
-            if (screenController != null && screenController.IsDocked && mainCamera != null)
+            if (!InPanorama && screenController != null && screenController.IsDocked && mainCamera != null)
             {
                 Transform t = queuePanel.transform;
                 if (!_browserWorldPlaced)
@@ -167,9 +289,11 @@ namespace PhotonVR.UI
         {
             if (_openTools != null && _openTools != panel)
             {
-                if (lightSlider != null && _openTools == lightSlider.transform.parent.gameObject && lightSlider.IsScrubbing)
+                if (lightSlider != null && _openTools == lightSlider.transform.parent.gameObject)
                 {
                     lightSlider.CancelScrubDrag();
+                    ambientSlider?.CancelScrubDrag();
+                    dimmingSlider?.CancelScrubDrag();
                 }
                 if (queuePanel!=null && _openTools==queuePanel.gameObject) _inputResolver?.RequireInputReleaseBeforeResume();
                 _openTools.SetActive(false);
@@ -183,7 +307,7 @@ namespace PhotonVR.UI
                     var header = btnMore.transform.parent;
                     float s = header.localScale.x;
                     panel.transform.localScale = Vector3.one * s;
-                    float drop = panel == moreMenuRoot ? .255f : .365f; // R16: plate heights .34 / .56
+                    float drop = panel == moreMenuRoot ? .255f : .405f; // plate heights .34 / .64
                     panel.transform.localPosition = new Vector3(.716f*s, header.localPosition.y-drop*s, -.015f);
                 }
                 else if (panel == dockPlaybackContent) UpdateChannelPanel();
@@ -200,6 +324,7 @@ namespace PhotonVR.UI
                 }
                 else if (lightSlider != null && panel == lightSlider.transform.parent.gameObject)
                 {
+                    RefreshLightPanel();
                     ApplyBrightnessDisplay(_committedBrightness, syncSlider: true);
                 }
                 else
@@ -209,7 +334,12 @@ namespace PhotonVR.UI
                     panel.transform.localPosition = new Vector3(shift, 0, -.015f);
                 }
                 panel.SetActive(true);
+                if (displaySettingsPanel != null && panel == displaySettingsPanel.gameObject)
+                {
+                    RefreshDisplaySettingsPanel();
+                }
             }
+            SyncVideoCompositionContext();
             SyncRailActive(queuePanel != null ? queuePanel.View : null);
             if (brightness!=null) brightness.IsActive=panel!=null && lightSlider!=null && panel==lightSlider.transform.parent.gameObject;
             if (btnMore!=null) btnMore.IsActive=panel==moreMenuRoot || (advancedMenuRoot!=null && panel==advancedMenuRoot);

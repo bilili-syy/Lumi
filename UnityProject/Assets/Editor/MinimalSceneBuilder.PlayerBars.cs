@@ -12,7 +12,8 @@ namespace PhotonVR.Editor
             public GameObject Header, Rail;
             public SpatialGlassButton Like, Comments, Play, Brightness, BrightnessReset, More, Home, Search, Danmaku, Profile, Creator;
             public Text Author, Likes, Replies, Title, BrightnessLabel;
-            public SpatialSeekBar LightSlider;
+            public SpatialSeekBar LightSlider, AmbientSlider, DimmingSlider;
+            public Text AmbientLabel, DimmingLabel;
         }
 
         private static GameObject Child(string name, Transform parent, float x=0, float y=0, float z=0)
@@ -52,7 +53,7 @@ namespace PhotonVR.Editor
 
         private static Bars BuildPlayerBars(Transform screen, Material highlight, Material tooltip)
         {
-            // Reference layout. Values in the source canvas coordinate system, before UIParent scale.
+            // Photon 3.1.20 level0. Values in the source canvas coordinate system, before UIParent scale.
             const float unit = .0016f;
             var bars = new Bars { Header=Child("TopBar",screen), Rail=Child("LeftBar",screen) };
             var glyphs = PlayerArt("Glyphs",1,3130);
@@ -89,39 +90,52 @@ namespace PhotonVR.Editor
             bars.Brightness=Glyph("Brightness",13,"亮度",88f);
             bars.More=Glyph("More",8,"更多",30.8f,false,29);
             // R15: Independent brightness popover below right side of TopBar so Sun stays stationary and never mis-triggers!
-            var strip = Child("LightSlider", bars.Header.transform, (560 - 208) * unit, -.136f, -.016f);
-            const float popW = .58f, popH = .136f;
+            var strip = Child("LightSlider", bars.Header.transform, (560 - 208) * unit, -.256f, -.016f);
+            const float popW = .58f, popH = .376f;
             var back = CreateCleanQuad("Plate", strip.transform, Vector3.zero, new Vector3(popW, popH, 1f),
-                CreateGlassPanelMaterial("Mat_LightPanel.mat", popW / popH, .22f, new Color(.045f, .054f, .072f, .86f), .006f, true, 3110));
+                CreateGlassPanelMaterial("Mat_LightPanel.mat", popW / popH, .09f, new Color(.045f, .054f, .072f, .86f), .006f, true, 3110));
             Object.DestroyImmediate(back.GetComponent<Collider>());
             back.AddComponent<BoxCollider>().size = new Vector3(1, 1, .016f);
             back.AddComponent<SpatialHudPlate>();
-            bars.BrightnessLabel = CreateWorldUiText(strip.transform, "BrightnessValue", new Vector3(-.088f, .034f, -.012f),
+            bars.BrightnessLabel = CreateWorldUiText(strip.transform, "BrightnessValue", new Vector3(-.088f, .154f, -.012f),
                 new Vector2(340f, 44f), "视频亮度 100%", 25, TextAnchor.MiddleLeft, FontStyle.Normal, TextPrimary);
             bars.BrightnessLabel.supportRichText = false;
             var resetMat = CreateGlassPanelMaterial("Mat_LightResetBtn.mat", .156f / .042f, .44f, Color.clear, 0f, false, 3120);
             bars.BrightnessReset = CreateGroupedTabButton(strip.transform, "Btn_BrightnessReset", "恢复默认",
-                new Vector3(.186f, .034f, -.010f), new Vector2(.156f, .042f), new Vector2(.164f, .052f),
+                new Vector3(.186f, .154f, -.010f), new Vector2(.156f, .042f), new Vector2(.164f, .052f),
                 resetMat, new Color(1, 1, 1, .11f), new Color(1, 1, 1, .28f), new Color(1, 1, 1, .22f), 22, FontStyle.Normal);
             bars.BrightnessReset.ConfigureTabBehavior(true, false);
             const float trackW = .512f, trackH = .010f;
-            var slider = CreateCleanQuad("BrightnessTrack", strip.transform, new Vector3(0f, -.026f, -.012f), new Vector3(trackW, trackH, 1f),
-                CreateGlassPanelMaterial("Mat_LightTrack.mat", trackW / trackH, .49f, new Color(1, 1, 1, .20f), 0, false, 3120));
-            Object.DestroyImmediate(slider.GetComponent<Collider>());
-            slider.AddComponent<BoxCollider>().size = new Vector3(1.06f, 5.8f, .018f);
-            // Subtle 100% reference tick mark at (1.00 - 0.15) / 1.35 = 0.62963 along track [-0.5 .. +0.5]
-            var tick100 = CreateCleanQuad("Tick100", slider.transform, new Vector3(0.85f / 1.35f - 0.5f, 0f, -.001f),
-                new Vector3(.0035f / trackW, .020f / trackH, 1f),
-                CreateGlassPanelMaterial("Mat_LightTick.mat", .0035f / .020f, .49f, new Color(1, 1, 1, .52f), 0, false, 3121));
-            Object.DestroyImmediate(tick100.GetComponent<Collider>());
-            var fill = CreateCleanQuad("Fill", slider.transform, new Vector3(0, 0, -.002f), Vector3.one,
-                CreateGlassPanelMaterial("Mat_LightFill.mat", trackW / trackH, .49f, new Color(.78f, .92f, 1f, .86f), 0, false, 3122));
-            Object.DestroyImmediate(fill.GetComponent<Collider>());
-            var knob = CreateCleanQuad("Knob", slider.transform, new Vector3(0, 0, -.004f), Vector3.one,
-                CreateGlassPanelMaterial("Mat_LightKnob.mat", 1, .49f, new Color(1, 1, 1, .98f), 0, false, 3124));
-            Object.DestroyImmediate(knob.GetComponent<Collider>());
-            bars.LightSlider = slider.AddComponent<SpatialSeekBar>();
-            bars.LightSlider.Configure(fill.transform, null, null, knob.transform);
+            var trackMat = CreateGlassPanelMaterial("Mat_LightTrack.mat", trackW / trackH, .49f, new Color(1, 1, 1, .20f), 0, false, 3120);
+            var tickMat = CreateGlassPanelMaterial("Mat_LightTick.mat", .0035f / .020f, .49f, new Color(1, 1, 1, .52f), 0, false, 3121);
+            var fillMat = CreateGlassPanelMaterial("Mat_LightFill.mat", trackW / trackH, .49f, new Color(.78f, .92f, 1f, .86f), 0, false, 3122);
+            var knobMat = CreateGlassPanelMaterial("Mat_LightKnob.mat", 1, .49f, new Color(1, 1, 1, .98f), 0, false, 3124);
+            SpatialSeekBar CreateTrack(string key, float y, float defaultFraction)
+            {
+                var track = CreateCleanQuad(key + "Track", strip.transform, new Vector3(0, y, -.012f), new Vector3(trackW, trackH, 1f), trackMat);
+                Object.DestroyImmediate(track.GetComponent<Collider>());
+                track.AddComponent<BoxCollider>().size = new Vector3(1.06f, 5.8f, .018f);
+                var tick = CreateCleanQuad(key == "Brightness" ? "Tick100" : "DefaultTick", track.transform,
+                    new Vector3(defaultFraction - .5f, 0, -.001f), new Vector3(.0035f / trackW, .020f / trackH, 1f), tickMat);
+                Object.DestroyImmediate(tick.GetComponent<Collider>());
+                var fill = CreateCleanQuad("Fill", track.transform, new Vector3(0, 0, -.002f), Vector3.one, fillMat);
+                Object.DestroyImmediate(fill.GetComponent<Collider>());
+                var knob = CreateCleanQuad("Knob", track.transform, new Vector3(0, 0, -.004f), Vector3.one, knobMat);
+                Object.DestroyImmediate(knob.GetComponent<Collider>());
+                var seek = track.AddComponent<SpatialSeekBar>();
+                seek.Configure(fill.transform, null, null, knob.transform);
+                return seek;
+            }
+            bars.LightSlider = CreateTrack("Brightness", .094f, .85f / 1.35f);
+            SpatialSeekBar LightRow(string key, string label, float y, float defaultFraction, out Text valueLabel)
+            {
+                valueLabel = CreateWorldUiText(strip.transform, key + "Value", new Vector3(-.088f, y, -.012f),
+                    new Vector2(340f, 44f), label, 25, TextAnchor.MiddleLeft, FontStyle.Normal, TextPrimary);
+                valueLabel.supportRichText = false;
+                return CreateTrack(key, y - .06f, defaultFraction);
+            }
+            bars.AmbientSlider = LightRow("Ambient", "环境光亮度 100%", .034f, 1f / 1.5f, out bars.AmbientLabel);
+            bars.DimmingSlider = LightRow("Dimming", "透视环境暗度 25%", -.086f, .25f / .85f, out bars.DimmingLabel);
             strip.SetActive(false);
             Text Label(string name,float x,float width,int size,TextAnchor align)
             {

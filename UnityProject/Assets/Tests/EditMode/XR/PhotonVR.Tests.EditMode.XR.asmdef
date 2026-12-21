@@ -1,0 +1,25 @@
+{
+  "name": "PhotonVR.Tests.EditMode.XR",
+  "rootNamespace": "PhotonVR.Tests.XR",
+  "references": [
+    "PhotonVR.Core",
+    "PhotonVR.Runtime",
+    "UnityEngine.TestRunner",
+    "UnityEditor.TestRunner"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": true,
+  "precompiledReferences": [
+    "nunit.framework.dll"
+  ],
+  "autoReferenced": false,
+  "defineConstraints": [
+    "UNITY_INCLUDE_TESTS"
+  ],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

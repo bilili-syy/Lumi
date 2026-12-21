@@ -18,6 +18,7 @@ namespace PhotonVR.Rendering
     /// - Supports Off / Soft / Standard modes + MR vs Theater automatic scatter calibration.
     /// - Disables glow renderer & clears history when Off; immediately samples current paused frame when re-enabled.
     /// </summary>
+    [DefaultExecutionOrder(60)] // Read the final quad transform after screen layout and composition updates.
     public sealed class AmbientLightSampler : MonoBehaviour
     {
         private static readonly int PropPrevTex = Shader.PropertyToID("_PrevTex");
@@ -37,6 +38,74 @@ namespace PhotonVR.Rendering
 
         private static readonly int PropGlobalAmbientTex = Shader.PropertyToID("_PhotonAmbientTex");
         private static readonly int PropGlobalAmbientStrength = Shader.PropertyToID("_PhotonAmbientStrength");
+
+        private static readonly int PropMr = Shader.PropertyToID("_PhotonIsMR");
+        private static readonly int PropDimming = Shader.PropertyToID("_Dimming");
+        private static readonly int PropIntensity = Shader.PropertyToID("_AmbientIntensity");
+        private static readonly int PropScreenMatrix = Shader.PropertyToID("_WorldToVideo");
+        private static readonly int PropScreenSize = Shader.PropertyToID("_ScreenSizeMeters");
+        private const string IntensityKey = "photonvr.ambient.intensity";
+        private const string DimmingKey = "photonvr.mr.dimming";
+        private float _intensity = 1f, _dimming = .25f;
+        [SerializeField] private Renderer washDome;
+        [SerializeField] private SpatialScreenController screen;
+        [SerializeField] private Camera mainCamera;
+        private Material _washMaterial;
+        private Mesh _washMesh;
+        private bool _lightLogPending;
+        private double _nextLightLog;
+        private string _lightSource;
+
+        public float AmbientIntensity
+        {
+            get => _intensity;
+            set
+            {
+                SetLightPreview(value, _dimming);
+                PlayerPrefs.SetFloat(IntensityKey, _intensity);
+            }
+        }
+
+        public float PassthroughDimming
+        {
+            get => _dimming;
+            set
+            {
+                SetLightPreview(_intensity, value);
+                PlayerPrefs.SetFloat(DimmingKey, _dimming);
+            }
+        }
+
+        internal void SetLightPreview(float intensity, float dimming)
+        {
+            _intensity = Mathf.Clamp(intensity, 0f, 1.5f);
+            _dimming = Mathf.Clamp(dimming, 0f, .85f);
+            ApplyModeAndEnvironment();
+        }
+
+        public void ConfigureWash(Renderer dome, SpatialScreenController controller, Camera camera)
+        {
+            washDome = dome;
+            screen = controller;
+            mainCamera = camera;
+        }
+
+        internal void RequestLightLog(string source)
+        {
+            _lightLogPending = true;
+            _lightSource = source;
+        }
+
+        private void ReportLighting()
+        {
+            double now = Time.unscaledTimeAsDouble;
+            if (now < _nextLightLog) return;
+            _nextLightLog = now + .35;
+            _lightLogPending = false;
+            bool wash = washDome != null && washDome.enabled && washDome.gameObject.activeInHierarchy;
+            bool glow = ambientGlowRenderer != null && ambientGlowRenderer.enabled && ambientGlowRenderer.gameObject.activeInHierarchy;
+            Debug.Log($"[PhotonLight] intensity={_intensity:F2} dimming={_dimming:F2} isMr={_isMrMode} washEnabled={wash} glowEnabled={glow} mode={glowMode} source={_lightSource}");
+        }
 
         [Header("P1 Edge-Band Parameters")]
         [SerializeField] private int edgeSamples = 64;
@@ -80,8 +149,7 @@ namespace PhotonVR.Rendering
         private float _rotationDeg = 0f;
         private float _flipY = 0f;
         private double _lastSampleRealtime = -1.0;
-        private double _lastGlassRealtime = -1.0;
-        /// <summary>R16: legacy coloured edge halo. Off to match Photon (alpha-only feather).</summary>
+        /// <summary>Controls edge bands independently from the low-frequency room and UI tint.</summary>
         public static bool EdgeHaloEnabled = true; // R18: Photon-style ambient light is back, on top of the alpha feather
         private AmbientGlowMode _lastNonOffMode = AmbientGlowMode.Standard;
 
@@ -134,6 +202,12 @@ namespace PhotonVR.Rendering
 
         public AmbientGlowMode CycleMode()
         {
+            if (_intensity <= 0f)
+            {
+                AmbientIntensity = 1f;
+                SetMode(AmbientGlowMode.Soft);
+                return glowMode;
+            }
             switch (glowMode)
             {
                 case AmbientGlowMode.Off: SetMode(AmbientGlowMode.Soft); break;
@@ -145,12 +219,12 @@ namespace PhotonVR.Rendering
 
         public string GetModeDisplayName()
         {
-            // R16: the old coloured spill is gone; this setting is now Photon's edge softness level.
+            if (_intensity <= 0f) return "流光:关";
             switch (glowMode)
             {
-                case AmbientGlowMode.Off: return "边缘:清晰";
-                case AmbientGlowMode.Soft: return "边缘:柔和";
-                default: return "边缘:自然";
+                case AmbientGlowMode.Off: return "流光:关";
+                case AmbientGlowMode.Soft: return "流光:柔和";
+                default: return "流光:标准";
             }
         }
 
@@ -192,8 +266,23 @@ namespace PhotonVR.Rendering
 
         private void Awake()
         {
-            // Share the renderer instance owned by SpatialScreenController during playback.
-            if (ambientGlowRenderer != null) ambientGlowMaterial = ambientGlowRenderer.material;
+            _intensity = Mathf.Clamp(PlayerPrefs.GetFloat(IntensityKey, 1f), 0f, 1.5f);
+            _dimming = Mathf.Clamp(PlayerPrefs.GetFloat(DimmingKey, .25f), 0f, .85f);
+            if (washDome != null)
+            {
+                _washMaterial = washDome.material;
+                if (mainCamera == null) mainCamera = Camera.main;
+                var dome = washDome.transform;
+                dome.SetParent(null, false);
+                dome.localScale = Vector3.one;
+                _washMesh = SpatialPanoramaDomeController.BuildSphere(false, inward: true);
+                _washMesh.name = "MrAmbientWashInterior";
+                _washMesh.bounds = new Bounds(Vector3.zero, Vector3.one * 200f);
+                washDome.GetComponent<MeshFilter>().sharedMesh = _washMesh;
+            }
+            // Screen.Awake owns the material instance. Never ask the renderer for a second clone.
+            if (screen != null && screen.AmbientGlowMaterial != null) ambientGlowMaterial = screen.AmbientGlowMaterial;
+            else if (ambientGlowRenderer != null) ambientGlowMaterial = ambientGlowRenderer.material;
             EnsureResources();
             ApplyModeAndEnvironment();
         }
@@ -242,40 +331,51 @@ namespace PhotonVR.Rendering
             _frozenForTransition = frozen;
         }
 
+        public static bool TryGetSampleDelta(double now, ref double lastSample, bool force, out float delta)
+        {
+            double elapsed = now - lastSample;
+            delta = 0f;
+            if (!force && lastSample >= 0 && elapsed < 0.05 - 1e-6) return false;
+            delta = force || lastSample < 0 ? .045f : Mathf.Clamp((float)elapsed, .004f, .25f);
+            lastSample = now;
+            return true;
+        }
+
         public void SampleFrame(Texture videoTexture, float unusedFrameDeltaTime = 0f, bool forceImmediate = false)
         {
-            if (videoTexture == null || _frozenForTransition)
+            if (videoTexture == null || _frozenForTransition || !AmbientEnabled || _intensity <= 0f)
             {
                 return;
             }
             EnsureResources();
             if (!_initialized) return;
 
-            // Real elapsed time between consecutive sampled video frames (fixes 30fps video in 90Hz XR under-accumulation!)
-            double now = Time.realtimeSinceStartupAsDouble;
-            float realDt;
-            if (forceImmediate || _historyCleared || _lastSampleRealtime < 0.0)
-            {
-                realDt = 0.045f; // Controlled initial step on resume/first frame
-            }
-            else
-            {
-                double rawDt = now - _lastSampleRealtime;
-                // Cap first step after pause recovery so glow eases smoothly without popping
-                realDt = Mathf.Clamp((float)rawDt, 0.004f, 0.085f);
-            }
-            _lastSampleRealtime = now;
-
-            // R16: no coloured edge halo any more. Only the 16x16 glass tint is refreshed, at most 10 Hz.
-            if (!forceImmediate && !_historyCleared && now - _lastGlassRealtime < 0.1) return;
-            _lastGlassRealtime = now;
-            float glassAlpha = forceImmediate ? 0.75f : (_historyCleared ? 0.45f : AmbientColorSmoother.ComputeAlpha(farSpeedK, 0.1f));
-            if (EdgeHaloEnabled)
-            {
-            // 1. Extract 4 directional edge bands (64x4, 4 inward taps spanning 1.2%-4.8% of short side)
+            if (!TryGetSampleDelta(Time.realtimeSinceStartupAsDouble, ref _lastSampleRealtime, forceImmediate, out float realDt)) return;
+            float glassAlpha = forceImmediate ? 0.75f : (_historyCleared ? 0.45f : AmbientColorSmoother.ComputeAlpha(FarResponse, realDt));
             _blurMaterial.SetFloat(PropAspectRatio, _videoAspect);
             _blurMaterial.SetFloat(PropRotationDeg, _rotationDeg);
             _blurMaterial.SetFloat(PropFlipY, _flipY);
+            if (EdgeHaloEnabled) SampleEdgeBands(videoTexture, forceImmediate, realDt);
+
+            // Rotate/flip only the source, before the display-space blur and EMA.
+            Graphics.Blit(videoTexture, _rtGlassTempA, _blurMaterial, 4);
+            _blurMaterial.SetFloat(PropTexelOffset, 1.5f);
+            Graphics.Blit(_rtGlassTempA, _rtGlassTempB, _blurMaterial, 0);
+            RenderTexture glassNext = _glassLatestIsA ? _rtGlassB : _rtGlassA;
+            _blurMaterial.SetTexture(PropPrevTex, SmoothedGlassAmbientTexture);
+            _blurMaterial.SetFloat(PropBlendAlpha, glassAlpha);
+            _blurMaterial.SetFloat(PropMaxPeak, 0.78f);
+            Graphics.Blit(_rtGlassTempB, glassNext, _blurMaterial, 1);
+            _glassLatestIsA = !_glassLatestIsA;
+            _historyCleared = false;
+            BindOutputs();
+        }
+
+        // At 15–20 Hz, three MR samples should replace most of a previous scene's color.
+        private float FarResponse => _isMrMode ? Mathf.Max(farSpeedK, 12f) : farSpeedK;
+
+        private void SampleEdgeBands(Texture videoTexture, bool forceImmediate, float realDt)
+        {
             Graphics.Blit(videoTexture, _rtEdgeRaw, _blurMaterial, 2);
 
             // 2. Near band silky 2-pass 1D smooth (melts sharp bright/dark edge hotspots into even perimeter glow)
@@ -291,8 +391,8 @@ namespace PhotonVR.Rendering
             Graphics.Blit(_rtEdgeFarTemp, _rtEdgeFarBlur, _blurMaterial, 3);
 
             // 4. Dual-speed temporal EMA smoothing
-            float nearAlpha = forceImmediate ? 0.85f : (_historyCleared ? 0.55f : AmbientColorSmoother.ComputeAlpha(nearSpeedK, realDt));
-            float farAlpha = forceImmediate ? 0.75f : (_historyCleared ? 0.45f : AmbientColorSmoother.ComputeAlpha(farSpeedK, realDt));
+            float nearAlpha = forceImmediate ? 0.85f : (_historyCleared ? 0.55f : AmbientColorSmoother.ComputeAlpha(_isMrMode ? Mathf.Max(nearSpeedK, 16f) : nearSpeedK, realDt));
+            float farAlpha = forceImmediate ? 0.75f : (_historyCleared ? 0.45f : AmbientColorSmoother.ComputeAlpha(FarResponse, realDt));
 
             RenderTexture nearPrev = SmoothedNearBandTexture;
             RenderTexture nearNext = _nearLatestIsA ? _rtNearB : _rtNearA;
@@ -309,23 +409,6 @@ namespace PhotonVR.Rendering
             _blurMaterial.SetFloat(PropMaxPeak, maxChannelPeak);
             Graphics.Blit(_rtEdgeFarBlur, farNext, _blurMaterial, 1);
             _farLatestIsA = !_farLatestIsA;
-
-            }
-
-            // 5. Separate 16x16 low-frequency texture strictly for SpatialGlass panels
-            Graphics.Blit(videoTexture, _rtGlassTempA);
-            _blurMaterial.SetFloat(PropTexelOffset, 1.5f);
-            Graphics.Blit(_rtGlassTempA, _rtGlassTempB, _blurMaterial, 0);
-            RenderTexture glassPrev = SmoothedGlassAmbientTexture;
-            RenderTexture glassNext = _glassLatestIsA ? _rtGlassB : _rtGlassA;
-            _blurMaterial.SetTexture(PropPrevTex, glassPrev);
-            _blurMaterial.SetFloat(PropBlendAlpha, glassAlpha);
-            _blurMaterial.SetFloat(PropMaxPeak, 0.78f);
-            Graphics.Blit(_rtGlassTempB, glassNext, _blurMaterial, 1);
-            _glassLatestIsA = !_glassLatestIsA;
-
-            _historyCleared = false;
-            BindOutputs();
         }
 
         public void ResetAmbient()
@@ -354,46 +437,73 @@ namespace PhotonVR.Rendering
             }
         }
 
+        public static Vector3 ResolveIntensities(SpatialEdgeProfile profile, AmbientGlowMode mode, float intensity)
+        {
+            float scale = mode == AmbientGlowMode.Off ? 0f : mode == AmbientGlowMode.Soft ? profile.SoftModeScale : 1f;
+            float strength = scale * Mathf.Clamp(intensity, 0f, 1.5f);
+            return new Vector3(profile.NearIntensity * strength, profile.FarIntensity * strength, strength);
+        }
+
+        private bool _panorama;
+        public void SetPanorama(bool active)
+        {
+            if (_panorama == active) return;
+            _panorama = active;
+            ApplyModeAndEnvironment();
+        }
+
         private void ApplyModeAndEnvironment()
         {
-            bool active = EdgeHaloEnabled && glowMode != AmbientGlowMode.Off;
-            if (ambientGlowRenderer != null)
-            {
-                ambientGlowRenderer.enabled = active;
-            }
-
+            SpatialEdgeProfile p = _activeEdgeProfile;
+            Vector3 light = ResolveIntensities(p, glowMode, _intensity);
+            if (ambientGlowRenderer != null) ambientGlowRenderer.enabled = !_panorama && EdgeHaloEnabled && light.z > 0f;
             if (ambientGlowMaterial != null)
             {
-                if (!active)
-                {
-                    ambientGlowMaterial.SetFloat(PropNearIntensity, 0f);
-                    ambientGlowMaterial.SetFloat(PropFarIntensity, 0f);
-                }
-                else
-                {
-                    // Unified calibrated profile: MR stays unchanged (0.72 / 0.36 / 0.020 / 0.058),
-                    // virtual dark scenes use restrained glow so dark backgrounds never bloom into a wide haze halo!
-                    SpatialEdgeProfile p = _activeEdgeProfile ?? SpatialEnvironmentCatalog.ResolveEdgeProfile(
-                        _isMrMode ? SpatialSceneId.PassthroughMR : SpatialEnvironmentCatalog.DefaultVirtualScene,
-                        DarkEdgeCalibrationOverride.AutoSceneDefault);
-                    // R18: Photon-like ambient light: a wider, softer spill of the picture's own edge colours
-                    // that starts underneath the feathered edge. Scene profiles only scale its strength.
-                    float modeScale = glowMode == AmbientGlowMode.Soft ? 0.7f : 1.0f;
-                    float sceneScale = Mathf.Clamp(p.NearIntensity / 0.45f, 0.7f, 1.1f);
-                    float nearInt = 0.34f * modeScale * sceneScale; // R19: user found R18 too strong
-                    float farInt = 0.16f * modeScale * sceneScale;
-                    float nearHw = 0.018f;
-                    float farHw = 0.050f;
-
-                    ambientGlowMaterial.SetFloat(PropNearIntensity, nearInt);
-                    ambientGlowMaterial.SetFloat(PropFarIntensity, farInt);
-                    ambientGlowMaterial.SetFloat(PropNearHalfWidth, nearHw);
-                    ambientGlowMaterial.SetFloat(PropFarHalfWidth, farHw);
-                }
+                ambientGlowMaterial.SetFloat(PropNearIntensity, light.x);
+                ambientGlowMaterial.SetFloat(PropFarIntensity, light.y);
+                float widthScale = _isMrMode ? .88f + .8f * light.z : 1f;
+                ambientGlowMaterial.SetFloat(PropNearHalfWidth, p.NearHalfWidth * widthScale);
+                ambientGlowMaterial.SetFloat(PropFarHalfWidth, p.FarHalfWidth * widthScale);
             }
+            Shader.SetGlobalFloat(PropMr, _isMrMode ? 1f : 0f);
+            Shader.SetGlobalFloat(PropGlobalAmbientStrength, light.z);
+            if (_washMaterial != null)
+            {
+                _washMaterial.SetFloat(PropDimming, _dimming);
+                _washMaterial.SetFloat(PropIntensity, light.z);
+                washDome.enabled = !_panorama && _isMrMode && (_dimming > 0f || light.z > 0f);
+                if (washDome.enabled) RefreshWashGeometry();
+            }
+            RequestLightLog("state");
+        }
 
-            // R16: glass panels keep their video-tinted frost regardless of the edge setting.
-            Shader.SetGlobalFloat(PropGlobalAmbientStrength, 0.7f);
+        private void OnEnable() => Application.onBeforeRender += LockWashCenter;
+        private void OnDisable() => Application.onBeforeRender -= LockWashCenter;
+
+        private void LockWashCenter()
+        {
+            if (mainCamera != null && washDome != null && washDome.enabled)
+                washDome.transform.position = mainCamera.transform.position;
+        }
+
+        private void LateUpdate()
+        {
+            if (_lightLogPending) ReportLighting();
+            RefreshWashGeometry();
+        }
+
+        private void RefreshWashGeometry()
+        {
+            LockWashCenter();
+            if (_washMaterial == null || washDome == null || !washDome.enabled || screen == null) return;
+            Transform quad = screen.ScreenQuadTransform;
+            if (quad == null) return;
+            screen.GetCurrentSizeMeters(out float w, out float h);
+            float arc = screen.CurrentCurvatureDegrees * Mathf.Deg2Rad;
+            float radius = arc > .001f ? w / arc : 0f;
+            float halfChord = radius > 0f ? radius * Mathf.Sin(arc * .5f) : w * .5f;
+            Shader.SetGlobalMatrix(PropScreenMatrix, quad.worldToLocalMatrix);
+            Shader.SetGlobalVector(PropScreenSize, new Vector4(halfChord, h * .5f, radius, 0f));
         }
 
         private static RenderTexture CreateRT(string name, int width, int height)
@@ -421,6 +531,9 @@ namespace PhotonVR.Rendering
 
         private void OnDestroy()
         {
+            if (_washMesh != null) Destroy(_washMesh);
+            if (_washMaterial != null) Destroy(_washMaterial);
+            Shader.SetGlobalFloat(PropGlobalAmbientStrength, 0f);
             ReleaseRT(ref _rtEdgeRaw);
             ReleaseRT(ref _rtEdgeNearBlur);
             ReleaseRT(ref _rtEdgeFarTemp);

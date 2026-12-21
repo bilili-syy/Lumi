@@ -41,7 +41,13 @@ namespace PhotonVR.XR
         public string PlatformName = "Editor";
         public string DeviceModel = "";
         public string GraphicsApi = "";
-        public float RefreshRateHz = 72f;
+        /// <summary>
+        /// Measured display refresh rate in Hz, or 0 when not yet measured / unreadable.
+        /// Never treat an unmeasured default as a real headset refresh rate.
+        /// </summary>
+        public float RefreshRateHz = 0f;
+        public bool HasMeasuredRefreshRate = false;
+        public bool RefreshRateControlSupported = false;
         public bool IsRealHeadset = false;
         public bool PassthroughSupported = false;
         public bool HandTrackingSupported = false;
@@ -53,6 +59,7 @@ namespace PhotonVR.XR
     {
         XRPlatformCapabilities Capabilities { get; }
         BoundaryVisibilityState CurrentBoundaryVisibility { get; }
+        DisplayRefreshRateController RefreshRateController { get; }
         void Initialize(Camera mainCamera, ARCameraManager arCameraManager);
         bool SetPassthroughEnabled(bool enabled);
         bool IsPassthroughActive { get; }
@@ -68,8 +75,10 @@ namespace PhotonVR.XR
     public sealed class EditorXRPlatformAdapter : IXRPlatformAdapter
     {
         private bool _passthroughActive;
+        private readonly DisplayRefreshRateController _refreshRateController;
         public XRPlatformCapabilities Capabilities { get; private set; }
         public BoundaryVisibilityState CurrentBoundaryVisibility { get { return BoundaryVisibilityState.Unsupported; } }
+        public DisplayRefreshRateController RefreshRateController { get { return _refreshRateController; } }
         public bool IsPassthroughActive { get { return _passthroughActive; } }
 
         public EditorXRPlatformAdapter()
@@ -79,13 +88,33 @@ namespace PhotonVR.XR
                 PlatformName = "UnityEditor_DesktopPreview",
                 DeviceModel = SystemInfo.deviceModel,
                 GraphicsApi = SystemInfo.graphicsDeviceType.ToString(),
-                RefreshRateHz = 72f,
+                RefreshRateHz = 0f,
+                HasMeasuredRefreshRate = false,
+                RefreshRateControlSupported = false,
                 IsRealHeadset = false,
                 PassthroughSupported = true, // Simulated room backdrop in Editor only
                 HandTrackingSupported = false,
                 FfrSupported = false,
                 BoundarySuppressionSupported = false
             };
+
+            _refreshRateController = new DisplayRefreshRateController(
+                new UnityXRDisplayReadOnlyDriver("EditorPreviewReadOnly", "editor_preview_unsupported"),
+                new DisplayRefreshRateOptions { DeviceProfileName = SystemInfo.deviceModel });
+            _refreshRateController.StateChanged += SyncCapabilitiesFromRefreshRate;
+        }
+
+        private void SyncCapabilitiesFromRefreshRate(RefreshRateSnapshot snapshot)
+        {
+            SyncCapabilities(Capabilities, snapshot);
+        }
+
+        internal static void SyncCapabilities(XRPlatformCapabilities capabilities, RefreshRateSnapshot snapshot)
+        {
+            if (capabilities == null || snapshot == null) return;
+            capabilities.HasMeasuredRefreshRate = snapshot.ActualHz.HasValue;
+            capabilities.RefreshRateHz = snapshot.ActualHz.HasValue ? snapshot.ActualHz.Value : 0f;
+            capabilities.RefreshRateControlSupported = snapshot.IsAvailableOnPlatform;
         }
 
         public void Initialize(Camera mainCamera, ARCameraManager arCameraManager)
@@ -111,7 +140,13 @@ namespace PhotonVR.XR
         }
 
         public float GetActualFoveatedRenderingLevel() { return 0f; }
-        public string GetDisplayDiagnostics() { return "EditorPreview ffr=0.00"; }
+        public string GetDisplayDiagnostics()
+        {
+            string hz = _refreshRateController != null
+                ? DisplayRefreshRateStatusFormatter.FormatActualRateLabel(_refreshRateController.ActualHz)
+                : "未知";
+            return "EditorPreview ffr=0.00 hz=" + hz;
+        }
 
         internal static void ConfigureSafeUrpCamera(Camera mainCamera)
         {
@@ -133,7 +168,9 @@ namespace PhotonVR.XR
     {
         private ARCameraManager _arCameraManager;
         private ARCameraBackground _arCameraBackground;
+        private readonly DisplayRefreshRateController _refreshRateController;
         public XRPlatformCapabilities Capabilities { get; private set; }
+        public DisplayRefreshRateController RefreshRateController { get { return _refreshRateController; } }
 
         public BoundaryVisibilityState CurrentBoundaryVisibility
         {
@@ -160,13 +197,26 @@ namespace PhotonVR.XR
                 PlatformName = "MetaQuest_OpenXR",
                 DeviceModel = SystemInfo.deviceModel,
                 GraphicsApi = SystemInfo.graphicsDeviceType.ToString(),
-                RefreshRateHz = 72f,
+                RefreshRateHz = 0f,
+                HasMeasuredRefreshRate = false,
+                RefreshRateControlSupported = false,
                 IsRealHeadset = Application.platform == RuntimePlatform.Android,
                 PassthroughSupported = true,
                 HandTrackingSupported = true,
                 FfrSupported = true,
                 BoundarySuppressionSupported = false
             };
+
+            IDisplayRefreshRateDriver driver = QuestRefreshRateBridge.Driver
+                ?? new UnityXRDisplayReadOnlyDriver("QuestReadOnlyFallback", "meta_refresh_rate_driver_not_registered");
+            _refreshRateController = new DisplayRefreshRateController(
+                driver,
+                new DisplayRefreshRateOptions
+                {
+                    DeviceProfileName = SystemInfo.deviceModel,
+                    VerifiedAuto90DeviceProfiles = new[] { "Quest 3", "Quest_3", "Meta Quest 3", "Oculus Quest 3", "eureka", "Quest 3S", "Meta Quest 3S", "Oculus Quest 3S", "panther" }
+                });
+            _refreshRateController.StateChanged += snapshot => EditorXRPlatformAdapter.SyncCapabilities(Capabilities, snapshot);
         }
 
         public void Initialize(Camera mainCamera, ARCameraManager arCameraManager)
@@ -255,8 +305,11 @@ namespace PhotonVR.XR
                     eyeW = pass.renderTargetDesc.width;
                     eyeH = pass.renderTargetDesc.height;
                 }
-                return string.Format("QuestOpenXR running=True ffr={0:F2} flags={1} eyeRT={2}x{3} passes={4}",
-                    d.foveatedRenderingLevel, d.foveatedRenderingFlags, eyeW, eyeH, passCount);
+                string hzText = _refreshRateController != null && _refreshRateController.ActualHz.HasValue
+                    ? _refreshRateController.ActualHz.Value.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)
+                    : "unknown";
+                return string.Format("QuestOpenXR running=True ffr={0:F2} flags={1} eyeRT={2}x{3} passes={4} hz={5}",
+                    d.foveatedRenderingLevel, d.foveatedRenderingFlags, eyeW, eyeH, passCount, hzText);
             }
             return "QuestOpenXR running=False";
         }
@@ -270,8 +323,10 @@ namespace PhotonVR.XR
     {
         private ARCameraManager _arCameraManager;
         private ARCameraBackground _arCameraBackground;
+        private readonly DisplayRefreshRateController _refreshRateController;
         public XRPlatformCapabilities Capabilities { get; private set; }
         public BoundaryVisibilityState CurrentBoundaryVisibility { get { return BoundaryVisibilityState.Unsupported; } }
+        public DisplayRefreshRateController RefreshRateController { get { return _refreshRateController; } }
         public bool IsPassthroughActive
         {
             get
@@ -288,13 +343,24 @@ namespace PhotonVR.XR
                 PlatformName = "PICO_OpenXR",
                 DeviceModel = SystemInfo.deviceModel,
                 GraphicsApi = SystemInfo.graphicsDeviceType.ToString(),
-                RefreshRateHz = 72f,
+                RefreshRateHz = 0f,
+                HasMeasuredRefreshRate = false,
+                RefreshRateControlSupported = false,
                 IsRealHeadset = Application.platform == RuntimePlatform.Android,
                 PassthroughSupported = true,
                 HandTrackingSupported = true,
                 FfrSupported = true,
                 BoundarySuppressionSupported = false
             };
+
+            _refreshRateController = new DisplayRefreshRateController(
+                PicoRefreshRateBridge.Driver ?? new UnityXRDisplayReadOnlyDriver("PicoOpenXR", "pico_refresh_feature_missing"),
+                new DisplayRefreshRateOptions
+                {
+                    DeviceProfileName = SystemInfo.deviceModel,
+                    VerifiedAuto90DeviceProfiles = new[] { "PICO 4 Ultra", "PICO4 Ultra", "PICO 4 Ultra Enterprise", "PICO PICO 4 Ultra", "PICO_4_Ultra", "A9210", "PICO A9210" }
+                });
+            _refreshRateController.StateChanged += snapshot => EditorXRPlatformAdapter.SyncCapabilities(Capabilities, snapshot);
         }
 
         public void Initialize(Camera mainCamera, ARCameraManager arCameraManager)
@@ -362,7 +428,10 @@ namespace PhotonVR.XR
             {
                 if (d.running)
                 {
-                    return string.Format("PicoOpenXR running=True ffr={0:F2}", d.foveatedRenderingLevel);
+                    string hzText = _refreshRateController != null && _refreshRateController.ActualHz.HasValue
+                        ? _refreshRateController.ActualHz.Value.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)
+                        : "unknown";
+                    return string.Format("PicoOpenXR running=True ffr={0:F2} hz={1}", d.foveatedRenderingLevel, hzText);
                 }
             }
             return "PicoOpenXR running=False";

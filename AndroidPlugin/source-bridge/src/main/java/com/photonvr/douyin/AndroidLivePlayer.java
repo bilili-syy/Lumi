@@ -29,6 +29,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Native Android HLS live-stream player for Unity (Vulkan & OpenGL ES compatible, zero third-party deps).
@@ -47,6 +48,7 @@ public final class AndroidLivePlayer {
     private static final long MIN_FRAME_INTERVAL_NS = 16_000_000L; // ~60fps for <=2K streams without cadence judder
     private static final long ULTRA_HD_FRAME_INTERVAL_NS = 33_000_000L; // ~30fps for >2K/4K to protect PBO bandwidth
     private static final long RELEASE_TIMEOUT_MS = 1500L;
+    private static final long SURFACE_SYNC_TIMEOUT_MS = 400L;
     private static final int SLOT_COUNT = 3;
 
     // State DirectByteBuffer (12 x int32, native little-endian) layout:
@@ -54,6 +56,8 @@ public final class AndroidLivePlayer {
     static final int FLAG_PLAYING = 2;
     static final int FLAG_ENDED = 4;
     static final int FLAG_HAS_ERROR = 8;
+    static final int FLAG_DIRECT_SURFACE_ACTIVE = 16;
+    static final int FLAG_DIRECT_FIRST_FRAME = 32;
 
     static final int STATE_FLAGS = 0;
     static final int STATE_FRAME_SEQ = 1;
@@ -67,6 +71,7 @@ public final class AndroidLivePlayer {
     static final int STATE_PINNED_WIDTH = 9;
     static final int STATE_PINNED_HEIGHT = 10;
     static final int STATE_PINNED_BYTES = 11;
+    static final int STATE_MILLI_FPS = 12;
 
     private static final ExecutorService TEARDOWN_EXECUTOR = createTeardownExecutor();
 
@@ -126,7 +131,7 @@ public final class AndroidLivePlayer {
     private final AtomicInteger frameSeq = new AtomicInteger(0);
 
     // Zero-alloc native state buffer (12 x int32, native little-endian) read directly by Unity.
-    private final ByteBuffer stateBuffer = ByteBuffer.allocateDirect(12 * 4).order(ByteOrder.nativeOrder());
+    private final ByteBuffer stateBuffer = ByteBuffer.allocateDirect(13 * 4).order(ByteOrder.nativeOrder());
 
     // Triple-buffered direct RGBA frame slots (guarded by slotLock; never held during GL readback or copy).
     private final ByteBuffer[] slotBuffers = new ByteBuffer[SLOT_COUNT];
@@ -155,12 +160,24 @@ public final class AndroidLivePlayer {
     private volatile int targetFrameWidth = 0;
     private volatile int targetFrameHeight = 0;
 
+    // Phase C direct Android Surface output state (external Surface is owned by OpenXR swapchain — NEVER release it!)
+    private volatile boolean directSurfaceActive = false;
+    private volatile boolean directFirstFrame = false;
+    private volatile int directSurfaceGen = 0;
+    private volatile int directBoundMediaGen = 0;
+    private final AtomicLong readbackFrameCount = new AtomicLong(0L);
+    private final AtomicInteger directBindCount = new AtomicInteger(0);
+    private final AtomicInteger directUnbindCount = new AtomicInteger(0);
+
     // GL-thread-only state
     private MediaPlayer mediaPlayer;
     private int activeMediaGen = 0;
     private boolean firstFrameLogged = false;
+    private boolean directFirstFrameLogged = false;
     private long lastReadbackNs = 0L;
     private boolean pendingFrameRender = false;
+    private Surface externalSurface;
+    private int externalSurfaceGen = 0;
 
     private EGLDisplay eglDisplay = EGL14.EGL_NO_DISPLAY;
     private EGLContext eglContext = EGL14.EGL_NO_CONTEXT;
@@ -215,6 +232,7 @@ public final class AndroidLivePlayer {
             videoHeight = 0;
             targetFrameWidth = 0;
             targetFrameHeight = 0;
+            directFirstFrame = false;
             clearReadyFrameLocked();
         }
 
@@ -317,6 +335,7 @@ public final class AndroidLivePlayer {
             videoHeight = 0;
             targetFrameWidth = 0;
             targetFrameHeight = 0;
+            directFirstFrame = false;
             clearReadyFrameLocked();
         }
 
@@ -346,6 +365,10 @@ public final class AndroidLivePlayer {
             videoHeight = 0;
             targetFrameWidth = 0;
             targetFrameHeight = 0;
+            directSurfaceActive = false;
+            directFirstFrame = false;
+            directSurfaceGen = 0;
+            directBoundMediaGen = 0;
             clearReadyFrameLocked();
         }
 
@@ -365,6 +388,10 @@ public final class AndroidLivePlayer {
                     try {
                         handlerToUse.removeCallbacks(deferredRenderRunnable);
                         pendingFrameRender = false;
+                        // Unbind external Surface without releasing it (owned by OpenXR swapchain).
+                        externalSurface = null;
+                        externalSurfaceGen = 0;
+                        directFirstFrameLogged = false;
                         releaseMediaPlayerOnGlThread();
                         releaseGlResourcesOnGlThread();
                     } finally {
@@ -407,13 +434,141 @@ public final class AndroidLivePlayer {
         });
     }
 
+    /**
+     * Binds an external OpenXR Composition Layer android.view.Surface to the active MediaPlayer
+     * on the MediaPlayer/GL thread, stopping SurfaceTexture FBO/glReadPixels readback while active.
+     * Ownership: the external Surface is owned by the OpenXR swapchain and is NEVER released here.
+     */
+    public boolean setExternalSurface(final Object surfaceObj, final int surfaceGen, final int expectedGeneration) {
+        if (released || surfaceObj == null || !(surfaceObj instanceof Surface) || surfaceGen <= 0) {
+            return false;
+        }
+        final Surface extSurface = (Surface) surfaceObj;
+        if (!extSurface.isValid()) {
+            return false;
+        }
+        if (expectedGeneration > 0 && expectedGeneration != generation.get()) {
+            return false;
+        }
+
+        final Handler h = ensureGlHandler();
+        if (h == null) {
+            return false;
+        }
+        if (isOnGlThread()) {
+            return bindExternalSurfaceOnGlThread(extSurface, surfaceGen, expectedGeneration);
+        }
+
+        final boolean[] ok = new boolean[1];
+        final CountDownLatch latch = new CountDownLatch(1);
+        boolean posted = h.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ok[0] = bindExternalSurfaceOnGlThread(extSurface, surfaceGen, expectedGeneration);
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        if (!posted) {
+            return false;
+        }
+        try {
+            if (!latch.await(SURFACE_SYNC_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                Diag.w("live-player", "setExternalSurface timed out surfGen=" + surfaceGen);
+                return false;
+            }
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        return ok[0];
+    }
+
+    /**
+     * Synchronously unbinds the external Android Surface from MediaPlayer on the MediaPlayer/GL thread
+     * BEFORE the OpenXR Composition Layer / swapchain is disabled or destroyed.
+     * Never calls release() on the external Surface.
+     */
+    public void clearExternalSurfaceSync(final int expectedSurfaceGen, final boolean restoreInternalSurface) {
+        final Handler h = getGlHandler();
+        if (h == null) {
+            synchronized (slotLock) {
+                if (expectedSurfaceGen <= 0 || directSurfaceGen == expectedSurfaceGen) {
+                    boolean had = directSurfaceActive;
+                    directSurfaceActive = false;
+                    directFirstFrame = false;
+                    directSurfaceGen = 0;
+                    directBoundMediaGen = 0;
+                    if (had) directUnbindCount.incrementAndGet();
+                    syncStateBufferLocked();
+                }
+            }
+            return;
+        }
+        if (isOnGlThread()) {
+            clearExternalSurfaceOnGlThread(expectedSurfaceGen, restoreInternalSurface);
+            return;
+        }
+
+        final CountDownLatch latch = new CountDownLatch(1);
+        boolean posted = h.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    clearExternalSurfaceOnGlThread(expectedSurfaceGen, restoreInternalSurface);
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        if (posted) {
+            try {
+                if (!latch.await(SURFACE_SYNC_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                    Diag.w("live-player", "clearExternalSurfaceSync timed out surfGen=" + expectedSurfaceGen);
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    public boolean isDirectSurfaceActive() {
+        return directSurfaceActive;
+    }
+
+    public boolean hasDirectFirstFrame() {
+        return directFirstFrame;
+    }
+
+    public int getDirectSurfaceGeneration() {
+        return directSurfaceGen;
+    }
+
+    public long getReadbackFrameCount() {
+        return readbackFrameCount.get();
+    }
+
+    public int getDirectBindCount() {
+        return directBindCount.get();
+    }
+
+    public int getDirectUnbindCount() {
+        return directUnbindCount.get();
+    }
+
+    public int getGeneration() {
+        return generation.get();
+    }
+
     public ByteBuffer getStateBuffer() {
         return stateBuffer;
     }
 
     public int acquireLatestFrameSlot(int lastSeenSeq) {
         synchronized (slotLock) {
-            if (released || readySlot < 0 || readyGen != generation.get() || readySeq <= lastSeenSeq) {
+            if (released || directSurfaceActive || readySlot < 0 || readyGen != generation.get() || readySeq <= lastSeenSeq) {
                 return -1;
             }
             ByteBuffer buf = slotBuffers[readySlot];
@@ -552,6 +707,12 @@ public final class AndroidLivePlayer {
         }
     }
 
+    private boolean isOnGlThread() {
+        synchronized (threadLock) {
+            return glThread != null && Thread.currentThread() == glThread;
+        }
+    }
+
     private void syncStateBufferLocked() {
         int flags = 0;
         if (prepared) flags |= FLAG_PREPARED;
@@ -559,6 +720,8 @@ public final class AndroidLivePlayer {
         if (ended) flags |= FLAG_ENDED;
         String err = errorMessage;
         if (err != null && !err.isEmpty()) flags |= FLAG_HAS_ERROR;
+        if (directSurfaceActive) flags |= FLAG_DIRECT_SURFACE_ACTIVE;
+        if (directFirstFrame) flags |= FLAG_DIRECT_FIRST_FRAME;
         stateBuffer.putInt(STATE_FLAGS * 4, flags);
         stateBuffer.putInt(STATE_FRAME_WIDTH * 4, readyFrameWidth > 0 ? readyFrameWidth : targetFrameWidth);
         stateBuffer.putInt(STATE_FRAME_HEIGHT * 4, readyFrameHeight > 0 ? readyFrameHeight : targetFrameHeight);
@@ -568,7 +731,55 @@ public final class AndroidLivePlayer {
         stateBuffer.putInt(STATE_SLOT_EPOCH * 4, slotBufferEpoch);
     }
 
+    private long fpsStartNs, fpsStartCount, outputFrames;
+
+    static int measuredMilliFps(long frames, long elapsedNs) {
+        if (elapsedNs <= 0 || frames <= 0) return 0;
+        double fps = frames * 1.0e9 / elapsedNs;
+        return fps <= 240 ? (int) Math.round(fps * 1000.0) : 0;
+    }
+
+    private void sampleFpsLocked(long count, long now) {
+        long elapsed = now - fpsStartNs;
+        if (fpsStartNs == 0 || count < fpsStartCount || elapsed > 4000000000L) {
+            stateBuffer.putInt(STATE_MILLI_FPS * 4, 0);
+        } else if (elapsed >= 2000000000L) {
+            stateBuffer.putInt(STATE_MILLI_FPS * 4, measuredMilliFps(count - fpsStartCount, elapsed));
+        } else return;
+        fpsStartNs = now;
+        fpsStartCount = count;
+    }
+
+    // Direct Surface bypasses SurfaceTexture. Poll the decoder counters on the player thread
+    // twice per four seconds, without a Unity JNI call, readback or extra video sink.
+    private final Runnable directFpsPoll = new Runnable() {
+        @Override public void run() {
+            int gen = activeMediaGen;
+            if (released || !directSurfaceActive || !directFirstFrame || gen != generation.get() || mediaPlayer == null) return;
+            long frames = -1;
+            try {
+                android.os.PersistableBundle stats = mediaPlayer.getMetrics();
+                if (stats != null) {
+                    frames = stats.getInt(MediaPlayer.MetricsConstants.FRAMES, -1)
+                            - stats.getInt(MediaPlayer.MetricsConstants.FRAMES_DROPPED, 0);
+                }
+            } catch (RuntimeException ignored) { /* vendor counters may be unavailable */ }
+            synchronized (slotLock) {
+                if (released || !directSurfaceActive || gen != generation.get()) return;
+                if (playing && frames >= 0) sampleFpsLocked(frames, SystemClock.elapsedRealtimeNanos());
+                else {
+                    fpsStartNs = 0;
+                    stateBuffer.putInt(STATE_MILLI_FPS * 4, 0);
+                }
+            }
+            Handler handler = getGlHandler();
+            if (handler != null) handler.postDelayed(this, 2000);
+        }
+    };
+
     private void clearReadyFrameLocked() {
+        fpsStartNs = fpsStartCount = outputFrames = 0;
+        stateBuffer.putInt(STATE_MILLI_FPS * 4, 0);
         readySlot = -1;
         readySeq = 0;
         readyGen = 0;
@@ -611,7 +822,7 @@ public final class AndroidLivePlayer {
      */
     int publishFrameSlot(int slot, int gen, int fw, int fh, int byteCount) {
         synchronized (slotLock) {
-            if (released || gen != generation.get()) {
+            if (released || directSurfaceActive || gen != generation.get()) {
                 return 0;
             }
             int seq = frameSeq.incrementAndGet();
@@ -627,6 +838,139 @@ public final class AndroidLivePlayer {
         }
     }
 
+    boolean bindExternalSurfaceOnGlThread(Surface extSurface, int surfaceGen, int expectedGeneration) {
+        if (released || extSurface == null || surfaceGen <= 0 || !extSurface.isValid()) {
+            return false;
+        }
+        int curGen = generation.get();
+        if (expectedGeneration > 0 && expectedGeneration != curGen) {
+            return false;
+        }
+
+        Handler h = getGlHandler();
+        if (h != null) h.removeCallbacks(deferredRenderRunnable);
+        pendingFrameRender = false;
+        pboHasPending = false;
+        pboPendingGen = 0;
+
+        if (mediaPlayer != null && activeMediaGen == curGen) {
+            try {
+                mediaPlayer.setSurface(extSurface);
+            } catch (Exception e) {
+                Diag.w("live-player", "directSurface setSurface failed gen=" + curGen + " " + safeMsg(e));
+                try {
+                    if (surface != null) mediaPlayer.setSurface(surface);
+                } catch (Exception ignored) {
+                }
+                return false;
+            }
+        }
+
+        externalSurface = extSurface;
+        externalSurfaceGen = surfaceGen;
+
+        // If the current generation already rendered frames (e.g. hot-swapping mid-stream or surface recreation),
+        // Android MediaPlayer does not re-emit MEDIA_INFO_VIDEO_RENDERING_START.
+        boolean alreadyRendered = mediaPlayer != null
+                && activeMediaGen == curGen
+                && prepared
+                && (firstFrameLogged || directFirstFrameLogged);
+        if (alreadyRendered) {
+            directFirstFrameLogged = true;
+        } else {
+            directFirstFrameLogged = false;
+        }
+
+        synchronized (slotLock) {
+            if (released || (expectedGeneration > 0 && expectedGeneration != generation.get())) {
+                if (mediaPlayer != null && surface != null) {
+                    try { mediaPlayer.setSurface(surface); } catch (Exception ignored) {}
+                }
+                externalSurface = null;
+                externalSurfaceGen = 0;
+                directFirstFrameLogged = false;
+                return false;
+            }
+            directSurfaceActive = true;
+            directFirstFrame = alreadyRendered;
+            directSurfaceGen = surfaceGen;
+            directBoundMediaGen = curGen;
+            directBindCount.incrementAndGet();
+            clearReadyFrameLocked();
+        }
+        Diag.i("live-player", "directSurface bound gen=" + curGen + " surfGen=" + surfaceGen
+                + " alreadyRendered=" + alreadyRendered);
+        return true;
+    }
+
+    void clearExternalSurfaceOnGlThread(int expectedSurfaceGen, boolean restoreInternalSurface) {
+        if (expectedSurfaceGen > 0 && externalSurfaceGen != 0 && externalSurfaceGen != expectedSurfaceGen) {
+            return;
+        }
+        boolean hadExternal = (externalSurface != null) || directSurfaceActive;
+        // Never release externalSurface; it is owned by the OpenXR swapchain.
+        externalSurface = null;
+        externalSurfaceGen = 0;
+        directFirstFrameLogged = false;
+        lastReadbackNs = 0L;
+        pboHasPending = false;
+        pboPendingGen = 0;
+
+        if (mediaPlayer != null) {
+            if (restoreInternalSurface && !released && ensureGlResourcesOnGlThread() && surface != null) {
+                try {
+                    mediaPlayer.setSurface(surface);
+                } catch (Exception e) {
+                    Diag.w("live-player", "restore internal surface failed: " + safeMsg(e));
+                }
+            } else {
+                try {
+                    mediaPlayer.setSurface(null);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        synchronized (slotLock) {
+            directSurfaceActive = false;
+            directFirstFrame = false;
+            directSurfaceGen = 0;
+            directBoundMediaGen = 0;
+            if (hadExternal) {
+                directUnbindCount.incrementAndGet();
+            }
+            syncStateBufferLocked();
+        }
+        if (hadExternal) {
+            Diag.i("live-player", "directSurface unbound surfGen=" + expectedSurfaceGen
+                    + " restoreInternal=" + restoreInternalSurface);
+        }
+    }
+
+    void onDirectRenderingStartOnGlThread(int gen) {
+        if (released || gen != generation.get()) {
+            return;
+        }
+        if (externalSurface == null || !directSurfaceActive) {
+            return;
+        }
+        directFirstFrameLogged = true;
+        synchronized (slotLock) {
+            if (released || gen != generation.get() || !directSurfaceActive) {
+                return;
+            }
+            directFirstFrame = true;
+            syncStateBufferLocked();
+        }
+        Handler metricsHandler = getGlHandler();
+        if (metricsHandler != null) {
+            metricsHandler.removeCallbacks(directFpsPoll);
+            metricsHandler.post(directFpsPoll);
+        }
+        Diag.i("live-player", "directFirstFrame gen=" + gen + " surfGen=" + externalSurfaceGen
+                + " video=" + videoWidth + "x" + videoHeight);
+    }
+
     private void prepareOnGlThread(final int gen, final String url) {
         if (released || gen != generation.get()) return;
 
@@ -634,16 +978,44 @@ public final class AndroidLivePlayer {
         if (h != null) h.removeCallbacks(deferredRenderRunnable);
         pendingFrameRender = false;
         firstFrameLogged = false;
+        directFirstFrameLogged = false;
         lastReadbackNs = 0L;
 
         releaseMediaPlayerOnGlThread();
 
-        if (!ensureGlResourcesOnGlThread()) {
-            handleRuntimeErrorOnGlThread(gen, "Failed to initialize EGL/GLES live surface");
-            return;
+        boolean useDirectSurface = externalSurface != null && externalSurface.isValid();
+        Surface targetSurface;
+        if (useDirectSurface) {
+            targetSurface = externalSurface;
+            synchronized (slotLock) {
+                if (released || gen != generation.get()) return;
+                directSurfaceActive = true;
+                directFirstFrame = false;
+                directBoundMediaGen = gen;
+                syncStateBufferLocked();
+            }
+        } else {
+            if (externalSurface != null || directSurfaceActive) {
+                externalSurface = null;
+                externalSurfaceGen = 0;
+                synchronized (slotLock) {
+                    if (!released) {
+                        directSurfaceActive = false;
+                        directFirstFrame = false;
+                        directSurfaceGen = 0;
+                        directBoundMediaGen = 0;
+                        syncStateBufferLocked();
+                    }
+                }
+            }
+            if (!ensureGlResourcesOnGlThread()) {
+                handleRuntimeErrorOnGlThread(gen, "Failed to initialize EGL/GLES live surface");
+                return;
+            }
+            targetSurface = surface;
         }
 
-        Diag.i("live-player", "prepare gen=" + gen + " host=" + Diag.host(url));
+        Diag.i("live-player", "prepare gen=" + gen + " direct=" + useDirectSurface + " host=" + Diag.host(url));
 
         MediaPlayer mp = new MediaPlayer();
         mediaPlayer = mp;
@@ -655,8 +1027,19 @@ public final class AndroidLivePlayer {
                     .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
                     .build();
             mp.setAudioAttributes(attrs);
-            mp.setSurface(surface);
+            mp.setSurface(targetSurface);
             mp.setVolume(volume, volume);
+
+            mp.setOnInfoListener(new MediaPlayer.OnInfoListener() {
+                @Override
+                public boolean onInfo(MediaPlayer player, int what, int extra) {
+                    if (released || gen != generation.get() || player != mediaPlayer) return false;
+                    if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                        onDirectRenderingStartOnGlThread(gen);
+                    }
+                    return false;
+                }
+            });
 
             mp.setOnVideoSizeChangedListener(new MediaPlayer.OnVideoSizeChangedListener() {
                 @Override
@@ -752,6 +1135,7 @@ public final class AndroidLivePlayer {
         if (mp != null) {
             try { mp.setOnPreparedListener(null); } catch (Exception ignored) {}
             try { mp.setOnVideoSizeChangedListener(null); } catch (Exception ignored) {}
+            try { mp.setOnInfoListener(null); } catch (Exception ignored) {}
             try { mp.setOnCompletionListener(null); } catch (Exception ignored) {}
             try { mp.setOnErrorListener(null); } catch (Exception ignored) {}
             try { mp.setSurface(null); } catch (Exception ignored) {}
@@ -780,7 +1164,7 @@ public final class AndroidLivePlayer {
             targetFrameHeight = dims[1];
             syncStateBufferLocked();
         }
-        if (dims[0] > 0 && dims[1] > 0) {
+        if (!directSurfaceActive && dims[0] > 0 && dims[1] > 0) {
             ensureFboOnGlThread(gen, dims[0], dims[1]);
         }
     }
@@ -907,10 +1291,15 @@ public final class AndroidLivePlayer {
             return;
         }
 
-        if (!prepared || activeMediaGen != generation.get() || mediaPlayer == null) {
+        if (directSurfaceActive || !prepared || activeMediaGen != generation.get() || mediaPlayer == null) {
             return;
         }
 
+        // Measure decoder output before the FBO/readback pacing limit.
+        synchronized (slotLock) {
+            if (activeMediaGen == generation.get() && !directSurfaceActive)
+                sampleFpsLocked(++outputFrames, SystemClock.elapsedRealtimeNanos());
+        }
         long frameIntervalNs = frameIntervalNsFor(
                 fboWidth > 0 ? fboWidth : targetFrameWidth,
                 fboHeight > 0 ? fboHeight : targetFrameHeight);
@@ -936,7 +1325,7 @@ public final class AndroidLivePlayer {
     }
 
     private void renderCurrentSurfaceTextureOnGlThread(boolean fromDeferred) {
-        if (released || !prepared || activeMediaGen != generation.get() || mediaPlayer == null || surfaceTexture == null) {
+        if (released || directSurfaceActive || !prepared || activeMediaGen != generation.get() || mediaPlayer == null || surfaceTexture == null) {
             return;
         }
 
@@ -1000,6 +1389,7 @@ public final class AndroidLivePlayer {
 
             GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[writeIdx]);
             GLES30.glReadPixels(0, 0, fw, fh, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, 0);
+            readbackFrameCount.incrementAndGet();
 
             if (pboHasPending && pboPendingGen == activeMediaGen) {
                 int pendingBytes = pboPendingWidth * pboPendingHeight * 4;
@@ -1048,6 +1438,7 @@ public final class AndroidLivePlayer {
         dst.clear();
         dst.limit(byteCount);
         GLES20.glReadPixels(0, 0, fw, fh, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, dst);
+        readbackFrameCount.incrementAndGet();
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
 
         lastReadbackNs = SystemClock.elapsedRealtimeNanos();

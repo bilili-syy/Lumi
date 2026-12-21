@@ -1,0 +1,19 @@
+{
+  "name": "PhotonVR.Rendering.LayerSettings",
+  "rootNamespace": "PhotonVR.Rendering.LayerSettings",
+  "references": [
+    "PhotonVR.Runtime",
+    "Unity.Collections",
+    "Unity.XR.CompositionLayers",
+    "Unity.XR.OpenXR"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": true,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

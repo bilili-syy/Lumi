@@ -186,6 +186,7 @@ namespace PhotonVR.UI
         }
         internal async Task<List<MediaItem>> LocalItems(CancellationToken ct)
         {
+            if (_hasImportedVideo) return (await _localSource.LoadPageAsync("", 12, ct)).Items;
             if (_session.ActiveSource == _localSource && !_localSelection) return _session.CopyQueueSnapshot();
             if (_channelSnapshots.TryGetValue("local",out var snap)) return new List<MediaItem>(snap.Items);
             return (await _localSource.LoadPageAsync("",12,ct)).Items;

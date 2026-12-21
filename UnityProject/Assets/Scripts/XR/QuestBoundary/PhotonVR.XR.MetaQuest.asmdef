@@ -20,6 +20,11 @@
       "name": "com.unity.xr.meta-openxr",
       "expression": "2.0.0",
       "define": "HAS_META_OPENXR_BOUNDARY"
+    },
+    {
+      "name": "com.unity.xr.meta-openxr",
+      "expression": "2.0.0",
+      "define": "HAS_META_OPENXR_DISPLAY_UTILITIES"
     }
   ],
   "noEngineReferences": false

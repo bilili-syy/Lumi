@@ -189,8 +189,10 @@ public class SurfaceTexture {
 package android.view;
 import android.graphics.SurfaceTexture;
 public class Surface {
+    private boolean released;
     public Surface(SurfaceTexture surfaceTexture) {}
-    public void release() {}
+    public boolean isValid() { return !released; }
+    public void release() { released = true; }
 }
 """,
     "android/media/AudioAttributes.java": """
@@ -205,13 +207,21 @@ public final class AudioAttributes {
     }
 }
 """,
+    "android/os/PersistableBundle.java": """
+package android.os;
+public class PersistableBundle { public int getInt(String key, int fallback) { return fallback; } }
+""",
     "android/media/MediaPlayer.java": """
 package android.media;
 import android.view.Surface;
 import java.io.IOException;
 public class MediaPlayer {
+    public static class MetricsConstants { public static final String FRAMES="frames", FRAMES_DROPPED="dropped"; }
+    public android.os.PersistableBundle getMetrics() { return null; }
+    public static final int MEDIA_INFO_VIDEO_RENDERING_START = 3;
     public interface OnPreparedListener { void onPrepared(MediaPlayer mp); }
     public interface OnVideoSizeChangedListener { void onVideoSizeChanged(MediaPlayer mp, int width, int height); }
+    public interface OnInfoListener { boolean onInfo(MediaPlayer mp, int what, int extra); }
     public interface OnCompletionListener { void onCompletion(MediaPlayer mp); }
     public interface OnErrorListener { boolean onError(MediaPlayer mp, int what, int extra); }
     public void setAudioAttributes(AudioAttributes attributes) {}
@@ -228,6 +238,7 @@ public class MediaPlayer {
     public int getVideoHeight() { return 0; }
     public void setOnPreparedListener(OnPreparedListener listener) {}
     public void setOnVideoSizeChangedListener(OnVideoSizeChangedListener listener) {}
+    public void setOnInfoListener(OnInfoListener listener) {}
     public void setOnCompletionListener(OnCompletionListener listener) {}
     public void setOnErrorListener(OnErrorListener listener) {}
 }
@@ -1514,6 +1525,39 @@ public class LiveStreamProxyTest {
                 check(bridgeSegResult.code == 200 && Arrays.equals(concat(chunkB1, chunkB2), bridgeSegResult.body),
                         "DouyinUnityBridge.setActiveStreamId(\"\") preserves active live room upstreams");
 
+                // Synthetic portrait sources, without a network dependency or a real device codec.
+                String uhd = "https://sample.invalid/aweme/v1/play/?file_id=uhd";
+                String hd = "https://sample.invalid/aweme/v1/play/?file_id=hd";
+                JSONObject hdAddr = new JSONObject().put("width", 1080).put("height", 1920)
+                        .put("url_list", new JSONArray().put(hd));
+                JSONObject uhdAddr = new JSONObject().put("width", 2160).put("height", 3840)
+                        .put("url_list", new JSONArray().put(uhd));
+                ink.pengfei.douyin.model.Aweme portrait = ink.pengfei.douyin.model.Aweme.from(
+                        new JSONObject().put("aweme_id", "42").put("video", new JSONObject()
+                                .put("play_addr", hdAddr).put("play_addr_h264", uhdAddr)));
+                String priorModel = android.os.Build.MODEL;
+                // Initialize the stub decoder cache before overriding only the 4K capability.
+                ink.pengfei.douyin.model.Aweme.hasHardwareHevcDecoder();
+                java.lang.reflect.Field codec = ink.pengfei.douyin.model.Aweme.class.getDeclaredField("cachedHw4kHevc");
+                codec.setAccessible(true);
+                Object priorCodec = codec.get(null);
+                codec.set(null, Boolean.TRUE);
+                for (String headset : new String[]{"Quest 3", "PICO 4 Ultra", "A9210", "PICO A9210",
+                        "Quest 3S", "Meta Quest 3S", "Oculus Quest 3S", "panther"}) {
+                    android.os.Build.MODEL = headset;
+                    check(uhd.equals(portrait.playCandidates("auto").get(0))
+                            && uhd.equals(portrait.playCandidates("4k").get(0))
+                            && hd.equals(portrait.playCandidates("1080p").get(0))
+                            && !portrait.playCandidates("1080p").contains(uhd), headset + " portrait quality selection");
+                }
+                ink.pengfei.douyin.model.Aweme.markAuto4kCongested();
+                check(hd.equals(portrait.playCandidates("auto").get(0)), "Auto 4K congestion fallback");
+                ink.pengfei.douyin.model.Aweme.resetAuto4kCap();
+                android.os.Build.MODEL = "Generic TV";
+                check(hd.equals(portrait.playCandidates("4k").get(0)), "TV portrait protection retained");
+                android.os.Build.MODEL = priorModel;
+                codec.set(null, priorCodec);
+
                 // 10. AndroidLivePlayer 3840 (2K/4K) clamp + adaptive pacing + stateBuffer + triple-buffer acquire/release contract
                 int[] dPortrait = AndroidLivePlayer.computeFrameDimensions(1080, 1920);
                 int[] dLandscape = AndroidLivePlayer.computeFrameDimensions(1920, 1080);
@@ -1557,7 +1601,10 @@ public class LiveStreamProxyTest {
                 AndroidLivePlayer lp = new AndroidLivePlayer();
                 lp.setVolume(0.5f);
                 ByteBuffer sb = lp.getStateBuffer();
-                check(sb != null && sb.isDirect() && sb.capacity() == 48 && sb.order() == ByteOrder.nativeOrder()
+                check(AndroidLivePlayer.measuredMilliFps(120, 2002000000L) == 59940
+                        && AndroidLivePlayer.measuredMilliFps(60, 2000000000L) == 30000
+                        && AndroidLivePlayer.measuredMilliFps(10, 0) == 0, "live output cadence");
+                check(sb != null && sb.isDirect() && sb.capacity() == 52 && sb.order() == ByteOrder.nativeOrder()
                         && !lp.isPrepared() && !lp.isPlaying() && !lp.isEnded()
                         && lp.getErrorMessage().isEmpty() && lp.getFrameSeq() == 0
                         && lp.copyLatestFrameRgba() == null
@@ -1623,7 +1670,66 @@ public class LiveStreamProxyTest {
                 lp.stop();
                 check(sb.getInt(AndroidLivePlayer.STATE_FRAME_SEQ * 4) == 0 && lp.acquireLatestFrameSlot(0) == -1,
                         "stop clears ready frame in stateBuffer");
+
+                // 10c. Phase C AndroidLivePlayer direct Android Surface bind/unbind/generation/ownership/readback-stop contract
+                int genDirect = sb.getInt(AndroidLivePlayer.STATE_GENERATION * 4);
+                android.view.Surface invalidSurf = new android.view.Surface(null);
+                invalidSurf.release();
+                android.view.Surface extSurf1 = new android.view.Surface(null);
+                android.view.Surface extSurf2 = new android.view.Surface(null);
+                check(!lp.bindExternalSurfaceOnGlThread(null, 1, genDirect)
+                        && !lp.bindExternalSurfaceOnGlThread(invalidSurf, 1, genDirect)
+                        && !lp.bindExternalSurfaceOnGlThread(extSurf1, 0, genDirect)
+                        && !lp.bindExternalSurfaceOnGlThread(extSurf1, 1, genDirect + 99)
+                        && !lp.isDirectSurfaceActive(),
+                        "direct surface bind rejects null, invalid, non-positive surfaceGen, and stale generation");
+                check(lp.bindExternalSurfaceOnGlThread(extSurf1, 10, genDirect)
+                        && lp.isDirectSurfaceActive()
+                        && !lp.hasDirectFirstFrame()
+                        && lp.getDirectSurfaceGeneration() == 10
+                        && lp.getDirectBindCount() == 1
+                        && (sb.getInt(AndroidLivePlayer.STATE_FLAGS * 4) & AndroidLivePlayer.FLAG_DIRECT_SURFACE_ACTIVE) != 0
+                        && (sb.getInt(AndroidLivePlayer.STATE_FLAGS * 4) & AndroidLivePlayer.FLAG_DIRECT_FIRST_FRAME) == 0,
+                        "direct surface bind updates flags, surfaceGen, and bind count");
+                int blockedSlot = lp.acquireWriteSlot(16);
+                check(lp.publishFrameSlot(blockedSlot, genDirect, 2, 2, 16) == 0
+                        && lp.acquireLatestFrameSlot(0) == -1
+                        && lp.getReadbackFrameCount() == 0,
+                        "readback publish and slot acquire are stopped while direct surface is active");
+                lp.onDirectRenderingStartOnGlThread(genDirect - 1);
+                check(!lp.hasDirectFirstFrame()
+                        && (sb.getInt(AndroidLivePlayer.STATE_FLAGS * 4) & AndroidLivePlayer.FLAG_DIRECT_FIRST_FRAME) == 0,
+                        "stale generation rendering-start callback is ignored");
+                lp.onDirectRenderingStartOnGlThread(genDirect);
+                check(lp.hasDirectFirstFrame()
+                        && (sb.getInt(AndroidLivePlayer.STATE_FLAGS * 4) & AndroidLivePlayer.FLAG_DIRECT_FIRST_FRAME) != 0,
+                        "matching generation rendering-start sets FLAG_DIRECT_FIRST_FRAME");
+                // Surface recreation to surfGen=11; stale unbind(10) must not clear surfGen=11
+                check(lp.bindExternalSurfaceOnGlThread(extSurf2, 11, genDirect)
+                        && lp.getDirectSurfaceGeneration() == 11
+                        && lp.getDirectBindCount() == 2,
+                        "surface recreation rebinds to new surfaceGen cleanly");
+                lp.clearExternalSurfaceOnGlThread(10, true);
+                check(lp.isDirectSurfaceActive() && lp.getDirectSurfaceGeneration() == 11,
+                        "stale clearExternalSurfaceOnGlThread(oldSurfGen) does not unbind newer surface");
+                lp.clearExternalSurfaceOnGlThread(11, true);
+                check(!lp.isDirectSurfaceActive()
+                        && !lp.hasDirectFirstFrame()
+                        && lp.getDirectSurfaceGeneration() == 0
+                        && lp.getDirectUnbindCount() == 1
+                        && (sb.getInt(AndroidLivePlayer.STATE_FLAGS * 4) & AndroidLivePlayer.FLAG_DIRECT_SURFACE_ACTIVE) == 0
+                        && extSurf1.isValid() && extSurf2.isValid(),
+                        "clearExternalSurfaceOnGlThread unbinds cleanly and NEVER releases OpenXR-owned surfaces");
+                // Fallback readback publish resumes after unbind
+                int resumedSeq = lp.publishFrameSlot(blockedSlot, genDirect, 2, 2, 16);
+                check(resumedSeq > 0 && lp.acquireLatestFrameSlot(0) == blockedSlot,
+                        "fallback readback publish resumes after direct surface unbind");
+                lp.releaseFrameSlot(blockedSlot);
+                // Binding again then calling release() must still never release external Surface
+                check(lp.bindExternalSurfaceOnGlThread(extSurf2, 12, genDirect), "rebind before release succeeds");
                 lp.release();
+                check(!lp.isDirectSurfaceActive() && extSurf1.isValid() && extSurf2.isValid(),
+                        "AndroidLivePlayer.release clears direct state without releasing OpenXR-owned surfaces");
 
                 // 11. Direct live room-ID extraction for live search
                 check("80017709309".equals(DouyinLiveBridge.extractDirectLiveWebRid("80017709309"))
@@ -1778,13 +1884,10 @@ def main() -> int:
             import os
             cp = os.pathsep.join((str(bridge_out), str(stub_out)))
             fixture = ROOT / 'docs' / 'qa' / 'StreamPrefixTest.java'
-            if fixture.exists():
-                subprocess.run(['javac', '--release', '11', '-encoding', 'UTF-8', '-cp', cp,
-                                '-d', str(bridge_out), str(fixture)], check=True)
-                subprocess.run(['java', '-cp', cp, 'com.photonvr.douyin.StreamPrefixTest'],
-                               check=True, timeout=25)
-            else:
-                print('[SKIP] docs/qa/StreamPrefixTest.java not present; skipping VOD StreamPrefixTest')
+            subprocess.run(['javac', '--release', '11', '-encoding', 'UTF-8', '-cp', cp,
+                            '-d', str(bridge_out), str(fixture)], check=True)
+            subprocess.run(['java', '-cp', cp, 'com.photonvr.douyin.StreamPrefixTest'],
+                           check=True, timeout=25)
 
             live_fixture = tmp_path / 'live_test' / 'com' / 'photonvr' / 'douyin' / 'LiveStreamProxyTest.java'
             live_fixture.parent.mkdir(parents=True, exist_ok=True)

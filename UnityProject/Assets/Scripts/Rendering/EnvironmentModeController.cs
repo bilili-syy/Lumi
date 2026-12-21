@@ -132,6 +132,7 @@ namespace PhotonVR.Rendering
 
         public SpatialSceneId SelectUserScene(SpatialSceneId requested, bool persist = true)
         {
+            if (PanoramaActive) return CurrentScene;
             EnsureState();
             if (SpatialEnvironmentState.IsVirtual(requested) && !HasValidSceneRoot(requested))
             {
@@ -160,6 +161,7 @@ namespace PhotonVR.Rendering
 
         public EnvironmentMode ToggleMode()
         {
+            if (PanoramaActive) return CurrentMode;
             EnsureState();
             SpatialSceneId prev = _state.ActiveScene;
             SpatialSceneId next = _state.TogglePassthroughAndLastVirtual();
@@ -170,6 +172,7 @@ namespace PhotonVR.Rendering
 
         public SpatialSceneId EnterManualImmersiveScene()
         {
+            if (PanoramaActive) return CurrentScene;
             EnsureState();
             SpatialSceneId prev = _state.ActiveScene;
             SpatialSceneId next = _state.EnterManualImmersive();
@@ -179,6 +182,7 @@ namespace PhotonVR.Rendering
 
         public SpatialSceneId ExitManualImmersiveScene()
         {
+            if (PanoramaActive) return CurrentScene;
             EnsureState();
             SpatialSceneId prev = _state.ActiveScene;
             SpatialSceneId next = _state.ExitManualImmersive();
@@ -188,6 +192,7 @@ namespace PhotonVR.Rendering
 
         public SpatialSceneId SetTemporaryPassthroughPeek(bool enablePeek)
         {
+            if (PanoramaActive) return CurrentScene;
             EnsureState();
             SpatialSceneId prev = _state.ActiveScene;
             SpatialSceneId next = _state.SetTemporaryPassthroughPeek(enablePeek);
@@ -226,13 +231,46 @@ namespace PhotonVR.Rendering
             return SpatialEnvironmentCatalog.ResolveEdgeProfile(CurrentScene, _darkEdgeOverride);
         }
 
+        public bool PanoramaActive { get; private set; }
+        public bool PanoramaRearMr { get; private set; }
+
+        // A presentation override only. Do not mutate the scene, dock, or persisted preference.
+        public void SetPanorama(VideoProjectionMode mode, bool rearMr)
+        {
+            bool active = mode == VideoProjectionMode.Equirect180 || mode == VideoProjectionMode.Equirect360;
+            bool passthrough = mode == VideoProjectionMode.Equirect180 && rearMr && CurrentScene == SpatialSceneId.PassthroughMR;
+            if (active == PanoramaActive && passthrough == PanoramaRearMr) return;
+            PanoramaActive = active;
+            PanoramaRearMr = false;
+            if (!active) { ApplySceneImmediate(CurrentScene, "panorama_exit"); return; }
+            StopCrossFade();
+            DeactivateAllVirtualRoots();
+            Shader.SetGlobalFloat(PropGlassBackdropAvailable, 0f);
+            if (passthrough && _adapter != null && _adapter.Capabilities.PassthroughSupported &&
+                (_adapter.IsPassthroughActive || _adapter.SetPassthroughEnabled(true)))
+            {
+                PanoramaRearMr = true;
+                ScheduleBoundarySuppressionForMr();
+            }
+            else if (CurrentScene == SpatialSceneId.PassthroughMR || (_adapter != null && _adapter.IsPassthroughActive))
+            {
+                RestoreBoundaryNow("panorama_black");
+                if (_adapter != null) _adapter.SetPassthroughEnabled(false);
+            }
+            if (mainCamera != null)
+            {
+                mainCamera.clearFlags = CameraClearFlags.SolidColor;
+                mainCamera.backgroundColor = !PanoramaRearMr ? Color.black : _adapter.Capabilities.IsRealHeadset ? Color.clear : editorSimulatedMrClearColor;
+            }
+        }
+
         public void OnAppLifecycleChanged(bool active)
         {
             if (!active)
             {
                 RestoreBoundaryNow("app_pause_or_blur");
             }
-            else if (CurrentScene == SpatialSceneId.PassthroughMR && _adapter != null && _adapter.IsPassthroughActive)
+            else if ((!PanoramaActive || PanoramaRearMr) && CurrentScene == SpatialSceneId.PassthroughMR && _adapter != null && _adapter.IsPassthroughActive)
             {
                 ScheduleBoundarySuppressionForMr();
             }

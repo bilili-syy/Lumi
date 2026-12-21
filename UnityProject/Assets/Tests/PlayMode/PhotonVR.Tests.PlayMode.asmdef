@@ -1,6 +1,6 @@
 {
   "name": "PhotonVR.Tests.PlayMode",
-  "references": ["PhotonVR.Core", "PhotonVR.Runtime"],
+  "references": ["PhotonVR.Core", "PhotonVR.Runtime", "Unity.RenderPipelines.Universal.Runtime", "Unity.XR.CompositionLayers"],
   "optionalUnityReferences": ["TestAssemblies"],
   "defineConstraints": ["UNITY_INCLUDE_TESTS"],
   "autoReferenced": false

@@ -17,7 +17,7 @@ namespace PhotonVR.UI
     ///     1. Backdrop: Frosted (0) / Tint (1) / Solid Dark (2)
     ///     2. Text Renderer: TMP SDF vs Legacy UI.Text
     ///     3. Text Scale: 1.0x / +15% / +25%
-    ///     4. Eye Resolution Scale: 1.0x / 1.1x / 1.2x (single entry via XRSettings.eyeTextureResolutionScale)
+    ///     4. Eye Resolution Scale: 1.0x / 1.15x / 1.25x (single entry via XRSettings.eyeTextureResolutionScale)
     ///     5. OpenXR Quad Composition Layer prototype (side-by-side eye-buffer vs native compositor quad)
     /// - Displays live eyeRT, FOV, center PPD, and projected eye pixels per text size.
     /// </summary>
@@ -42,6 +42,9 @@ namespace PhotonVR.UI
         private Action<int> _setBackdropMode;
         private Action _onClose;
         private Func<string> _getXrDiag;
+        private Func<string> _getRefreshDiag;
+        private Func<string> _getVideoCompDiag;
+        private Func<string> _getLiveDirectDiag;
 
         private Texture2D _chartTexture;
         private Material _eyeChartMat;
@@ -56,7 +59,7 @@ namespace PhotonVR.UI
         private bool _bound;
 
         private static readonly float[] TextScaleOptions = { 1.0f, 1.15f, 1.25f };
-        private static readonly float[] EyeScaleOptions = { 1.0f, 1.1f, 1.2f };
+        private static readonly float[] EyeScaleOptions = { 1.0f, 1.15f, 1.25f };
 
         public bool CompositionLayerActive => _compLayerEnabled && isActiveAndEnabled;
 
@@ -95,13 +98,19 @@ namespace PhotonVR.UI
             Func<int> getBackdropMode,
             Action<int> setBackdropMode,
             Action onClose,
-            Func<string> getXrDiag)
+            Func<string> getXrDiag,
+            Func<string> getRefreshDiag = null,
+            Func<string> getVideoCompDiag = null,
+            Func<string> getLiveDirectDiag = null)
         {
             _owner = owner;
             _getBackdropMode = getBackdropMode;
             _setBackdropMode = setBackdropMode;
             _onClose = onClose;
             _getXrDiag = getXrDiag;
+            _getRefreshDiag = getRefreshDiag;
+            _getVideoCompDiag = getVideoCompDiag;
+            _getLiveDirectDiag = getLiveDirectDiag;
 
             if (_bound) return;
             _bound = true;
@@ -192,7 +201,7 @@ namespace PhotonVR.UI
         private void CycleEyeScale()
         {
             _eyeScaleIndex = (_eyeScaleIndex + 1) % EyeScaleOptions.Length;
-            ApplyEyeScale(EyeScaleOptions[_eyeScaleIndex]);
+            _owner?.SelectEyeResolution((EyeResolution)_eyeScaleIndex);
             RefreshButtons();
             RefreshMetrics(logToConsole: true);
         }
@@ -212,25 +221,23 @@ namespace PhotonVR.UI
             _textScaleIndex = 0;
             SpatialCrispText.GlobalScaleMultiplier = 1.0f;
             _eyeScaleIndex = 0;
-            ApplyEyeScale(1.0f);
+            _owner?.SelectEyeResolution(EyeResolution.Standard);
             _compLayerEnabled = false;
             ApplyCompositionLayerState();
             RefreshButtons();
             RefreshMetrics(logToConsole: true);
         }
 
-        private static void ApplyEyeScale(float scale)
+        internal static bool HasEyeProjection(Camera cam)
         {
-            if (XRSettings.isDeviceActive)
-            {
-                XRSettings.eyeTextureResolutionScale = scale;
-            }
-            if (GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset urp)
-            {
-                // Keep URP renderScale pinned at 1.0 in XR to prevent double-scaling; allow preview in Editor.
-                urp.renderScale = XRSettings.isDeviceActive ? 1.0f : scale;
-            }
+            if (!XRSettings.isDeviceActive || XRSettings.eyeTextureWidth <= 0 || XRSettings.eyeTextureHeight <= 0 ||
+                cam == null || !cam.stereoEnabled) return false;
+            Matrix4x4 p = cam.GetStereoProjectionMatrix(Camera.StereoscopicEye.Left);
+            return p.m00 > 0f && p.m11 > 0f && p.m32 != 0f;
         }
+
+        public static float ProjectionFov(float focal, float offset) => Mathf.Rad2Deg *
+            (Mathf.Atan((1f + offset) / focal) + Mathf.Atan((1f - offset) / focal));
 
         private void ApplyCompositionLayerState()
         {
@@ -272,16 +279,18 @@ namespace PhotonVR.UI
             if (btnBackdrop != null) { btnBackdrop.SetLabel(backdropName); btnBackdrop.IsActive = backdrop != 0; }
             if (btnTextMode != null) { btnTextMode.SetLabel(SpatialCrispText.UseSdf ? "文字: TMP SDF" : "文字: 旧版位图"); btnTextMode.IsActive = SpatialCrispText.UseSdf; }
             if (btnTextScale != null) { btnTextScale.SetLabel($"字号: {TextScaleOptions[_textScaleIndex]:0.##}×"); btnTextScale.IsActive = _textScaleIndex != 0; }
-            if (btnEyeScale != null) { btnEyeScale.SetLabel($"每眼倍率: {EyeScaleOptions[_eyeScaleIndex]:0.0}×"); btnEyeScale.IsActive = _eyeScaleIndex != 0; }
+            if (_owner != null) _eyeScaleIndex = (int)_owner.EyePreference;
+            if (btnEyeScale != null) { btnEyeScale.SetLabel($"每眼倍率: {EyeScaleOptions[_eyeScaleIndex]:0.0#}×"); btnEyeScale.IsActive = _eyeScaleIndex != 0; }
             if (btnCompLayer != null) { btnCompLayer.SetLabel(_compLayerEnabled ? "合成层: OpenXR Quad" : "合成层: 关闭(EyeBuf)"); btnCompLayer.IsActive = _compLayerEnabled; }
         }
 
         public string BuildMetricsReport()
         {
-            bool xr = XRSettings.isDeviceActive;
-            int eyeW = xr && XRSettings.eyeTextureWidth > 0 ? XRSettings.eyeTextureWidth : Screen.width;
-            int eyeH = xr && XRSettings.eyeTextureHeight > 0 ? XRSettings.eyeTextureHeight : Screen.height;
-            float eyeScale = xr ? XRSettings.eyeTextureResolutionScale : 1.0f;
+            Camera cam = Camera.main;
+            if (!HasEyeProjection(cam))
+                return AppendPlaybackDiagnostics("EyeRT / FOV / PPD：等待 XR 眼缓冲与投影矩阵  diagQuad=" + (_compLayerEnabled ? "ON" : "OFF"));
+            int eyeW = XRSettings.eyeTextureWidth, eyeH = XRSettings.eyeTextureHeight;
+            float eyeScale = XRSettings.eyeTextureResolutionScale;
             float urpScale = 1.0f;
             int msaa = 1;
             if (GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset urp)
@@ -289,8 +298,9 @@ namespace PhotonVR.UI
                 urpScale = urp.renderScale;
                 msaa = urp.msaaSampleCount;
             }
-            Camera cam = Camera.main;
-            float vFov = cam != null ? cam.fieldOfView : 90f;
+            Matrix4x4 projection = cam.GetStereoProjectionMatrix(Camera.StereoscopicEye.Left);
+            float hFov = ProjectionFov(projection.m00, projection.m02);
+            float vFov = ProjectionFov(projection.m11, projection.m12);
             float dist = 2.5f;
             float uiScale = 1.22f;
             if (_owner != null && cam != null && _owner.transform != null)
@@ -303,8 +313,9 @@ namespace PhotonVR.UI
                 }
             }
 
-            float effectiveH = eyeH * urpScale;
-            float centerPpd = effectiveH / Mathf.Max(1f, 2f * Mathf.Tan(vFov * 0.5f * Mathf.Deg2Rad) * Mathf.Rad2Deg);
+            // Derivative at the optical axis in rendered pixels/degree. The runtime size already includes eye scale.
+            float centerPpd = .5f * eyeH * projection.m11 * Mathf.Deg2Rad;
+            float horizontalPpd = .5f * eyeW * projection.m00 * Mathf.Deg2Rad;
 
             float ProjectedPx(float fontPt)
             {
@@ -317,10 +328,27 @@ namespace PhotonVR.UI
             int backdrop = _getBackdropMode != null ? _getBackdropMode() : 0;
             string bgName = backdrop == 0 ? "Frosted" : backdrop == 1 ? "Tint" : "SolidDark";
             string xrInfo = _getXrDiag != null ? _getXrDiag() : "none";
-            return
-                $"EyeRT={eyeW}×{eyeH}  eyeScale={eyeScale:F2}  urpScale={urpScale:F2}  MSAA={msaa}x  vFOV={vFov:F1}°  PPD≈{centerPpd:F1}  dist={dist:F2}m\n" +
+            string report =
+                $"EyeRT={eyeW}×{eyeH}  eyeScale={eyeScale:F2}  urpScale={urpScale:F2}  MSAA={msaa}x  hFOV={hFov:F1}° vFOV={vFov:F1}°  中心PPD(L)={horizontalPpd:F1}×{centerPpd:F1}  dist={dist:F2}m\n" +
                 $"Projected(Queue): 27pt={ProjectedPx(27):F1}px  30pt={ProjectedPx(30):F1}px  33pt={ProjectedPx(33):F1}px  36pt={ProjectedPx(36):F1}px\n" +
-                $"Mode: bg={bgName}  text={(SpatialCrispText.UseSdf ? "TMP-SDF" : "Legacy")}({SpatialFontUtility.ResolvedTmpFontName})  scale={SpatialCrispText.GlobalScaleMultiplier:0.##}×  quadLayer={(_compLayerEnabled ? "ON" : "OFF")}  [{xrInfo}]";
+                $"Mode: bg={bgName}  text={(SpatialCrispText.UseSdf ? "TMP-SDF" : "Legacy")}({SpatialFontUtility.ResolvedTmpFontName})  scale={SpatialCrispText.GlobalScaleMultiplier:0.##}×  diagQuad={(_compLayerEnabled ? "ON" : "OFF")}  [{xrInfo}]";
+            return AppendPlaybackDiagnostics(report);
+        }
+
+        private string AppendPlaybackDiagnostics(string report)
+        {
+            string refreshInfo = _getRefreshDiag != null ? _getRefreshDiag() : null;
+            string videoCompInfo = _getVideoCompDiag != null ? _getVideoCompDiag() : null;
+            string liveDirectInfo = _getLiveDirectDiag != null ? _getLiveDirectDiag() : null;
+            if (!string.IsNullOrEmpty(refreshInfo) || !string.IsNullOrEmpty(videoCompInfo))
+            {
+                report += "\n" + (refreshInfo ?? "Refresh=n/a") + "  |  " + (videoCompInfo ?? "VideoLayer=n/a");
+            }
+            if (!string.IsNullOrEmpty(liveDirectInfo))
+            {
+                report += "\n" + liveDirectInfo;
+            }
+            return report;
         }
 
         private void RefreshMetrics(bool logToConsole)

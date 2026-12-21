@@ -54,6 +54,24 @@ namespace PhotonVR.Editor
             BuildForPlatform(XRTargetPlatform.MetaQuest, enablePersonalDouyin: true);
         }
 
+        [MenuItem("Tools/PhotonVR/Development/Build Meta Quest APK (Offline Clean)")]
+        public static void BuildQuestDevelopmentMenu()
+        {
+            BuildForPlatform(XRTargetPlatform.MetaQuest, development: true);
+        }
+
+        [MenuItem("Tools/PhotonVR/Development/Build PICO APK (Offline Clean)")]
+        public static void BuildPicoDevelopmentMenu()
+        {
+            BuildForPlatform(XRTargetPlatform.Pico, development: true);
+        }
+
+        [MenuItem("Tools/PhotonVR/Development/Build Quest 3 Personal Douyin APK")]
+        public static void BuildQuestPersonalDouyinDevelopmentMenu()
+        {
+            BuildForPlatform(XRTargetPlatform.MetaQuest, enablePersonalDouyin: true, development: true);
+        }
+
         public static void BuildQuestCLI()
         {
             BuildForPlatform(XRTargetPlatform.MetaQuest, enablePersonalDouyin: false);
@@ -97,7 +115,8 @@ namespace PhotonVR.Editor
             }
         }
 
-        public static void BuildForPlatform(XRTargetPlatform platform, bool enablePersonalDouyin = false, bool useHybridPanelEntry = true)
+        public static void BuildForPlatform(XRTargetPlatform platform, bool enablePersonalDouyin = false,
+            bool useHybridPanelEntry = true, bool development = false)
         {
             ValidateSettings(platform);
             XRProjectConfigurator.ConfigureAndroidOpenXR(platform);
@@ -178,6 +197,7 @@ namespace PhotonVR.Editor
                 string platformFolder = platform == XRTargetPlatform.MetaQuest
                     ? (enablePersonalDouyin ? "quest-personal" : "quest")
                     : (enablePersonalDouyin ? "pico-personal" : "pico");
+                if (development) platformFolder += "-development";
                 string outDir = Path.GetFullPath(Path.Combine("..", "artifacts", "builds", platformFolder));
                 Directory.CreateDirectory(outDir);
 
@@ -189,7 +209,7 @@ namespace PhotonVR.Editor
                     scenes = new[] { MinimalSceneBuilder.MinimalScenePath },
                     locationPathName = apkPath,
                     target = BuildTarget.Android,
-                    options = BuildOptions.Development
+                    options = development ? BuildOptions.Development : BuildOptions.None
                 };
 
                 BuildReport report = BuildPipeline.BuildPlayer(options);

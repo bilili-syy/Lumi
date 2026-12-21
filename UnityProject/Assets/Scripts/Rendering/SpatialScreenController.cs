@@ -1,3 +1,4 @@
+using System;
 using PhotonVR.Core;
 using UnityEngine;
 
@@ -17,6 +18,9 @@ namespace PhotonVR.Rendering
         private static readonly int PropRotationDeg = Shader.PropertyToID("_RotationDeg");
         private static readonly int PropFlipY = Shader.PropertyToID("_FlipY");
         private static readonly int PropFadeAlpha = Shader.PropertyToID("_FadeAlpha");
+        private static readonly int PropBrightness = Shader.PropertyToID("_Brightness");
+        private static readonly int PropSharpness = Shader.PropertyToID("_Sharpness");
+        private static readonly int PropEdgeSoftness = Shader.PropertyToID("_EdgeSoftness");
         private static readonly int PropTintColor = Shader.PropertyToID("_TintColor");
         private static readonly int PropSpinnerAlpha = Shader.PropertyToID("_SpinnerAlpha");
 
@@ -55,11 +59,20 @@ namespace PhotonVR.Rendering
         private float _targetAspect = 9f / 16f;
         private float _currentRotDeg = 0f;
         private float _currentFlipY = 0f;
+        private float _currentBrightness = 1.0f;
+        private float _currentFadeAlpha = 1.0f;
         private float _currentCurvature = 0f;
         private float _targetCurvature = 0f;
         private float _userScaleMultiplier = 1.0f;
         private bool _isDragging;
         private bool _layoutDirty;
+        private Renderer _screenQuadRenderer;
+        private Vector3 _lastNotifiedWorldPos;
+        private Quaternion _lastNotifiedWorldRot = Quaternion.identity;
+        private bool _hasNotifiedPose;
+
+        public event Action<bool> SwipePreviewChanged;
+        public event Action LayoutUpdated;
         private readonly SpatialWindowLayoutMemory _layoutMemory = new SpatialWindowLayoutMemory();
         private readonly VideoTransitionState _transition = new VideoTransitionState();
         private RenderTexture _snapshotRt;
@@ -73,6 +86,7 @@ namespace PhotonVR.Rendering
             set { _transition.ReducedMotion = value; }
         }
         public bool IsTransitionActive { get { return _transition.Phase != VideoTransitionPhase.Idle; } }
+        public bool IsSubtleLoadingVisible => subtleLoadingRoot != null && subtleLoadingRoot.activeSelf;
         public bool CanAcceptVideoSwipe
         {
             get
@@ -92,6 +106,86 @@ namespace PhotonVR.Rendering
         public bool IsCurvedEnabled { get { return _targetCurvature > 1f; } }
         public float UserScaleMultiplier { get { return _userScaleMultiplier; } }
         public float CurrentAspect { get { return _currentAspect; } }
+        public bool IsSwipePreviewActive { get { return _swipePreview; } }
+        public Transform ScreenQuadTransform { get { return screenQuadTransform; } }
+        public Material VideoScreenMaterial { get { return videoScreenMaterial; } }
+        internal Material AmbientGlowMaterial => ambientGlowMaterial;
+        public float CurrentCurvatureDegrees { get { return _currentCurvature; } }
+        public float TargetCurvatureDegrees { get { return _targetCurvature; } }
+        public float CurrentRotationDegrees { get { return _currentRotDeg; } }
+        public bool CurrentFlipY { get { return _currentFlipY > 0.5f; } }
+        public float CurrentBrightness { get { return _currentBrightness; } }
+        public float CurrentCornerRadiusNorm { get { return unifiedCornerRadiusNorm; } }
+        public float CurrentEdgeSoftness
+        {
+            get
+            {
+                return videoScreenMaterial != null && videoScreenMaterial.HasProperty(PropEdgeSoftness)
+                    ? videoScreenMaterial.GetFloat(PropEdgeSoftness)
+                    : 0.0018f;
+            }
+        }
+        public float CurrentSharpness
+        {
+            get
+            {
+                return videoScreenMaterial != null && videoScreenMaterial.HasProperty(PropSharpness)
+                    ? videoScreenMaterial.GetFloat(PropSharpness)
+                    : 0.38f;
+            }
+        }
+        public float CurrentFadeAlpha { get { return _currentFadeAlpha; } }
+
+        /// <summary>
+        /// Phase B hook: swaps ONLY the screen mesh renderer visibility/material while keeping
+        /// the BoxCollider, raycast hits, swipe gestures, and HUD anchors untouched.
+        /// </summary>
+        public void SetScreenSurfacePresentation(bool rendererEnabled, Material overrideMaterial = null)
+        {
+            Renderer r = GetScreenQuadRenderer();
+            if (r == null) return;
+            Material targetMat = overrideMaterial != null ? overrideMaterial : videoScreenMaterial;
+            if (targetMat != null && r.sharedMaterial != targetMat)
+            {
+                r.sharedMaterial = targetMat;
+            }
+            if (r.enabled != rendererEnabled)
+            {
+                r.enabled = rendererEnabled;
+            }
+        }
+
+        /// <summary>
+        /// Immediately restores the original SpatialVideoScreen material and enables the mesh renderer.
+        /// </summary>
+        public void RestoreDefaultScreenSurfacePresentation()
+        {
+            SetScreenSurfacePresentation(rendererEnabled: true, overrideMaterial: null);
+        }
+
+        private Renderer GetScreenQuadRenderer()
+        {
+            if (_screenQuadRenderer == null && screenQuadTransform != null)
+            {
+                _screenQuadRenderer = screenQuadTransform.GetComponent<Renderer>();
+            }
+            return _screenQuadRenderer;
+        }
+
+        private void NotifyLayoutUpdated()
+        {
+            _lastNotifiedWorldPos = transform.position;
+            _lastNotifiedWorldRot = transform.rotation;
+            _hasNotifiedPose = true;
+            if (LayoutUpdated != null) LayoutUpdated();
+        }
+
+        private void SetSwipePreviewInternal(bool active)
+        {
+            if (_swipePreview == active) return;
+            _swipePreview = active;
+            if (SwipePreviewChanged != null) SwipePreviewChanged(active);
+        }
 
         /// <summary>R18: the screen's current size in meters (for panels docked beside it).</summary>
         public Vector2 CurrentWorldSize
@@ -126,6 +220,7 @@ namespace PhotonVR.Rendering
             SpatialCurvedMeshGenerator glowCurve = null)
         {
             screenQuadTransform = screenQuad;
+            _screenQuadRenderer = screenQuadTransform != null ? screenQuadTransform.GetComponent<Renderer>() : null;
             glowQuadTransform = glowQuad;
             videoScreenMaterial = screenMat;
             ambientGlowMaterial = glowMat;
@@ -161,7 +256,11 @@ namespace PhotonVR.Rendering
         {
             // Runtime fades, textures and scene calibration must never be serialized into
             // the shared material assets when exiting Editor Play Mode.
-            if (screenQuadTransform != null) videoScreenMaterial = screenQuadTransform.GetComponent<Renderer>().material;
+            if (screenQuadTransform != null)
+            {
+                _screenQuadRenderer = screenQuadTransform.GetComponent<Renderer>();
+                if (_screenQuadRenderer != null) videoScreenMaterial = _screenQuadRenderer.material;
+            }
             if (snapshotQuadTransform != null) snapshotScreenMaterial = snapshotQuadTransform.GetComponent<Renderer>().material;
             if (loadingCardTransform != null) loadingCardMaterial = loadingCardTransform.GetComponent<Renderer>().material;
             if (subtleLoadingRoot != null)
@@ -209,11 +308,17 @@ namespace PhotonVR.Rendering
             PlayerPrefs.Save();
         }
 
+        public void SetProjectionCurve(bool? curved)
+        {
+            _targetCurvature = (curved ?? _layoutMemory.NormalCurved) && !IsDocked ? theaterCurvatureDegrees : 0f;
+        }
+
         public void SetCurvedEnabled(bool curved)
         {
             _targetCurvature = curved ? theaterCurvatureDegrees : 0f;
             _layoutMemory.RecordNormalCurved(curved);
             SavePersistedNormalLayout();
+            NotifyLayoutUpdated();
         }
 
         public bool ToggleCurved()
@@ -334,7 +439,7 @@ namespace PhotonVR.Rendering
         public void PreviewSwipe(float fraction, float velocity = 0f)
         {
             if (!CanAcceptVideoSwipe || ReducedMotion) return;
-            _swipePreview = true;
+            SetSwipePreviewInternal(true);
             _previewSpeed = velocity;
             GetCurrentSizeMeters(out _, out float height);
             _directionKickVelocity = 0;
@@ -356,14 +461,16 @@ namespace PhotonVR.Rendering
             }
         }
 
-        public void EndSwipePreview() => _swipePreview = false;
+        public void EndSwipePreview() => SetSwipePreviewInternal(false);
         private float _hudDistanceScale = 1.25f;
 
         public void SetBrightness(float value)
         {
             value = Mathf.Clamp(value, .15f, 1.5f);
-            if (videoScreenMaterial != null) videoScreenMaterial.SetFloat("_Brightness", value);
-            if (snapshotScreenMaterial != null) snapshotScreenMaterial.SetFloat("_Brightness", value);
+            _currentBrightness = value;
+            if (videoScreenMaterial != null) videoScreenMaterial.SetFloat(PropBrightness, value);
+            if (snapshotScreenMaterial != null) snapshotScreenMaterial.SetFloat(PropBrightness, value);
+            NotifyLayoutUpdated();
         }
 
         /// <summary>
@@ -406,7 +513,7 @@ namespace PhotonVR.Rendering
             GetCurrentSizeMeters(out _, out _outgoingHeight);
             _handoverFraction = _swipePreview ? Mathf.Clamp01(direction * _directionKickOffset / Mathf.Max(.1f,_outgoingHeight)) : 0f;
             _handoverSpeed = _swipePreview ? direction * _previewSpeed : 0f;
-            _swipePreview = false;
+            SetSwipePreviewInternal(false);
             _directionKickOffset = _directionKickVelocity = 0f;
             _incomingHeight = _outgoingHeight;
             if (!hasRenderedFrame || liveVideoTexture == null || snapshotQuadTransform == null || snapshotScreenMaterial == null)
@@ -464,6 +571,8 @@ namespace PhotonVR.Rendering
             }
             snapshotScreenMaterial.SetTexture(PropMainTex, _snapshotRt);
             snapshotScreenMaterial.SetFloat(PropAspectRatio, _currentAspect);
+            snapshotScreenMaterial.SetFloat("_StereoLayout", (float)_layout);
+            snapshotScreenMaterial.SetFloat("_SwapEyes", videoScreenMaterial.GetFloat("_SwapEyes"));
             snapshotScreenMaterial.SetFloat(PropCornerRadius, unifiedCornerRadiusNorm);
             snapshotScreenMaterial.SetFloat(PropFeatherWidth, edgeFeatherWidthNorm);
             snapshotScreenMaterial.SetFloat(PropRotationDeg, _currentRotDeg);
@@ -472,7 +581,7 @@ namespace PhotonVR.Rendering
 
             snapshotQuadTransform.localScale = Vector3.one;
             snapshotQuadTransform.localPosition = new Vector3(0f, 0f, 0.002f);
-            snapshotQuadTransform.gameObject.SetActive(true);
+            snapshotQuadTransform.gameObject.SetActive(!PanoramaActive);
             _hasPreCapturedSnapshot = true;
         }
 
@@ -488,6 +597,7 @@ namespace PhotonVR.Rendering
             _transition.BeginSwitch(requestId, _preCapturedDirection, snapped);
             _transition.ContinueDrag(_handoverFraction, _handoverSpeed);
             _handoverFraction = _handoverSpeed = 0f;
+            _currentFadeAlpha = 0f;
             if (videoScreenMaterial != null)
             {
                 videoScreenMaterial.SetFloat(PropFadeAlpha, 0f);
@@ -501,7 +611,7 @@ namespace PhotonVR.Rendering
             {
                 return false;
             }
-            _swipePreview = false;
+            SetSwipePreviewInternal(false);
             _directionKickOffset = 0f;
             _directionKickVelocity = 0f;
             // Snap live quad to exact incoming aspect BEFORE fading in so there is zero texture stretch!
@@ -516,7 +626,7 @@ namespace PhotonVR.Rendering
         public void CancelTransitionToLive()
         {
             _hasPreCapturedSnapshot = false;
-            _swipePreview = false;
+            SetSwipePreviewInternal(false);
             _directionKickOffset = 0f;
             _directionKickVelocity = 0f;
             _transition.CancelToLive();
@@ -535,9 +645,10 @@ namespace PhotonVR.Rendering
             float zIn = active ? _transition.IncomingDepthOffsetMeters : 0f;
             float sIn = active ? _transition.IncomingScale : 1f;
 
+            _currentFadeAlpha = active ? _transition.IncomingAlpha : 1f;
             if (videoScreenMaterial != null)
             {
-                videoScreenMaterial.SetFloat(PropFadeAlpha, active ? _transition.IncomingAlpha : 1f);
+                videoScreenMaterial.SetFloat(PropFadeAlpha, _currentFadeAlpha);
             }
             if (screenQuadTransform != null)
             {
@@ -575,7 +686,7 @@ namespace PhotonVR.Rendering
             if (snapshotQuadTransform != null)
             {
                 bool showSnap = active && _transition.HasSnapshot && _transition.OutgoingAlpha > 0.005f;
-                snapshotQuadTransform.gameObject.SetActive(showSnap);
+                snapshotQuadTransform.gameObject.SetActive(showSnap && !PanoramaActive);
                 if (showSnap)
                 {
                     float yOut = _transition.OutgoingOffsetFrac * _outgoingHeight;
@@ -592,7 +703,7 @@ namespace PhotonVR.Rendering
             {
                 float phAlpha = active ? _transition.IncomingPlaceholderAlpha : 0f;
                 bool showPh = phAlpha > 0.008f;
-                loadingCardTransform.gameObject.SetActive(showPh);
+                loadingCardTransform.gameObject.SetActive(showPh && !PanoramaActive);
                 if (showPh)
                 {
                     loadingCardTransform.localPosition = new Vector3(0f, yIn, zIn + 0.0015f);
@@ -616,24 +727,57 @@ namespace PhotonVR.Rendering
             }
         }
 
+        private static void DestroySafe(UnityEngine.Object obj)
+        {
+            if (obj == null) return;
+            if (Application.isPlaying) Destroy(obj);
+            else DestroyImmediate(obj);
+        }
+
         private void ReleaseSnapshotRt()
         {
             if (_snapshotRt != null)
             {
                 _snapshotRt.Release();
-                Destroy(_snapshotRt);
+                DestroySafe(_snapshotRt);
                 _snapshotRt = null;
             }
         }
 
         private void OnDestroy()
         {
+            RestoreDefaultScreenSurfacePresentation();
             ReleaseSnapshotRt();
-            if (_spareSnapshot != null) Destroy(_spareSnapshot);
-            if (videoScreenMaterial != null) Destroy(videoScreenMaterial);
-            if (snapshotScreenMaterial != null) Destroy(snapshotScreenMaterial);
-            if (loadingCardMaterial != null) Destroy(loadingCardMaterial);
-            if (ambientGlowMaterial != null) Destroy(ambientGlowMaterial);
+            DestroySafe(_spareSnapshot);
+            DestroySafe(videoScreenMaterial);
+            DestroySafe(snapshotScreenMaterial);
+            DestroySafe(loadingCardMaterial);
+            DestroySafe(ambientGlowMaterial);
+        }
+
+        private int _encodedWidth, _encodedHeight;
+        private float _pixelAspect;
+        private VideoStereoLayout _layout;
+        public bool PanoramaActive { get; private set; }
+
+        public void SetProjection(bool panorama, VideoStereoLayout layout, bool swapEyes)
+        {
+            PanoramaActive = panorama;
+            _layout = layout;
+            if (screenQuadTransform != null) screenQuadTransform.gameObject.SetActive(!panorama);
+            if (glowQuadTransform != null) glowQuadTransform.gameObject.SetActive(!panorama);
+            if (panorama)
+            {
+                if (snapshotQuadTransform != null) snapshotQuadTransform.gameObject.SetActive(false);
+                if (loadingCardTransform != null) loadingCardTransform.gameObject.SetActive(false);
+            }
+            if (videoScreenMaterial != null)
+            {
+                videoScreenMaterial.SetFloat("_StereoLayout", (float)layout);
+                videoScreenMaterial.SetFloat("_SwapEyes", swapEyes ? 1 : 0);
+            }
+            SetVideoGeometry(_encodedWidth, _encodedHeight, (int)_currentRotDeg, _pixelAspect);
+            ApplyScaleImmediate(_currentAspect);
         }
 
         public void SetVideoGeometry(int width, int height, int rotationDeg, float pixelAspect)
@@ -642,8 +786,11 @@ namespace PhotonVR.Rendering
             float par = pixelAspect > 0.01f ? pixelAspect : 1.0f;
             int normRot = ((rotationDeg % 360) + 360) % 360;
             bool swap = normRot == 90 || normRot == 270;
-            float effW = swap ? height : width * par;
-            float effH = swap ? width * par : height;
+            _encodedWidth = width; _encodedHeight = height; _pixelAspect = par;
+            float eyeWidth = width * par * (_layout == VideoStereoLayout.SideBySide ? .5f : 1f);
+            float eyeHeight = height * (_layout == VideoStereoLayout.TopBottom ? .5f : 1f);
+            float effW = swap ? eyeHeight : eyeWidth;
+            float effH = swap ? eyeWidth : eyeHeight;
             _targetAspect = Mathf.Clamp(effW / Mathf.Max(effH, 0.01f), 0.35f, 2.8f);
             _currentRotDeg = normRot;
 
@@ -651,6 +798,7 @@ namespace PhotonVR.Rendering
             {
                 videoScreenMaterial.SetFloat(PropRotationDeg, normRot);
             }
+            NotifyLayoutUpdated();
         }
 
         public void SetFlipY(bool flipY)
@@ -660,6 +808,7 @@ namespace PhotonVR.Rendering
             {
                 videoScreenMaterial.SetFloat(PropFlipY, _currentFlipY);
             }
+            NotifyLayoutUpdated();
         }
 
         public void GetBaseSizeAtScaleOne(out float baseW, out float baseH)
@@ -754,6 +903,7 @@ namespace PhotonVR.Rendering
 
             transform.position = headTransform.position + postureForward * useDist;
             transform.rotation = Quaternion.LookRotation(postureForward, Vector3.up);
+            NotifyLayoutUpdated();
             Debug.Log("[PhotonR3] PostureRecenter dist=" + useDist.ToString("F2") + " pitchDeg=" + pitchDeg.ToString("F1") + " scale=" + _userScaleMultiplier.ToString("F2"));
         }
 
@@ -835,6 +985,12 @@ namespace PhotonVR.Rendering
                     _transition.Tick(motionDt);
                     ApplyTransitionVisuals();
                 }
+                if (!_hasNotifiedPose ||
+                    (transform.position - _lastNotifiedWorldPos).sqrMagnitude > 1e-8f ||
+                    Quaternion.Angle(transform.rotation, _lastNotifiedWorldRot) > 0.01f)
+                {
+                    NotifyLayoutUpdated();
+                }
                 return;
             }
 
@@ -866,11 +1022,19 @@ namespace PhotonVR.Rendering
                 _transition.Tick(motionDt);
                 ApplyTransitionVisuals();
             }
+
+            if (!_hasNotifiedPose ||
+                (transform.position - _lastNotifiedWorldPos).sqrMagnitude > 1e-8f ||
+                Quaternion.Angle(transform.rotation, _lastNotifiedWorldRot) > 0.01f)
+            {
+                NotifyLayoutUpdated();
+            }
         }
 
         private void PlacePlayerBars(float halfWidth, float halfHeight)
         {
-            float scale = _hudDistanceScale;
+            if (PanoramaActive) { halfWidth = .66f; halfHeight = .38f; }
+            float scale = PanoramaActive ? 1f : _hudDistanceScale;
             if (topBarTransform != null)
             {
                 topBarTransform.localScale = Vector3.one * scale;
@@ -973,6 +1137,8 @@ namespace PhotonVR.Rendering
                 if (cornerHandleTransforms[2] != null) cornerHandleTransforms[2].localPosition = new Vector3(-cornerX, -cy, cornerZ); // BottomLeft
                 if (cornerHandleTransforms[3] != null) cornerHandleTransforms[3].localPosition = new Vector3(cornerX, -cy, cornerZ);  // BottomRight
             }
+
+            NotifyLayoutUpdated();
         }
     }
 }

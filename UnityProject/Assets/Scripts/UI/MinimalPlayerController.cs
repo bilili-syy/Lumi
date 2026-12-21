@@ -110,9 +110,10 @@ namespace PhotonVR.UI
         private bool _hudStateDirty = false;
         private long _lastSampledAttemptId = -1;
         private long _lastSampledFrameIndex = -1;
-        private float _hudVisibleFfrLevel = 0.0f;
-        private float _hudHiddenFfrLevel = 0.25f;
-        private int _ffrOverrideMode = 0; // 0=Auto(0.0 vis / 0.25 hid), 1=Fixed 0.5, 2=Fixed 0.25, 3=Fixed 0.0
+        private readonly XRPerformanceLevelController _performanceLevels = new XRPerformanceLevelController();
+        private float _appliedFfr = -1f;
+        private bool _displayWasReady;
+        private int _ffrOverrideMode = 0; // 0=Auto (steady Low), 1=Fixed 0.5, 2=Fixed 0.25, 3=Fixed 0.0
         private int _glassDebugMode = 0;  // Round 5 V1: 0=TrueFrostedGlass, 1=TintOnly, 2=LegacyFlat
         private float _hudDistCheckTimer = 0f;
         private static readonly char[] TitleBreaks = { '\n', '\r' };
@@ -425,14 +426,21 @@ namespace PhotonVR.UI
 
             ARCameraManager arCam = mainCamera != null ? mainCamera.GetComponent<ARCameraManager>() : null;
             _xrAdapter.Initialize(mainCamera, arCam);
-            // Round 4 Q4: Disable peripheral foveated downsampling while HUD is visible so Top/Bottom Chinese strokes stay razor-sharp!
+            InitializeDisplaySystems();
+            if (videoCompositionController != null && videoBackend != null)
+            {
+                videoCompositionController.StateChanged += OnVideoSamplingPathChanged;
+                OnVideoSamplingPathChanged(videoCompositionController.CurrentSnapshot);
+            }
             ApplyFoveatedRenderingForHud(hudVisible: true);
             Debug.Log("[PhotonQ4] DisplayInit " + _xrAdapter.GetDisplayDiagnostics());
 
             if (rayInteractor != null)
             {
                 rayInteractor.Configure(mainCamera, screenController, _inputResolver, windowGrabBar, hudVisibility, cornerHandles);
+                rayInteractor.Panorama = panorama;
                 rayInteractor.VideoSwipeRequested += OnVideoSwipe;
+                rayInteractor.VideoTapRequested += OnVideoTap;
 
             }
             if (hudVisibility != null)
@@ -495,7 +503,9 @@ namespace PhotonVR.UI
             _session = new PlaybackSession(videoBackend);
             _session.StateChanged += st =>
             {
-                if (st == PlaybackState.Paused) FlushDirtyResumeStoreIfNeeded(force: true);
+                // Defer serialization to Update's normal 2.5 s window, outside the HUD wake frame.
+                if (st == PlaybackState.Paused) SaveCurrentProgressInMemory();
+                NotifyDisplayPlaybackStateChanged(st);
                 _refreshPlaybackHud = true;
             };
             _session.BeforeSwitchHandover += OnBeforeSwitchHandover;
@@ -586,6 +596,7 @@ namespace PhotonVR.UI
         {
             BindPlayerBars();
             BindDanmaku();
+            BindDisplaySettingsButtons();
             BindLiveButtons();
             if (btnRecommend != null) btnRecommend.Clicked += () => RequestDouyinChannel(DouyinChannel.Recommend, false);
             if (btnFollowing != null) btnFollowing.Clicked += () => RequestDouyinChannel(DouyinChannel.Following, false);
@@ -631,6 +642,26 @@ namespace PhotonVR.UI
             if (dockPlaybackContent != null && _openTools == dockPlaybackContent && _session != null)
                 UpdateChannelPanel();
             if (queuePanel != null && queuePanel.isActiveAndEnabled) UpdateBrowserScale(); else if (queuePanel != null) ResetBrowserPlacement();
+
+            // Resolve after input, visibility fades and the toast timer, before URP queues the UI passes.
+            bool hudVisible = hudVisibility == null || !hudVisibility.IsHidden;
+            bool modalOpen = _openTools != null || IsModalOpen;
+            bool overlayVisible = modalOpen || (screenController != null && screenController.IsSubtleLoadingVisible)
+                || (toastBannerRoot != null && toastBannerRoot.activeSelf)
+                || (errorBannerRoot != null && errorBannerRoot.activeSelf);
+            PhotonFrostedGlassFeature.IsHudLayerVisible = hudVisible || overlayVisible || (playbackToast != null && playbackToast.IsVisible);
+            if (hudVisibility != null) hudVisibility.UpdateGlassCaptureGlobal(overlayVisible);
+
+            bool ready = _refreshRateController != null && _refreshRateController.IsSessionReady && _prevUserPresent;
+            if (ready && !_displayWasReady)
+            {
+                _appliedFfr = -1f;
+                _performanceLevels.ResetSession();
+            }
+            _displayWasReady = ready;
+            ApplyFfrLevel();
+            _performanceLevels.Tick(_refreshRateController, ready,
+                environmentController != null && environmentController.CurrentScene != SpatialSceneId.PassthroughMR);
         }
 
         private MediaItem _preloadCandidate;
@@ -695,13 +726,17 @@ namespace PhotonVR.UI
             FlushDirtyResumeStoreIfNeeded(force: false);
 
             // Q2.2: Deduplicate Ambilight sampling per (attemptId, videoFrameIndex) so first frame is never sampled twice!
-            if (videoBackend != null && ambientSampler != null && videoBackend.CanSampleTexture)
+            if (videoBackend != null && videoBackend.CanSampleTexture)
             {
                 if (videoBackend.ConsumeNewFrameFlag())
                 {
                     long att = videoBackend.LastAttemptRequestId;
                     long fIdx = videoBackend.LastRenderedFrameIndex;
-                    if (att != _lastSampledAttemptId || fIdx != _lastSampledFrameIndex)
+                    if (videoBackend.HasRenderedFrameForCurrentVideo && _currentDisplayRequestId > 0)
+                    {
+                        NotifyDisplayNewVideoFrame(_currentDisplayRequestId, fIdx);
+                    }
+                    if (ambientSampler != null && (att != _lastSampledAttemptId || fIdx != _lastSampledFrameIndex))
                     {
                         _lastSampledAttemptId = att;
                         _lastSampledFrameIndex = fIdx;
@@ -709,6 +744,7 @@ namespace PhotonVR.UI
                     }
                 }
             }
+            TickDisplaySystems();
 
             // PiliPlus-VR on-demand HUD refresh: skip invisible SeekBar & distance-scale updates while HUD is hidden!
             bool hudIsHidden = hudVisibility != null && hudVisibility.IsHidden;
@@ -893,7 +929,8 @@ namespace PhotonVR.UI
             bool pickerOpen = scenePickerModal != null && scenePickerModal.IsOpen;
             bool browsing = queuePanel != null && queuePanel.isActiveAndEnabled;
             bool anyModalOpen = browsing || loginModalOpen || commentOpen || pickerOpen ||
-                                (danmakuPanel != null && danmakuPanel.isActiveAndEnabled);
+                                (danmakuPanel != null && danmakuPanel.isActiveAndEnabled) ||
+                                (displaySettingsPanel != null && displaySettingsPanel.isActiveAndEnabled);
             _inputResolver.IsModalOrCommentsFocused = anyModalOpen;
 
             float rightStickY = 0f;
@@ -940,7 +977,9 @@ namespace PhotonVR.UI
                 }
                 else if (!anyModalOpen && !_inputResolver.IsWaitingForReleaseAfterModal)
                 {
-                    InputSwipeCommand cmd = _inputResolver.EvaluateVerticalStick(rightStickY);
+                    if (InPanorama && _openTools == null && !rayInteractor.IsDraggingActive && stick.sqrMagnitude > .04f)
+                        panorama.Rotate(stick * (32f * Time.unscaledDeltaTime));
+                    InputSwipeCommand cmd = _inputResolver.EvaluateVerticalStick(InPanorama ? 0f : rightStickY);
                     if (cmd == InputSwipeCommand.NextVideo) { TriggerNextVideo(); }
                     else if (cmd == InputSwipeCommand.PreviousVideo) { TriggerPreviousVideo(); }
 
@@ -1026,6 +1065,7 @@ namespace PhotonVR.UI
                 {
                     _prevUserPresent = present;
                     _session.SetHeadsetMounted(present);
+                    NotifyDisplayHeadsetMounted(present);
                     if (!present && qrLoginController != null && qrLoginController.IsOpen)
                     {
                         qrLoginController.OnFocusLostOrUnmounted();
@@ -1064,6 +1104,8 @@ namespace PhotonVR.UI
             }
             if (_session != null) _session.SetAppFocus(hasFocus);
             if (environmentController != null) environmentController.OnAppLifecycleChanged(hasFocus);
+            NotifyDisplayAppFocusChanged(hasFocus);
+            if (!hasFocus) _displayWasReady = false;
         }
 
         private async void OnApplicationPause(bool pauseStatus)
@@ -1076,6 +1118,8 @@ namespace PhotonVR.UI
             }
             if (_session != null) _session.SetAppFocus(!pauseStatus);
             if (environmentController != null) environmentController.OnAppLifecycleChanged(!pauseStatus);
+            NotifyDisplayAppPauseChanged(pauseStatus);
+            if (pauseStatus) _displayWasReady = false;
             if (!pauseStatus && _session != null)
             {
                 PanelSpatialHandoffState panelHandoff;
@@ -1145,8 +1189,30 @@ namespace PhotonVR.UI
             if (videoBackend != null) videoBackend.StopAudioImmediately();
             if (_session != null) _session.SetModalPaused(true);
             if (environmentController != null) environmentController.OnAppLifecycleChanged(false);
+            NotifyDisplayAppPauseChanged(true);
 
             QuestPanelHandoffBridge.SaveAndReturnToSystemPanel(ch, mediaId, idx, posSec, muted, manualPaused);
+        }
+
+        [SerializeField] private SpatialCenterPlaybackToast playbackToast;
+        public void WirePlaybackToast(SpatialCenterPlaybackToast toast) => playbackToast = toast;
+
+        private void OnVideoTap()
+        {
+            if (hudVisibility != null && (hudVisibility.IsHiddenOrFadingOut || hudVisibility.IsSwallowingWakeTrigger)) return;
+            if (_session == null || IsModalOpen || _openTools != null || screenController == null || !screenController.CanAcceptVideoSwipe) return;
+            PlaybackState state = _session.State;
+            bool pausing = state == PlaybackState.Playing;
+            if (!pausing && state != PlaybackState.Paused && state != PlaybackState.Prepared && state != PlaybackState.FirstFrameSubmitted) return;
+            _session.TogglePlayPause();
+            if (_session.State != (pausing ? PlaybackState.Paused : PlaybackState.Playing)) return;
+            if (pausing) WakeHud("video_tap_pause");
+            rayInteractor?.PulseVideoTap();
+            if (playbackToast != null)
+            {
+                screenController.GetCurrentSizeMeters(out _, out float height);
+                playbackToast.Show(pausing, height);
+            }
         }
 
         private void OnVideoSwipe(int direction)
@@ -1205,6 +1271,7 @@ namespace PhotonVR.UI
                 }
                 _liveSource?.SetActiveLiveRoomId(targetItem.LiveRoomId ?? "");
             }
+            NotifyDisplayBeforeSwitchHandover();
             PrepareSwitchSnapshot(direction);
         }
 
@@ -1237,6 +1304,9 @@ namespace PhotonVR.UI
                 ResetTimeline();
             }
             _r2SwitchStartCount++;
+            NotifyDisplaySwitchStarted(reqId, pendingLive);
+            if (pendingItem != null && (pendingItem.IsPanorama || pendingItem.ResolvedStereo != VideoStereoLayout.Mono))
+                videoCompositionController?.SetProjectionContext(pendingItem.IsPanorama, pendingItem.ResolvedStereo != VideoStereoLayout.Mono);
             if (screenController != null && videoBackend != null)
             {
                 screenController.BeginSwitchTransition(
@@ -1252,6 +1322,7 @@ namespace PhotonVR.UI
 
         private void OnSessionFirstFrameReady(MediaItem item, long reqId)
         {
+            ApplyProjection(item);
             if (ambientSampler != null)
             {
                 ambientSampler.SetFrozenForTransition(false);
@@ -1271,6 +1342,7 @@ namespace PhotonVR.UI
             {
                 screenController.NotifyTransitionFirstFrameReady(reqId);
             }
+            NotifyDisplayFirstFrameReady(reqId, videoBackend != null ? videoBackend.OutputTexture : null);
         }
 
         private void OnSessionErrorOccurred(PlaybackErrorInfo err)
@@ -1281,6 +1353,7 @@ namespace PhotonVR.UI
             }
             if (_telemetry != null) _telemetry.Record(TelemetryStage.SwitchFailed, _session != null ? _session.CurrentSwitchSeq : 0);
             if (screenController != null) screenController.CancelTransitionToLive();
+            NotifyDisplayPlaybackError(err != null ? err.Message : "playback_error");
             if (ambientSampler != null)
             {
                 ambientSampler.SetFrozenForTransition(false);
@@ -1654,6 +1727,7 @@ namespace PhotonVR.UI
 
         private void ToggleScenePickerModal()
         {
+            if (InPanorama) { ShowToast("全景模式下请在投影与立体中设置背景"); return; }
             if (scenePickerModal == null || environmentController == null) return;
             if (scenePickerModal.IsOpen)
             {
@@ -1707,15 +1781,15 @@ namespace PhotonVR.UI
         private void OnEnvironmentOrEdgeChanged(SpatialSceneId sceneId, SpatialEdgeProfile edgeProfile)
         {
             bool isMr = sceneId == SpatialSceneId.PassthroughMR;
+            // Docking emits synchronous layout callbacks. Resolve the new presentation
+            // first, then publish the mask geometry from the final docked/undocked pose.
+            SyncVideoCompositionContext();
+            ApplyScreenDock();
             if (ambientSampler != null)
             {
                 ambientSampler.SetSceneEdgeProfile(edgeProfile, isMr);
+                RefreshLightPanel();
             }
-            if (screenController != null && edgeProfile != null)
-            {
-                // R16: Photon feather is scene-independent (PhotonFeatherState); legacy per-scene feather ignored.
-            }
-            ApplyScreenDock();
             if (scenePickerModal != null && scenePickerModal.IsOpen)
             {
                 scenePickerModal.SetActiveSceneHighlight(sceneId);
@@ -1754,6 +1828,7 @@ namespace PhotonVR.UI
 
         private void ToggleManualImmersiveMode()
         {
+            if (InPanorama) { ShowToast("当前已在全景模式"); return; }
             if (!_manualImmersiveActive)
             {
                 _manualImmersiveActive = true;
@@ -1834,6 +1909,7 @@ namespace PhotonVR.UI
         {
             if (nowVisible)
             {
+                if (InPanorama) panorama.AnchorHud();
                 if (_hudStateDirty)
                 {
                     RefreshHudState(forceSync: true);
@@ -1857,17 +1933,25 @@ namespace PhotonVR.UI
         private void ApplyFoveatedRenderingForHud(bool hudVisible)
         {
             PhotonVR.Rendering.PhotonFeatherState.SetImmersiveTarget(!hudVisible || _manualImmersiveActive);
+            NotifyDisplayVisualParamsChanged();
+            SyncVideoCompositionContext();
+            ApplyFfrLevel();
+        }
+
+        private void ApplyFfrLevel()
+        {
             if (_xrAdapter == null) return;
-            bool danmakuVisible = danmakuLayer != null && danmakuLayer.DanmakuEnabled && !_manualImmersiveActive;
             float targetFfr;
             switch (_ffrOverrideMode)
             {
                 case 1: targetFfr = 0.50f; break;
                 case 2: targetFfr = 0.25f; break;
                 case 3: targetFfr = 0.00f; break;
-                default: targetFfr = (hudVisible || danmakuVisible) ? _hudVisibleFfrLevel : _hudHiddenFfrLevel; break;
+                default: targetFfr = 0.25f; break; // Keep Vulkan foveation stable across HUD and pause.
             }
+            if (_appliedFfr == targetFfr) return;
             _xrAdapter.SetFoveatedRenderingLevel(targetFfr);
+            _appliedFfr = targetFfr;
         }
 
         private void CycleGlassDebugMode()
@@ -1880,8 +1964,7 @@ namespace PhotonVR.UI
         private void CycleFoveationDiagnostic()
         {
             _ffrOverrideMode = (_ffrOverrideMode + 1) % 4;
-            bool hudVisible = hudVisibility == null || !hudVisibility.IsHidden;
-            ApplyFoveatedRenderingForHud(hudVisible);
+            ApplyFfrLevel();
             string diag = _xrAdapter != null ? _xrAdapter.GetDisplayDiagnostics() : "no_adapter";
             Debug.Log("[PhotonQ4] FfrMode=" + _ffrOverrideMode + " " + diag);
             ShowToast("外围降采样档位 " + _ffrOverrideMode);
@@ -1903,23 +1986,23 @@ namespace PhotonVR.UI
             }
         }
 
+        private bool IsModalOpen => (qrLoginController != null && qrLoginController.IsOpen)
+            || (commentDrawer != null && commentDrawer.IsOpen)
+            || (scenePickerModal != null && scenePickerModal.IsOpen);
+
         private void UpdateHudAutoHide()
         {
             if (hudVisibility == null) return;
 
             // Q1.2: Strictly separate "do not auto-hide when visible" (keepAwake) from "override manual blank-click hide" (forceWake)!
             // Manual blank-click hide MUST remain hidden while paused, preparing, or retrying; only modals, actionable errors, or active drag force wake!
-            bool anyModalOpen = (qrLoginController != null && qrLoginController.IsOpen)
-                             || (commentDrawer != null && commentDrawer.IsOpen)
-                             || (scenePickerModal != null && scenePickerModal.IsOpen);
-            bool anyToastOrErr = (toastBannerRoot != null && toastBannerRoot.activeSelf)
-                              || (errorBannerRoot != null && errorBannerRoot.activeSelf);
+            bool anyModalOpen = IsModalOpen;
 
             bool forceWake = (_session != null && _session.LastError != null)
                           || _postLoginFeedFailed
                           || anyModalOpen
                           || _openTools != null
-                          || (rayInteractor != null && rayInteractor.IsDraggingActive);
+                          || (rayInteractor != null && rayInteractor.IsDraggingActive && !rayInteractor.IsVideoPressPending);
 
             bool keepAwake = forceWake
                           || _session == null
@@ -1927,11 +2010,11 @@ namespace PhotonVR.UI
 
             hudVisibility.SetModalOverlayActive(anyModalOpen);
             hudVisibility.TickVisibility(keepAwake, forceWake, Time.unscaledDeltaTime);
-            hudVisibility.UpdateGlassCaptureGlobal(anyModalOpen || anyToastOrErr);
         }
 
         private void ToggleEnvironment()
         {
+            if (InPanorama) { ToggleRearMr(); return; }
             if (environmentController != null)
             {
                 environmentController.ToggleMode();
@@ -1943,12 +2026,19 @@ namespace PhotonVR.UI
         {
             if (ambientSampler != null)
             {
-                ambientSampler.AmbientEnabled = !ambientSampler.AmbientEnabled;
+                if (ambientSampler.AmbientIntensity <= 0f)
+                {
+                    ambientSampler.AmbientIntensity = 1f;
+                    ambientSampler.AmbientEnabled = true;
+                }
+                else ambientSampler.AmbientEnabled = !ambientSampler.AmbientEnabled;
+                RefreshLightPanel();
                 if (ambientSampler.AmbientEnabled && videoBackend != null && videoBackend.CanSampleTexture && videoBackend.OutputTexture != null)
                 {
                     ambientSampler.SampleFrame(videoBackend.OutputTexture, forceImmediate: true);
                 }
                 Debug.Log("[PhotonAmbilight] Mode=" + ambientSampler.Mode);
+                NotifyDisplayVisualParamsChanged();
                 RefreshHudState();
             }
         }
@@ -1958,11 +2048,13 @@ namespace PhotonVR.UI
             if (ambientSampler != null)
             {
                 ambientSampler.CycleMode();
+                RefreshLightPanel();
                 if (ambientSampler.AmbientEnabled && videoBackend != null && videoBackend.CanSampleTexture && videoBackend.OutputTexture != null)
                 {
                     ambientSampler.SampleFrame(videoBackend.OutputTexture, forceImmediate: true);
                 }
                 Debug.Log("[PhotonAmbilight] Mode=" + ambientSampler.Mode);
+                NotifyDisplayVisualParamsChanged();
                 RefreshHudState();
             }
         }
@@ -1971,22 +2063,33 @@ namespace PhotonVR.UI
         {
             if (ambientSampler != null)
             {
+                if (mode != AmbientGlowMode.Off && ambientSampler.AmbientIntensity <= 0f) ambientSampler.AmbientIntensity = 1f;
                 ambientSampler.SetMode(mode);
+                RefreshLightPanel();
                 if (ambientSampler.AmbientEnabled && videoBackend != null && videoBackend.CanSampleTexture && videoBackend.OutputTexture != null)
                 {
                     ambientSampler.SampleFrame(videoBackend.OutputTexture, forceImmediate: true);
                 }
                 Debug.Log("[PhotonAmbilight] Mode=" + ambientSampler.Mode);
+                NotifyDisplayVisualParamsChanged();
                 RefreshHudState();
             }
         }
 
         private void ToggleCurvedScreen()
         {
+            if (InPanorama) return;
+            if (_session?.CommittedItem != null && _session.CommittedItem.Projection != VideoProjectionMode.Auto)
+            {
+                _session.CommittedItem.Projection = screenController.IsCurvedEnabled ? VideoProjectionMode.Flat2D : VideoProjectionMode.Curved2D;
+                ApplyProjection(_session.CommittedItem);
+                return;
+            }
             if (screenController != null)
             {
                 screenController.ToggleCurved();
                 Debug.Log("[PhotonR4] Curved=" + screenController.IsCurvedEnabled);
+                SyncVideoCompositionContext();
                 RefreshHudState();
             }
         }
@@ -1996,6 +2099,7 @@ namespace PhotonVR.UI
             if (screenController != null)
             {
                 screenController.SetEdgeFeatherWidth(shortEdgeFrac);
+                NotifyDisplayVisualParamsChanged();
                 Debug.Log("[PhotonR4] FeatherWidth=" + shortEdgeFrac.ToString("F4"));
             }
         }
@@ -2009,8 +2113,9 @@ namespace PhotonVR.UI
             }
         }
 
-        private void RecenterScreen()
+        public void RecenterScreen()
         {
+            if (InPanorama) { panorama.Recenter(); return; }
             if (screenController != null && screenController.IsDocked && environmentController != null && mainCamera != null)
             {
                 // Docked: bring the whole room (and its TV) back in front of the viewer.
@@ -2034,6 +2139,7 @@ namespace PhotonVR.UI
             _flipYDiagnostic = !_flipYDiagnostic;
             if (screenController != null) screenController.SetFlipY(_flipYDiagnostic);
             if (ambientSampler != null) ambientSampler.SetFlipY(_flipYDiagnostic);
+            NotifyDisplayVisualParamsChanged();
             RefreshHudState();
         }
 
@@ -2088,7 +2194,7 @@ namespace PhotonVR.UI
 
             if (rayInteractor != null)
             {
-                rayInteractor.SetExclusiveModalRoot(qrLoginController.ModalRootTransform);
+                rayInteractor.SetExclusiveModalRoot(qrLoginController.ModalRootTransform, qrLoginController.Close);
             }
             RefreshHudState();
         }
@@ -2178,14 +2284,24 @@ namespace PhotonVR.UI
             }
         }
 
+        private void OnVideoSamplingPathChanged(VideoCompositionSnapshot snapshot)
+        {
+            // Use the transition event. Reading CurrentSnapshot in the frame loop would clone it.
+            if (videoBackend != null)
+                videoBackend.SetUnderlaySampling(snapshot.IsLayerActive && !snapshot.IsLiveDirectSurfaceActive);
+        }
+
         private void OnRenderTextureChanged(RenderTexture rt)
         {
             if (screenController != null) screenController.SetVideoTexture(rt);
+            if (InPanorama) panorama.SetTexture(rt);
+            NotifyDisplayRenderTextureChanged(rt);
         }
 
         private void OnGeometryCommitted(int w, int h, int rot, float par)
         {
             if (screenController != null) screenController.SetVideoGeometry(w, h, rot, par);
+            NotifyDisplayGeometryCommitted(w, h);
             if (ambientSampler != null && w > 0 && h > 0)
             {
                 int normRot = ((rot % 360) + 360) % 360;
@@ -2313,7 +2429,7 @@ namespace PhotonVR.UI
             }
             if (btnAmbilight != null && ambientSampler != null)
             {
-                btnAmbilight.IsActive = ambientSampler.AmbientEnabled;
+                btnAmbilight.IsActive = ambientSampler.AmbientEnabled && ambientSampler.AmbientIntensity > 0f;
                 btnAmbilight.SetLabel(ambientSampler.GetModeDisplayName());
             }
             if (btnCurved != null) btnCurved.IsActive = screenController != null && screenController.IsCurvedEnabled;
@@ -2328,7 +2444,9 @@ namespace PhotonVR.UI
             }
             if (btnMore != null && moreMenuRoot != null)
             {
-                btnMore.IsActive = moreMenuRoot.activeSelf;
+                btnMore.IsActive = moreMenuRoot.activeSelf
+                    || (advancedMenuRoot != null && advancedMenuRoot.activeSelf)
+                    || (displaySettingsPanel != null && displaySettingsPanel.gameObject.activeSelf);
             }
             if (btnImmersive != null)
             {
@@ -2422,6 +2540,8 @@ namespace PhotonVR.UI
 
         private void OnDestroy()
         {
+            RestoreEyeScale();
+            CancelImport();
             if (_boundDouyinSource != null)
             {
                 _boundDouyinSource.AuthSessionExpired -= OnDouyinAuthSessionExpired;
@@ -2430,7 +2550,11 @@ namespace PhotonVR.UI
             }
             ResetTimeline();
             DisposeLiveSystem();
-            if (rayInteractor != null) rayInteractor.VideoSwipeRequested -= OnVideoSwipe;
+            if (rayInteractor != null)
+            {
+                rayInteractor.VideoSwipeRequested -= OnVideoSwipe;
+                rayInteractor.VideoTapRequested -= OnVideoTap;
+            }
             Application.lowMemory -= OnLowMemory;
             CancelPreload();
             DiscoveryImage.DeferDownloads = false;
@@ -2440,7 +2564,10 @@ namespace PhotonVR.UI
             SaveCurrentProgress();
             if (hudVisibility != null) hudVisibility.VisibilityChanged -= OnHudVisibilityChanged;
             if (environmentController != null) environmentController.SceneOrEdgeChanged -= OnEnvironmentOrEdgeChanged;
+            PhotonFrostedGlassFeature.IsHudLayerVisible = true;
+            if (videoCompositionController != null) videoCompositionController.StateChanged -= OnVideoSamplingPathChanged;
             if (videoBackend != null) videoBackend.RenderTextureChanged -= OnRenderTextureChanged;
+            DisposeDisplaySystems();
             if (_session != null)
             {
                 _session.BeforeSwitchHandover -= OnBeforeSwitchHandover;

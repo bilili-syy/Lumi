@@ -57,6 +57,7 @@ Shader "PhotonVR/AmbientEdgeGlow"
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
+            float _IsUnderlayVideo, _PhotonIsMR;
             TEXTURE2D(_NearEdgeTex);
             SAMPLER(sampler_NearEdgeTex);
             TEXTURE2D(_FarEdgeTex);
@@ -146,7 +147,10 @@ Shader "PhotonVR/AmbientEdgeGlow"
                     discard;
                 }
 
-                float underlapMask = smoothstep(innerCut, innerFull - 0.002, dist);
+                // Eye-buffer light must start outside the hidden video surface (order -1).
+                float underlapMask = _IsUnderlayVideo > .5
+                    ? smoothstep(0.0, max(.003, fwidth(dist)), dist)
+                    : smoothstep(innerCut, innerFull - 0.002, dist);
                 float dOut = max(dist, 0.0);
 
                 // Smooth outer zero before outer ring edge -> zero visible box outline
@@ -176,8 +180,11 @@ Shader "PhotonVR/AmbientEdgeGlow"
                 float colorPresence = smoothstep(0.015, 0.20, max(luma, maxCh * 0.85));
 
                 // Distance-governed premultiplied optical scatter: uniform silky halo across all 4 edges & corners, zero opaque paint cloud
-                float glowStrength = saturate(totalW * 0.62) * colorPresence * underlapMask * outerFade;
-                float alpha        = saturate(totalW * 0.56) * colorPresence * underlapMask * outerFade;
+                float visibility = colorPresence * underlapMask * outerFade;
+                // Soft shoulder retains slider contrast above 100% without clipping the rim.
+                float mrStrength = 1.0 - exp2(-2.1 * totalW);
+                float glowStrength = lerp(saturate(totalW * .62), mrStrength, _PhotonIsMR) * visibility;
+                float alpha = lerp(saturate(totalW * .56), mrStrength, _PhotonIsMR) * visibility;
 
                 if (glowStrength <= 0.002 && alpha <= 0.002)
                 {

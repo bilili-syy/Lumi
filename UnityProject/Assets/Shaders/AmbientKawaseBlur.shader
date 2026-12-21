@@ -39,17 +39,21 @@ Shader "PhotonVR/AmbientKawaseBlur"
         {
             float4 positionOS : POSITION;
             float2 uv         : TEXCOORD0;
+            UNITY_VERTEX_INPUT_INSTANCE_ID
         };
 
         struct Varyings
         {
             float4 positionCS : SV_POSITION;
             float2 uv         : TEXCOORD0;
+            UNITY_VERTEX_OUTPUT_STEREO
         };
 
         Varyings Vert(Attributes IN)
         {
             Varyings OUT;
+            UNITY_SETUP_INSTANCE_ID(IN);
+            UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(OUT);
             OUT.positionCS = TransformObjectToHClip(IN.positionOS.xyz);
             OUT.uv = IN.uv;
             return OUT;
@@ -85,9 +89,11 @@ Shader "PhotonVR/AmbientKawaseBlur"
             HLSLPROGRAM
             #pragma vertex Vert
             #pragma fragment FragKawase2D
+            #pragma multi_compile_instancing
 
             half4 FragKawase2D(Varyings IN) : SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(IN);
                 float2 d = _MainTex_TexelSize.xy * (_TexelOffset + 0.5);
                 half3 c = 0;
                 c += SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, IN.uv + float2(-d.x, -d.y)).rgb;
@@ -106,9 +112,11 @@ Shader "PhotonVR/AmbientKawaseBlur"
             HLSLPROGRAM
             #pragma vertex Vert
             #pragma fragment FragTemporal
+            #pragma multi_compile_instancing
 
             half4 FragTemporal(Varyings IN) : SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(IN);
                 half3 curr = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, IN.uv).rgb;
                 half3 prev = SAMPLE_TEXTURE2D(_PrevTex, sampler_PrevTex, IN.uv).rgb;
                 half3 blended = lerp(prev, curr, (half)_BlendAlpha);
@@ -131,9 +139,11 @@ Shader "PhotonVR/AmbientKawaseBlur"
             HLSLPROGRAM
             #pragma vertex Vert
             #pragma fragment FragEdgeExtract
+            #pragma multi_compile_instancing
 
             half4 FragEdgeExtract(Varyings IN) : SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(IN);
                 float u = IN.uv.x;
                 int row = (int)floor(IN.uv.y * 4.0);
                 float aspect = max(_AspectRatio, 0.1);
@@ -170,9 +180,11 @@ Shader "PhotonVR/AmbientKawaseBlur"
             HLSLPROGRAM
             #pragma vertex Vert
             #pragma fragment FragEdgeBlur1D
+            #pragma multi_compile_instancing
 
             half4 FragEdgeBlur1D(Varyings IN) : SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(IN);
                 float dx = _MainTex_TexelSize.x * _TexelOffset;
                 float y = IN.uv.y;
 
@@ -185,6 +197,21 @@ Shader "PhotonVR/AmbientKawaseBlur"
                 c += SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, float2(saturate(IN.uv.x + dx * 3.0), y)).rgb * 0.06h;
 
                 return half4(c, 1.0h);
+            }
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "DisplayOrientedTint"
+            HLSLPROGRAM
+            #pragma vertex Vert
+            #pragma fragment FragDisplay
+            #pragma multi_compile_instancing
+            half4 FragDisplay(Varyings IN) : SV_Target
+            {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(IN);
+                return SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, ApplyDisplayUV(IN.uv, _RotationDeg, _FlipY));
             }
             ENDHLSL
         }

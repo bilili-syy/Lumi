@@ -1,0 +1,27 @@
+{
+  "name": "PhotonVR.Tests.EditMode.Rendering",
+  "rootNamespace": "PhotonVR.Tests.Rendering",
+  "references": [
+    "PhotonVR.Core",
+    "PhotonVR.Runtime",
+    "PhotonVR.Rendering.LayerSettings",
+    "Unity.XR.CompositionLayers",
+    "UnityEngine.TestRunner",
+    "UnityEditor.TestRunner"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": true,
+  "precompiledReferences": [
+    "nunit.framework.dll"
+  ],
+  "autoReferenced": false,
+  "defineConstraints": [
+    "UNITY_INCLUDE_TESTS"
+  ],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

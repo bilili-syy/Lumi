@@ -27,7 +27,14 @@ namespace PhotonVR.Playback
         [SerializeField] private float prepareTimeoutSeconds = 15.0f;
         [SerializeField] private float livePrepareTimeoutSeconds = 20.0f;
         [SerializeField] private float firstFrameWatchdogSeconds = 6.0f;
-        [SerializeField] private int maxRenderTextureDimension = 3840;
+        private int maxRenderTextureDimension = 8192;
+        private bool _packedStereo;
+
+        public void SetPackedStereo(bool packed)
+        {
+            _packedStereo = packed;
+            if (_renderTexture != null) ApplyVideoSampler();
+        }
 
         private const int MaxPooledRenderTextures = 4;
 
@@ -41,6 +48,8 @@ namespace PhotonVR.Playback
         public int PreloadHits { get; private set; }
         public bool NextPrepared => _standbyItem != null && !_standbyFailed && _standby != null && _standby.isPrepared;
         private RenderTexture _renderTexture;
+        private bool _underlaySampling;
+        private bool _videoMipsDirty;
         private readonly List<RenderTexture> _rtPool = new List<RenderTexture>(MaxPooledRenderTextures);
 
         private long _activeRequestId = -1;
@@ -82,12 +91,15 @@ namespace PhotonVR.Playback
         private const int LiveStatePinnedWidthIdx = 9;
         private const int LiveStatePinnedHeightIdx = 10;
         private const int LiveStatePinnedByteCountIdx = 11;
-        private const int LiveStateIntCount = 12;
+        private const int LiveStateMilliFpsIdx = 12;
+        private const int LiveStateIntCount = 13;
 
         private const int LiveFlagPrepared = 1;
         private const int LiveFlagPlaying = 2;
         private const int LiveFlagEnded = 4;
         private const int LiveFlagHasError = 8;
+        private const int LiveFlagDirectSurfaceActive = LiveDirectSurfaceCoordinator.FlagDirectSurfaceActive;
+        private const int LiveFlagDirectFirstFrame = LiveDirectSurfaceCoordinator.FlagDirectFirstFrame;
 
         private const int LiveFrameSlotCount = 3;
         private const int MaxPooledLiveTextures = 2;
@@ -99,8 +111,12 @@ namespace PhotonVR.Playback
         private IntPtr _mAcquireLatestFrameSlot;
         private IntPtr _mGetFrameSlotBuffer;
         private IntPtr _mReleaseFrameSlot;
+        private IntPtr _mSetExternalSurface;
+        private IntPtr _mClearExternalSurfaceSync;
         private readonly jvalue[] _jniArgs0 = new jvalue[0];
         private readonly jvalue[] _jniIntArg1 = new jvalue[1];
+        private readonly jvalue[] _jniBindSurfaceArgs3 = new jvalue[3];
+        private readonly jvalue[] _jniClearSurfaceArgs2 = new jvalue[2];
 
         private IntPtr _stateBufGlobalRef;
         private NativeArray<byte> _stateBytes;
@@ -121,6 +137,8 @@ namespace PhotonVR.Playback
         private int _expectedLiveGeneration;
 #endif
 
+        private LiveDirectSurfaceCoordinator _liveDirectCoordinator;
+
         public PlaybackTelemetry Telemetry { get; set; }
         public long LastAttemptRequestId { get { return _activeRequestId; } }
         public long LastRenderedFrameIndex { get { return _lastFrameIndex; } }
@@ -133,10 +151,49 @@ namespace PhotonVR.Playback
 
         public string BackendName { get { return "PathA_UnityVideoPlayer_RenderTexture"; } }
         public PlaybackOutputType OutputType { get { return PlaybackOutputType.SampleableTexture; } }
-        public bool CanSampleTexture { get { return _renderTexture != null; } }
-        public bool HasRenderedFrameForCurrentVideo { get { return _firstFrameReported && _renderTexture != null; } }
+        public float DetectedVideoFrameRate
+        {
+            get
+            {
+                if (!_firstFrameReported || _activeItem == null) return 0f;
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+                if (_usingNativeLivePlayer)
+                    return _stateBufferReady && _stateInts[LiveStateGenerationIdx] == _expectedLiveGeneration
+                        ? _stateInts[LiveStateMilliFpsIdx] * 0.001f : 0f;
+#endif
+                return _videoPlayer != null && _videoPlayer.isPrepared ? _videoPlayer.frameRate : 0f;
+            }
+        }
+
+        public bool CanSampleTexture { get { return _renderTexture != null && !IsLiveDirectSurfaceActive; } }
+        public bool HasRenderedFrameForCurrentVideo { get { return _firstFrameReported && (_renderTexture != null || IsLiveDirectSurfaceActive); } }
         public RenderTexture OutputTexture { get { return _renderTexture; } }
         public bool HasNewFrameSinceLastConsume { get { return _hasNewFrameThisTick; } }
+
+        // Phase C Live Direct Android Surface API (compiles on Quest, PICO, Editor; default OFF)
+        public bool IsNativeLivePlayerActive
+        {
+            get
+            {
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+                return _usingNativeLivePlayer;
+#else
+                return false;
+#endif
+            }
+        }
+        public bool IsLiveDirectSurfaceActive { get { return _liveDirectCoordinator != null && _liveDirectCoordinator.IsDirectSurfaceBound; } }
+        public bool HasLiveDirectFirstFrame { get { return _liveDirectCoordinator != null && _liveDirectCoordinator.IsDirectFirstFrameReported; } }
+        public int ActiveLiveGeneration { get { return _liveDirectCoordinator != null ? _liveDirectCoordinator.ActiveLiveGeneration : 0; } }
+        public int ActiveLiveDirectSurfaceGeneration { get { return _liveDirectCoordinator != null ? _liveDirectCoordinator.BoundSurfaceGeneration : 0; } }
+        public long LiveReadbackUploadCount { get { return _liveDirectCoordinator != null ? _liveDirectCoordinator.TotalReadbackUploads : 0L; } }
+        public long LiveReadbackUploadsWhileDirect { get { return _liveDirectCoordinator != null ? _liveDirectCoordinator.ReadbackUploadsWhileDirect : 0L; } }
+        public long LiveDirectBindCount { get { return _liveDirectCoordinator != null ? _liveDirectCoordinator.DirectBindCount : 0L; } }
+        public long LiveDirectUnbindCount { get { return _liveDirectCoordinator != null ? _liveDirectCoordinator.DirectUnbindCount : 0L; } }
+        public string LiveDirectFallbackReason { get { return _liveDirectCoordinator != null ? _liveDirectCoordinator.LastFallbackReason : ""; } }
+
+        public event Action<long, int> LiveDirectFirstFrameReady;
+        public event Action<long, int, string> LiveDirectSurfaceFallbackRequested;
 
         private bool _isSeeking;
         private double _pendingSeekTargetSec;
@@ -193,16 +250,118 @@ namespace PhotonVR.Playback
 
         private void Awake()
         {
-            // Auto-upgrade legacy serialized 1920 cap from pre-4K scenes so 2K/4K sources are not downscaled.
-            if (maxRenderTextureDimension == 1920)
-            {
-                maxRenderTextureDimension = 3840;
-            }
+            maxRenderTextureDimension = Mathf.Min(8192, SystemInfo.maxTextureSize);
             _videoPlayer = GetComponent<VideoPlayer>();
             _audioSource = GetComponent<AudioSource>();
 
             ConfigurePlayer(_videoPlayer, _audioSource);
             BindForeground();
+            EnsureLiveDirectCoordinator();
+        }
+
+        private void EnsureLiveDirectCoordinator()
+        {
+            if (_liveDirectCoordinator != null) return;
+            _liveDirectCoordinator = new LiveDirectSurfaceCoordinator(new BackendLiveDirectSurfaceBridge(this));
+            _liveDirectCoordinator.DirectFirstFrameArrived += HandleLiveDirectFirstFrameArrived;
+            _liveDirectCoordinator.DirectFallbackTriggered += HandleLiveDirectFallbackTriggered;
+        }
+
+        private void HandleLiveDirectFirstFrameArrived(long requestId, int surfaceGeneration)
+        {
+            if (requestId <= 0 || requestId != _activeRequestId || requestId != _boundPreparedRequestId)
+            {
+                return;
+            }
+            if (!_firstFrameSubmitted)
+            {
+                _firstFrameSubmitted = true;
+                _pendingRenderCommitRequestId = requestId;
+                if (Telemetry != null)
+                {
+                    Telemetry.Record(TelemetryStage.FirstFrameSubmitted, requestId, requestId);
+                }
+                if (FirstFrameSubmitted != null)
+                {
+                    FirstFrameSubmitted(requestId);
+                }
+            }
+            LiveDirectFirstFrameReady?.Invoke(requestId, surfaceGeneration);
+        }
+
+        private void HandleLiveDirectFallbackTriggered(long requestId, int surfaceGeneration, string reason)
+        {
+            Debug.LogWarning("[UnityVideoPlayerBackend] Live direct surface fallback req=" + requestId
+                + " surfGen=" + surfaceGeneration + " reason=" + reason);
+            LiveDirectSurfaceFallbackRequested?.Invoke(requestId, surfaceGeneration, reason);
+        }
+
+        public bool TryBindLiveDirectAndroidSurface(
+            IntPtr surfaceJObject,
+            int surfaceGeneration,
+            long expectedRequestId,
+            out string failureReason)
+        {
+            EnsureLiveDirectCoordinator();
+            return _liveDirectCoordinator.TryBindSurface(surfaceJObject, surfaceGeneration, expectedRequestId, out failureReason);
+        }
+
+        public void UnbindLiveDirectAndroidSurfaceSync(int surfaceGeneration, string reason)
+        {
+            if (_liveDirectCoordinator == null) return;
+            bool restoreInternal = IsNativeLivePlayerActive && _activeRequestId > 0;
+            _liveDirectCoordinator.UnbindSurfaceSync(surfaceGeneration, restoreInternal, reason);
+        }
+
+        public void SetLiveDirectFirstFrameTimeoutSeconds(float seconds)
+        {
+            EnsureLiveDirectCoordinator();
+            _liveDirectCoordinator.FirstFrameTimeoutSeconds = seconds;
+        }
+
+        public string FormatLiveDirectDiagnosticLine()
+        {
+            return _liveDirectCoordinator != null
+                ? _liveDirectCoordinator.FormatDiagnosticLine()
+                : "LiveDirect=uninitialized";
+        }
+
+        private sealed class BackendLiveDirectSurfaceBridge : ILiveDirectSurfaceBridge
+        {
+            private readonly UnityVideoPlayerBackend _owner;
+
+            public BackendLiveDirectSurfaceBridge(UnityVideoPlayerBackend owner)
+            {
+                _owner = owner;
+            }
+
+            public bool TryBindExternalSurface(IntPtr surfaceHandle, int surfaceGeneration, int expectedLiveGeneration, out string failureReason)
+            {
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+                return _owner.TryBindNativeLiveExternalSurfaceJni(surfaceHandle, surfaceGeneration, expectedLiveGeneration, out failureReason);
+#else
+                failureReason = "android_live_player_unavailable";
+                return false;
+#endif
+            }
+
+            public void ClearExternalSurfaceSync(int expectedSurfaceGeneration, bool restoreInternalSurface)
+            {
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+                _owner.ClearNativeLiveExternalSurfaceJni(expectedSurfaceGeneration, restoreInternalSurface);
+#endif
+            }
+
+            public bool ReadLiveFlags(out int flags, out int currentLiveGeneration)
+            {
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+                return _owner.ReadNativeLiveFlagsJni(out flags, out currentLiveGeneration);
+#else
+                flags = 0;
+                currentLiveGeneration = 0;
+                return false;
+#endif
+            }
         }
 
         private static void ConfigurePlayer(VideoPlayer player, AudioSource audio)
@@ -605,6 +764,18 @@ namespace PhotonVR.Playback
                     throw new MissingMethodException("AndroidLivePlayer.releaseFrameSlot(I)V");
                 }
 
+                // Phase C optional direct Android Surface JNI methods (gracefully disabled if missing)
+                _mSetExternalSurface = AndroidJNI.GetMethodID(_livePlayerRawClass, "setExternalSurface", "(Ljava/lang/Object;II)Z");
+                if (ClearJniExceptionIfAny("GetMethodID(setExternalSurface)"))
+                {
+                    _mSetExternalSurface = IntPtr.Zero;
+                }
+                _mClearExternalSurfaceSync = AndroidJNI.GetMethodID(_livePlayerRawClass, "clearExternalSurfaceSync", "(IZ)V");
+                if (ClearJniExceptionIfAny("GetMethodID(clearExternalSurfaceSync)"))
+                {
+                    _mClearExternalSurfaceSync = IntPtr.Zero;
+                }
+
                 IntPtr localStateBuf = AndroidJNI.CallObjectMethod(_livePlayerRawObj, _mGetStateBuffer, _jniArgs0);
                 if (ClearJniExceptionIfAny("getStateBuffer") || localStateBuf == IntPtr.Zero)
                 {
@@ -784,15 +955,82 @@ namespace PhotonVR.Playback
         {
             if (src == null || dst == null) return false;
             if (src.width != dst.width || src.height != dst.height) return false;
-            // RenderTexture.GenerateMips() requires autoGenerateMips == false on Unity/Vulkan;
-            // when autoGenerateMips is enabled, Graphics.Blit populates mip 0 and generates the full mip chain automatically.
-            if (dst.useMipMap && dst.autoGenerateMips) return false;
+            if (dst.antiAliasing != 1 || !dst.IsCreated()) return false;
             if ((SystemInfo.copyTextureSupport & CopyTextureSupport.TextureToRT) == 0) return false;
             return src.graphicsFormat == dst.graphicsFormat;
         }
 
+        private bool TryBindNativeLiveExternalSurfaceJni(
+            IntPtr surfaceHandle,
+            int surfaceGeneration,
+            int expectedLiveGeneration,
+            out string failureReason)
+        {
+            failureReason = "";
+            if (!_usingNativeLivePlayer || _androidLivePlayer == null || !_stateBufferReady || _livePlayerRawObj == IntPtr.Zero)
+            {
+                failureReason = "live_player_not_ready";
+                return false;
+            }
+            if (_mSetExternalSurface == IntPtr.Zero || _mClearExternalSurfaceSync == IntPtr.Zero)
+            {
+                failureReason = "direct_surface_jni_missing";
+                return false;
+            }
+            if (surfaceHandle == IntPtr.Zero || surfaceGeneration <= 0)
+            {
+                failureReason = "invalid_surface_handle";
+                return false;
+            }
+            _jniBindSurfaceArgs3[0].l = surfaceHandle;
+            _jniBindSurfaceArgs3[1].i = surfaceGeneration;
+            _jniBindSurfaceArgs3[2].i = expectedLiveGeneration;
+            bool ok = AndroidJNI.CallBooleanMethod(_livePlayerRawObj, _mSetExternalSurface, _jniBindSurfaceArgs3);
+            _jniBindSurfaceArgs3[0].l = IntPtr.Zero;
+            if (ClearJniExceptionIfAny("setExternalSurface"))
+            {
+                failureReason = "set_external_surface_jni_exception";
+                return false;
+            }
+            if (!ok)
+            {
+                failureReason = "set_external_surface_rejected";
+                return false;
+            }
+            return true;
+        }
+
+        private void ClearNativeLiveExternalSurfaceJni(int expectedSurfaceGeneration, bool restoreInternalSurface)
+        {
+            if (_androidLivePlayer == null || _livePlayerRawObj == IntPtr.Zero || _mClearExternalSurfaceSync == IntPtr.Zero)
+            {
+                return;
+            }
+            _jniClearSurfaceArgs2[0].i = expectedSurfaceGeneration;
+            _jniClearSurfaceArgs2[1].z = restoreInternalSurface;
+            AndroidJNI.CallVoidMethod(_livePlayerRawObj, _mClearExternalSurfaceSync, _jniClearSurfaceArgs2);
+            ClearJniExceptionIfAny("clearExternalSurfaceSync");
+        }
+
+        private bool ReadNativeLiveFlagsJni(out int flags, out int currentLiveGeneration)
+        {
+            if (!_usingNativeLivePlayer || !_stateBufferReady)
+            {
+                flags = 0;
+                currentLiveGeneration = 0;
+                return false;
+            }
+            Thread.MemoryBarrier();
+            flags = _stateInts[LiveStateFlagsIdx];
+            currentLiveGeneration = _stateInts[LiveStateGenerationIdx];
+            return true;
+        }
+
         private void DisposeNativeLivePlayer()
         {
+            _liveDirectCoordinator?.UnbindSurfaceSync(0, restoreInternalSurface: false, reason: "dispose_live_player");
+            _liveDirectCoordinator?.NotifyLiveStopped(unbindExternalSurface: false);
+
             _usingNativeLivePlayer = false;
             _nativeLiveIsPlaying = false;
             _expectedLiveGeneration = 0;
@@ -803,6 +1041,8 @@ namespace PhotonVR.Playback
             _mAcquireLatestFrameSlot = IntPtr.Zero;
             _mGetFrameSlotBuffer = IntPtr.Zero;
             _mReleaseFrameSlot = IntPtr.Zero;
+            _mSetExternalSurface = IntPtr.Zero;
+            _mClearExternalSurfaceSync = IntPtr.Zero;
 
             if (_androidLivePlayer != null)
             {
@@ -871,6 +1111,8 @@ namespace PhotonVR.Playback
                 _androidLivePlayer.Call("prepare", url);
                 Thread.MemoryBarrier();
                 _expectedLiveGeneration = _stateInts[LiveStateGenerationIdx];
+                EnsureLiveDirectCoordinator();
+                _liveDirectCoordinator.NotifyLivePrepareStarted(requestId, _expectedLiveGeneration);
             }
             catch (Exception ex)
             {
@@ -899,6 +1141,7 @@ namespace PhotonVR.Playback
         private void StopNativeLivePlayerOnly()
         {
             bool wasUsing = _usingNativeLivePlayer;
+            _liveDirectCoordinator?.NotifyLiveStopped(unbindExternalSurface: true);
             _usingNativeLivePlayer = false;
             _nativeLiveIsPlaying = false;
             _nativeLivePreparedReported = false;
@@ -1028,6 +1271,36 @@ namespace PhotonVR.Playback
                     return;
                 }
 
+                // Phase C: tick direct Android Surface state & timeout; while direct Surface is active,
+                // keep VideoGeometryReady synced (e.g. quality switch) and STOP all readback/upload/Blit!
+                EnsureLiveDirectCoordinator();
+                _liveDirectCoordinator.Tick(Time.unscaledDeltaTime, prepared, _nativeLiveIsPlaying, Application.isFocused);
+                if (!_usingNativeLivePlayer || _activeRequestId != req || !_stateBufferReady ||
+                    _stateInts[LiveStateGenerationIdx] != _expectedLiveGeneration)
+                {
+                    return;
+                }
+
+                flags = _stateInts[LiveStateFlagsIdx];
+                if (_liveDirectCoordinator.ShouldSkipReadbackUpload() || (flags & LiveFlagDirectSurfaceActive) != 0)
+                {
+                    int directW = _stateInts[LiveStateVideoWidthIdx];
+                    int directH = _stateInts[LiveStateVideoHeightIdx];
+                    if (directW > 0 && directH > 0 &&
+                        (!_nativeLiveGeometryReported || VideoWidth != directW || VideoHeight != directH))
+                    {
+                        VideoWidth = directW;
+                        VideoHeight = directH;
+                        _nativeLiveGeometryReported = true;
+                        int rot = _activeItem != null ? _activeItem.RotationDegrees : 0;
+                        if (VideoGeometryReady != null)
+                        {
+                            VideoGeometryReady(req, directW, directH, rot, 1.0f);
+                        }
+                    }
+                    return;
+                }
+
                 int seq = _stateInts[LiveStateFrameSeqIdx];
                 if (seq == 0 && _nativeLiveFrameSeq != 0)
                 {
@@ -1078,22 +1351,20 @@ namespace PhotonVR.Playback
                     if (CanCopyTextureToRenderTexture(_nativeLiveTexture, _renderTexture))
                     {
                         Graphics.CopyTexture(_nativeLiveTexture, 0, 0, _renderTexture, 0, 0);
-                        if (_renderTexture.useMipMap)
-                        {
-                            _renderTexture.GenerateMips();
-                        }
                     }
                     else
                     {
                         RenderTexture prevActive = RenderTexture.active;
-                        Graphics.Blit(_nativeLiveTexture, _renderTexture);
-                        RenderTexture.active = prevActive;
+                        try { Graphics.Blit(_nativeLiveTexture, _renderTexture); }
+                        finally { RenderTexture.active = prevActive; }
                     }
+                    OnVideoTextureWritten();
 
                     uploadedSeq = pinnedSeq > 0 ? pinnedSeq : seq;
                     uploadedFw = fw;
                     uploadedFh = fh;
                     uploaded = true;
+                    _liveDirectCoordinator?.RecordReadbackUpload();
                 }
                 finally
                 {
@@ -1498,6 +1769,13 @@ namespace PhotonVR.Playback
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
             DisposeNativeLivePlayer();
 #endif
+            if (_liveDirectCoordinator != null)
+            {
+                _liveDirectCoordinator.DirectFirstFrameArrived -= HandleLiveDirectFirstFrameArrived;
+                _liveDirectCoordinator.DirectFallbackTriggered -= HandleLiveDirectFallbackTriggered;
+                _liveDirectCoordinator.Dispose();
+                _liveDirectCoordinator = null;
+            }
             if (_videoPlayer != null)
             {
                 _videoPlayer.targetTexture = null;
@@ -1608,6 +1886,7 @@ namespace PhotonVR.Playback
                 return;
             }
             _lastFrameIndex = frameIdx;
+            OnVideoTextureWritten();
             _hasNewFrameThisTick = true;
 
             if (!_firstFrameSubmitted)
@@ -1660,6 +1939,36 @@ namespace PhotonVR.Playback
             }
         }
 
+        // Keep the decoder target bound across layer/mesh transitions, including paused frames.
+        internal void SetUnderlaySampling(bool active)
+        {
+            if (_underlaySampling == active) return;
+            _underlaySampling = active;
+            if (_renderTexture == null) return;
+            ApplyVideoSampler();
+            if (!active && _videoMipsDirty && _renderTexture.IsCreated())
+            {
+                _renderTexture.GenerateMips();
+                _videoMipsDirty = false;
+            }
+        }
+
+        private void ApplyVideoSampler()
+        {
+            // The oriented underlay bake is 1:1. Bias implicit LOD reads (including glass tint) to mip 0.
+            _renderTexture.mipMapBias = _underlaySampling ? -_renderTexture.mipmapCount : 0f;
+            _renderTexture.filterMode = _underlaySampling ? FilterMode.Bilinear : FilterMode.Trilinear;
+            // Packed stereo uses a bounded isotropic footprint inside each eye.
+            _renderTexture.anisoLevel = _underlaySampling ? 0 : _packedStereo ? 1 : 8;
+        }
+
+        private void OnVideoTextureWritten()
+        {
+            if (_renderTexture == null || !_renderTexture.useMipMap) return;
+            _videoMipsDirty = _underlaySampling;
+            if (!_underlaySampling) _renderTexture.GenerateMips();
+        }
+
         private void EnsureRenderTexture(int videoWidth, int videoHeight)
         {
             int targetW = videoWidth;
@@ -1687,7 +1996,13 @@ namespace PhotonVR.Playback
                 {
                     if (_rtPool[i] == previous) { alreadyInPool = true; break; }
                 }
-                if (!alreadyInPool)
+                // A single 8K RGBA mip chain can exceed 170 MiB. Don't keep four of them idle.
+                if (!alreadyInPool && (long)previous.width * previous.height > 4096L * 2160)
+                {
+                    previous.Release();
+                    Destroy(previous);
+                }
+                else if (!alreadyInPool)
                 {
                     if (_rtPool.Count >= MaxPooledRenderTextures)
                     {
@@ -1727,15 +2042,15 @@ namespace PhotonVR.Playback
                 {
                     name = "VideoPathA_RT_" + targetW + "x" + targetH,
                     wrapMode = TextureWrapMode.Clamp,
-                    filterMode = FilterMode.Trilinear,
                     useMipMap = true,
-                    autoGenerateMips = true,
-                    anisoLevel = 8
+                    autoGenerateMips = false
                 };
                 _renderTexture.Create();
                 RenderTextureAllocationCount++;
             }
 
+            _videoMipsDirty = false;
+            ApplyVideoSampler();
             if (RenderTextureChanged != null)
             {
                 RenderTextureChanged(_renderTexture);

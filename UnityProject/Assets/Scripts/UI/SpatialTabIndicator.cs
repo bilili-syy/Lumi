@@ -20,11 +20,6 @@ namespace PhotonVR.UI
         private static readonly int PropBorderWidth = Shader.PropertyToID("_BorderWidth");
 
         // High-contrast smoked-slate glass active pill + crisp bright rim + pure white bold text (>= 5:1 even on bright sky!)
-        private static readonly Color TextBright = new Color(1.00f, 1.00f, 1.00f, 1.00f);
-        private static readonly Color TextDim = new Color(0.79f, 0.84f, 0.91f, 0.94f);
-        private static readonly Color PillBaseTint = new Color(0.39f, 0.52f, 0.60f, 0.54f);
-        private static readonly Color PillLoadingTint = new Color(0.19f, 0.66f, 0.68f, 0.66f);
-        private static readonly Color PillRimColor = new Color(0.78f, 0.96f, 1.00f, 0.24f);
 
         private const float SlideDurationSec = 0.16f;
         private const float LoadingIndicatorDelaySec = 0.25f;
@@ -86,8 +81,8 @@ namespace PhotonVR.UI
         {
             if (channelPosition == null) return;
             bool loading = _isCandidateLoading && _loadingElapsed >= LoadingIndicatorDelaySec;
-            channelPosition.text = loading ? "加载中…" : _positionText;
-            channelPosition.color = loading ? new Color(.68f,1f,.93f) : TextDim;
+            channelPosition.color = loading ? UiColor.TextPrimary : UiColor.TextSecondary;
+            channelPosition.SetCrispText(loading ? UiStrings.Loading : _positionText);
         }
 
         private void Awake()
@@ -110,10 +105,10 @@ namespace PhotonVR.UI
             if (pillRenderer != null && pillRenderer.sharedMaterial != null)
             {
                 _pillMat = new Material(pillRenderer.sharedMaterial);
-                _pillMat.SetFloat(PropCornerRadius, 0.46f);
+                _pillMat.SetFloat(PropCornerRadius, UiRadius.Pill);
                 _pillMat.SetFloat(PropBorderWidth, 0.009f);
-                _pillMat.SetColor(PropRimColor, PillRimColor);
-                _pillMat.SetColor(PropTintColor, PillBaseTint);
+                _pillMat.SetColor(PropRimColor, UiColor.Rim);
+                _pillMat.SetColor(PropTintColor, UiColor.ButtonActive);
                 pillRenderer.sharedMaterial = _pillMat;
             }
             if (tabButtons != null && tabButtons.Length > 0)
@@ -264,16 +259,16 @@ namespace PhotonVR.UI
                     if (_loadingElapsed >= LoadingIndicatorDelaySec)
                     {
                         float pulse = ReducedMotion ? .55f : .5f - .5f * Mathf.Cos((_loadingElapsed - LoadingIndicatorDelaySec) * 5f);
-                        _pillMat.SetColor(PropTintColor, Color.Lerp(PillBaseTint, PillLoadingTint, pulse));
+                        _pillMat.SetColor(PropTintColor, Color.Lerp(UiColor.ButtonActive, UiColor.ButtonHover, pulse));
                     }
                     else
                     {
-                        _pillMat.SetColor(PropTintColor, PillBaseTint);
+                        _pillMat.SetColor(PropTintColor, UiColor.ButtonActive);
                     }
                 }
                 else
                 {
-                    Color c = PillBaseTint;
+                    Color c = UiColor.ButtonActive;
                     if (ReducedMotion && _slideProgress < 1f) c.a *= _slideProgress;
                     _pillMat.SetColor(PropTintColor, c);
                 }
@@ -300,8 +295,8 @@ namespace PhotonVR.UI
                 if (tabButtons[i] == null) continue;
                 bool highlighted = (i == _visualTargetIndex) || (_isCandidateLoading && i == _committedIndex);
                 Color col = (i == _visualTargetIndex)
-                    ? TextBright
-                    : (highlighted ? new Color(0.88f, 0.91f, 0.96f, 0.95f) : TextDim);
+                    ? UiColor.TextPrimary
+                    : (highlighted ? UiColor.WithAlpha(UiColor.TextPrimary, .95f) : UiColor.TextSecondary);
                 tabButtons[i].SetLabelColor(col);
             }
         }

@@ -61,6 +61,7 @@ Shader "PhotonVR/SpatialEnvWarmLounge"
                 float _EnvAlpha;
                 float _BounceStrength;
             CBUFFER_END
+            half _PhotonEnvExposure;
 
             float Hash21(float2 p)
             {
@@ -153,7 +154,7 @@ Shader "PhotonVR/SpatialEnvWarmLounge"
                     float poolMask = exp(-poolDist * poolDist * 1.6);
                     half3 ambBot = SAMPLE_TEXTURE2D(_PhotonAmbientTex, sampler_PhotonAmbientTex, float2(saturate(wp.x * 0.25 + 0.5), 0.18)).rgb;
                     col += (float3)ambBot * (_PhotonAmbientStrength * _BounceStrength * poolMask);
-                    return half4((half3)col, (half)(_EnvAlpha * floorFade));
+                    return half4((half3)col * _PhotonEnvExposure, (half)(_EnvAlpha * floorFade));
                 }
                 else if (_SurfaceRole < 2.5)
                 {
@@ -173,7 +174,7 @@ Shader "PhotonVR/SpatialEnvWarmLounge"
                     // Grazing warm amber uplight & side lamp highlight along wood ribs
                     float topCove = exp(-pow((1.0 - IN.uv.y) * 5.2, 2.0)) * 0.055;
                     col += _AccentColor.rgb * (warmWash * 0.095 + topCove) * lerp(0.15, 1.0, rib);
-                    return half4((half3)col, (half)(_EnvAlpha * edgeMask));
+                    return half4((half3)col * _PhotonEnvExposure, (half)(_EnvAlpha * edgeMask));
                 }
                 else
                 {
@@ -182,7 +183,7 @@ Shader "PhotonVR/SpatialEnvWarmLounge"
                     col = lerp(float3(0.045, 0.025, 0.014), _AccentColor.rgb * 0.42, 0.25 + 0.65 * vSoft);
                 }
 
-                return half4((half3)col, (half)_EnvAlpha);
+                return half4((half3)col * _PhotonEnvExposure, (half)_EnvAlpha);
             }
             ENDHLSL
         }

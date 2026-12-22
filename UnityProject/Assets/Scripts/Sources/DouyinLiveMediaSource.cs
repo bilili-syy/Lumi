@@ -707,12 +707,12 @@ namespace PhotonVR.Sources
                             ErrorMessage = "直播列表请求超时，请重试"
                         };
                     }
-                    catch (Exception ex)
+                    catch (Exception)
                     {
                         return new MediaPageResult
                         {
                             Error = PlaybackErrorKind.NetworkError,
-                            ErrorMessage = "直播列表拉取失败: " + ex.Message
+                            ErrorMessage = UiStrings.LoadLiveFailed
                         };
                     }
                 }
@@ -855,14 +855,14 @@ namespace PhotonVR.Sources
                             ErrorMessage = "直播搜索请求超时，可直接输入直播间号进入"
                         };
                     }
-                    catch (Exception ex)
+                    catch (Exception)
                     {
                         MediaPageResult fallback = TryBuildCachedFallback(keyword, reqCount, isFirstPage);
                         if (fallback != null) return fallback;
                         return new MediaPageResult
                         {
                             Error = PlaybackErrorKind.NetworkError,
-                            ErrorMessage = "直播搜索失败: " + ex.Message
+                            ErrorMessage = UiStrings.SearchLiveFailed
                         };
                     }
                 }

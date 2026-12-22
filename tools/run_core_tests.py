@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -186,6 +188,24 @@ def test_shaders_static() -> bool:
     return ok
 
 
+def test_update_permissions() -> bool:
+    directory = ROOT / 'UnityProject/Assets/Plugins/Android'
+    ok = True
+    for flavor in ('quest', 'quest.xr_only', 'pico'):
+        path = directory / f'AndroidManifest.{flavor}.xml'
+        try:
+            permissions = {e.get('{http://schemas.android.com/apk/res/android}name')
+                           for e in ET.parse(path).findall('uses-permission')}
+            if ('android.permission.REQUEST_INSTALL_PACKAGES' not in permissions
+                    or 'android.permission.INSTALL_PACKAGES' in permissions):
+                raise ValueError('expected REQUEST_INSTALL_PACKAGES only for user-confirmed installation')
+            print(f'  [PASS] {path.name} REQUEST_INSTALL_PACKAGES')
+        except (OSError, ET.ParseError, ValueError) as exc:
+            print(f'  [FAIL] {path.name}: {exc}')
+            ok = False
+    return ok
+
+
 def test_profile_isolation() -> bool:
     print("\n=== [3/4] Verify Quest -> PICO -> Quest -> Editor Manifest Isolation (T7 Prep) ===")
     switcher = ROOT / "tools" / "switch_xr_profile.py"
@@ -248,10 +268,25 @@ def test_samples_integrity() -> bool:
     return True
 
 
+def test_build_channel_info() -> bool:
+    source = (ROOT / 'UnityProject/Assets/Scripts/Core/BuildChannelInfo.cs').read_text(encoding='utf-8')
+    url = 'https://github.com/bilili-syy/Lumi/releases/latest/download/releases.json'
+    cert = 'a118930b4bc293bfe22a8edfb899a0c188850fe166a15ffc3e3418a14cc30c00'
+    # Allow only the public channel constants, fixed public certificate digest and expected URL.
+    allowed = {'quest', 'pico', 'personal', 'stable', 'com.photonvr.player.', ':', url, cert}
+    ok = (re.findall(r'\bManifestUrl\s*=\s*"([^"]+)"\s*;', source) == [url]
+          and set(re.findall(r'"([^"]*)"', source)) == allowed
+          and not re.search(r'(?i)token|password|secret|bearer|api[_-]?key|private[_-]?key|gh[pousr]_|github_pat_', source))
+    print('  [%s] BuildChannelInfo public GitHub Releases URL and credential-free constants' % ('PASS' if ok else 'FAIL'))
+    return ok
+
+
 def main() -> int:
     results = [
         test_csharp_core(),
+        test_build_channel_info(),
         test_shaders_static(),
+        test_update_permissions(),
         test_profile_isolation(),
         test_samples_integrity(),
     ]

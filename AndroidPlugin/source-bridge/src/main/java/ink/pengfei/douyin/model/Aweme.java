@@ -128,6 +128,8 @@ public class Aweme {
     public String ipAttribution = "";
     public String musicTitle = "";
     public boolean images;
+    public boolean isSpatialVideo;
+    public final Set<String> hashtags = new LinkedHashSet<>();
     public boolean isAd;
     public String videoUri = "";
     public final List<String> playUrls = new ArrayList<>();
@@ -339,6 +341,19 @@ public class Aweme {
         if (!fresh.cover.isEmpty()) cover = fresh.cover;
     }
 
+    private static boolean spatialVideo(Object meta) {
+        try {
+            if (meta instanceof String) meta = new JSONObject((String) meta);
+            if (!(meta instanceof JSONObject)) return false;
+            Object flag = ((JSONObject) meta).opt("is_spatial_video");
+            if (flag instanceof Number) return ((Number) flag).doubleValue() == 1;
+            String text = String.valueOf(flag).trim();
+            return "1".equals(text) || "true".equalsIgnoreCase(text) || "yes".equalsIgnoreCase(text);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     public static Aweme from(JSONObject o) {
         if (o == null) return null;
         Aweme a = new Aweme();
@@ -375,6 +390,7 @@ public class Aweme {
         JSONObject video = o.optJSONObject("video");
         if (video != null) {
             a.durationMs = video.optLong("duration");
+            a.isSpatialVideo = spatialVideo(video.opt("meta"));
             a.videoWidth = video.optInt("width");
             a.videoHeight = video.optInt("height");
             a.cover = firstUrl(video.optJSONObject("cover"));
@@ -430,7 +446,15 @@ public class Aweme {
             a.playUrls.addAll(urls);
         }
         JSONArray imgs = o.optJSONArray("images");
-        if (imgs != null && imgs.length() > 0) a.images = true;
+        a.images = o.optInt("aweme_type") == 68 || (imgs != null && imgs.length() > 0);
+        JSONArray extras = o.optJSONArray("text_extra");
+        for (int i = 0; extras != null && i < extras.length() && a.hashtags.size() < 12; i++) {
+            JSONObject extra = extras.optJSONObject(i);
+            Object name = extra == null ? null : extra.opt("hashtag_name");
+            if (!(name instanceof String)) continue;
+            String tag = ((String) name).trim();
+            if (!tag.isEmpty()) a.hashtags.add(tag);
+        }
         return a;
     }
 

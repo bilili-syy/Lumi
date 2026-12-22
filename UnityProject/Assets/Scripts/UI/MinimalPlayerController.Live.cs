@@ -17,8 +17,6 @@ namespace PhotonVR.UI
         private const float LiveQualityBarPadding = 0.016f;
         private const float LiveQualityBarHeight = 0.052f;
         private static readonly int PropLiveBarAspectRatio = Shader.PropertyToID("_AspectRatio");
-        private static readonly Color LiveQualityTabActiveText = new Color(1.00f, 1.00f, 1.00f, 1.00f);
-        private static readonly Color LiveQualityTabInactiveText = new Color(0.80f, 0.85f, 0.92f, 0.94f);
 
         [Header("Live Streaming Controls")]
         [SerializeField] private SpatialGlassButton btnLive;
@@ -245,7 +243,7 @@ namespace PhotonVR.UI
                     if (tabIndicator != null) tabIndicator.SetCommittedChannel(liveTabIdx, immediate: false);
                     RefreshHudState(forceSync: true);
                 },
-                showToast: ShowToast);
+                showToast: ShowChannelError);
 
             if (outcome == ChannelSwitchOutcome.CandidateFailedPreservedCurrent ||
                 outcome == ChannelSwitchOutcome.BlockedNeedLogin ||
@@ -301,12 +299,12 @@ namespace PhotonVR.UI
                 {
                     NotifyDisplaySwitchStarted(_session.CurrentSwitchSeq, isLive: true);
                     string label = FindLiveQualityLabel(item, qualityKey);
-                    ShowToast("已切换画质：" + label);
+                    ShowToast("已切换画质：" + label, FeedbackPriority.Success);
                     RefreshLiveHudVisuals(force: true);
                     return;
                 }
             }
-            ShowToast("该画质暂不可用");
+            ShowToast("该画质暂不可用", FeedbackPriority.Error);
             RefreshLiveHudVisuals(force: true);
         }
 
@@ -337,7 +335,7 @@ namespace PhotonVR.UI
                 if (tab == null || !tab.gameObject.activeSelf) continue;
                 bool active = i == activeTabIndex;
                 tab.IsActive = active;
-                tab.SetLabelColor(active ? LiveQualityTabActiveText : LiveQualityTabInactiveText);
+                tab.SetLabelColor(active ? UiColor.TextPrimary : UiColor.TextSecondary);
             }
         }
 
@@ -554,14 +552,11 @@ namespace PhotonVR.UI
 
             ResolveLiveHudHierarchy();
 
-            string badgeText = item.ViewerCount > 0
-                ? "LIVE · " + CompactCount(item.ViewerCount) + "人"
-                : "LIVE · 直播中";
+            string badgeText = item.ViewerCount > 0 ? UiFormat.LiveViewers(item.ViewerCount) : UiStrings.LiveNow;
             if (liveStatusLabel != null && (force || !string.Equals(_lastLiveBadgeText, badgeText, StringComparison.Ordinal)))
             {
                 _lastLiveBadgeText = badgeText;
-                liveStatusLabel.text = badgeText;
-                liveStatusLabel.GetComponent<SpatialCrispText>()?.Sync(force: false);
+                liveStatusLabel.SetCrispText(badgeText, force);
             }
 
             if (commentDrawer != null && commentDrawer.IsOpen && commentDrawer.IsLiveChatMode)
@@ -620,7 +615,7 @@ namespace PhotonVR.UI
                         ? string.Equals(opt.Key, activeKey, StringComparison.OrdinalIgnoreCase)
                         : (visibleCount == 0);
                     tab.IsActive = isActive;
-                    tab.SetLabelColor(isActive ? LiveQualityTabActiveText : LiveQualityTabInactiveText);
+                    tab.SetLabelColor(isActive ? UiColor.TextPrimary : UiColor.TextSecondary);
                     visibleCount++;
                 }
             }

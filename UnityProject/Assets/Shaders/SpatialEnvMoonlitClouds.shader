@@ -64,6 +64,7 @@ Shader "PhotonVR/SpatialEnvMoonlitClouds"
                 float _EnvAlpha;
                 float _BounceStrength;
             CBUFFER_END
+            half _PhotonEnvExposure;
 
             float Hash21(float2 p)
             {
@@ -136,7 +137,7 @@ Shader "PhotonVR/SpatialEnvMoonlitClouds"
                     // Smooth soft cloud-horizon mist below eye level
                     float lowerMist = smoothstep(0.02, -0.24, elev);
                     sky = lerp(sky, float3(0.010, 0.018, 0.042), lowerMist);
-                    return half4((half3)sky, (half)_EnvAlpha);
+                    return half4((half3)sky * _PhotonEnvExposure, (half)_EnvAlpha);
                 }
                 else if (_SurfaceRole < 1.5)
                 {
@@ -156,7 +157,7 @@ Shader "PhotonVR/SpatialEnvMoonlitClouds"
                     float outerFade = 1.0 - smoothstep(22.0, 34.0, radial);
                     float alpha = cloudMask * outerFade * lerp(0.58, 0.90, innerSoft) * (0.82 - _LayerDepth * 0.22);
                     if (alpha <= 0.004) discard;
-                    return half4((half3)col, (half)(alpha * _EnvAlpha));
+                    return half4((half3)col * _PhotonEnvExposure, (half)(alpha * _EnvAlpha));
                 }
                 else
                 {
@@ -178,7 +179,7 @@ Shader "PhotonVR/SpatialEnvMoonlitClouds"
                     half3 amb = SAMPLE_TEXTURE2D(_PhotonAmbientTex, sampler_PhotonAmbientTex, float2(saturate(wp.x * 0.25 + 0.5), 0.18)).rgb;
                     basalt += (float3)amb * (_PhotonAmbientStrength * _BounceStrength * pool);
 
-                    return half4((half3)basalt, (half)(platformFade * _EnvAlpha));
+                    return half4((half3)basalt * _PhotonEnvExposure, (half)(platformFade * _EnvAlpha));
                 }
             }
             ENDHLSL

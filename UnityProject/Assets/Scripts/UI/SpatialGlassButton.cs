@@ -30,14 +30,15 @@ namespace PhotonVR.UI
         [SerializeField] private Text labelText;
         [SerializeField] private GameObject tooltipRoot;
         [SerializeField] private float pillAspectRatio = 2.2f;
-        [SerializeField] private float pillCornerRadius = 0.46f;
+        [SerializeField] private float pillCornerRadius = UiRadius.Pill;
         [SerializeField] private float borderWidthOverride = 0.0f;
         [SerializeField] private int renderQueueOverride = -1;
-        [SerializeField] private Color normalTint = new Color(1f, 1f, 1f, 0.0f);
-        [SerializeField] private Color hoverTint = new Color(1f, 1f, 1f, 0.12f);
-        [SerializeField] private Color activeTint = new Color(1f, 1f, 1f, 0.20f);
-        [SerializeField] private Color normalIconColor = new Color(0.953f, 0.965f, 0.980f, 0.92f);
-        [SerializeField] private Color activeIconColor = new Color(1.0f, 0.506f, 0.439f, 1.0f); // #FF8170
+        [SerializeField] private Color normalTint = UiColor.ButtonNormal;
+        [SerializeField] private Color hoverTint = UiColor.ButtonHover;
+        [SerializeField] private Color activeTint = UiColor.ButtonActive;
+        [SerializeField] private Color disabledTint = UiColor.ButtonDisabled;
+        [SerializeField] private Color normalIconColor = UiColor.TextPrimary;
+        [SerializeField] private Color activeIconColor = UiColor.Accent;
         [SerializeField] private bool toggleIconFillOnActive = true;
         [SerializeField] private int iconId = -1;
         [SerializeField] private bool keepTextStationary = false;
@@ -65,8 +66,13 @@ namespace PhotonVR.UI
         public static bool ReducedMotion { get; set; }
         private bool _active;
         private bool _interactable = true;
+        [SerializeField] private Color disabledLabelColor = UiColor.TextDisabled;
+        private Color _normalLabelColor;
+        private bool _hasNormalLabelColor;
 
         public event Action Clicked;
+
+        public bool IsHovered => _hovered;
 
         public bool IsActive
         {
@@ -85,9 +91,11 @@ namespace PhotonVR.UI
             set
             {
                 if (_interactable == value) return;
+                if (!value) CaptureLabelColor();
                 _interactable = value;
                 if (!value) ResetContact();
-                if (labelText != null) labelText.color = value ? Color.white : new Color(.75f,.81f,.87f,.68f);
+                if (labelText != null && _hasNormalLabelColor)
+                    labelText.color = value ? _normalLabelColor : disabledLabelColor;
                 UpdateVisuals();
             }
         }
@@ -96,25 +104,28 @@ namespace PhotonVR.UI
             MeshRenderer rendererComp,
             Text textComp,
             string label,
-            Color? accentActiveColor = null,
+            UiButtonStyle style = UiButtonStyle.Secondary,
             float aspectRatio = 2.2f,
-            float cornerRadius = 0.46f,
-            Color? customNormalTint = null,
-            Color? customHoverTint = null,
+            float cornerRadius = UiRadius.Pill,
             int renderQueue = -1,
             float borderWidth = 0.0f,
             Transform visualChild = null)
         {
             glassRenderer = rendererComp;
+            var colors = SpatialUiTokens.Button(style);
+            normalTint = colors.Normal;
+            hoverTint = colors.Hover;
+            activeTint = colors.Active;
+            disabledTint = colors.Disabled;
+            disabledLabelColor = colors.LabelDisabled;
             labelText = textComp;
+            SetLabelColor(colors.LabelNormal);
+            if (labelText != null && !_interactable) labelText.color = disabledLabelColor;
             visualRoot = visualChild != null ? visualChild : (rendererComp != null ? rendererComp.transform.parent : transform);
             pillAspectRatio = Mathf.Max(0.4f, aspectRatio);
             pillCornerRadius = Mathf.Clamp(cornerRadius, 0.08f, 0.49f);
             renderQueueOverride = renderQueue;
             borderWidthOverride = borderWidth;
-            if (accentActiveColor.HasValue) activeTint = accentActiveColor.Value;
-            if (customNormalTint.HasValue) normalTint = customNormalTint.Value;
-            if (customHoverTint.HasValue) hoverTint = customHoverTint.Value;
             if (labelText != null) labelText.text = label;
             _baseVisualScale = visualRoot != null ? visualRoot.localScale : Vector3.one;
             EnsureMaterialInstance();
@@ -168,15 +179,21 @@ namespace PhotonVR.UI
 
         public void SetLabel(string text)
         {
-            if (labelText != null && !string.Equals(labelText.text, text, StringComparison.Ordinal))
-            {
-                labelText.text = text;
-            }
+            labelText.SetCrispText(text);
+        }
+
+        private void CaptureLabelColor()
+        {
+            if (_hasNormalLabelColor || labelText == null) return;
+            _normalLabelColor = labelText.color;
+            _hasNormalLabelColor = true;
         }
 
         public void SetLabelColor(Color color)
         {
-            if (labelText != null && labelText.color != color)
+            _normalLabelColor = color;
+            _hasNormalLabelColor = true;
+            if (_interactable && labelText != null && labelText.color != color)
             {
                 labelText.color = color;
             }
@@ -187,6 +204,7 @@ namespace PhotonVR.UI
             if (visualRoot == null) visualRoot = transform;
             _baseVisualScale = visualRoot.localScale;
             if (iconRenderer != null) _glyphOrigin = iconRenderer.transform.localPosition;
+            CaptureLabelColor();
             SpatialFontUtility.ApplyChineseFont(labelText);
             if (tooltipRoot != null)
             {
@@ -291,7 +309,7 @@ namespace PhotonVR.UI
         public void TriggerClick()
         {
             if (!_interactable) return;
-            _pressTimer = 0.09f;
+            _pressTimer = UiMotion.Press;
             if (Clicked != null) Clicked();
         }
 
@@ -304,7 +322,7 @@ namespace PhotonVR.UI
                 if (iconId >= 0) _iconInstanceMat.SetFloat(PropIconId, iconId);
                 _iconInstanceMat.SetFloat(PropIconFilled, (_active && toggleIconFillOnActive) ? 1f : 0f);
                 Color ic = _active ? activeIconColor : normalIconColor;
-                if (!_interactable) ic.a *= 0.4f;
+                if (!_interactable) ic = disabledLabelColor;
                 _iconInstanceMat.SetColor(PropIconColor, ic);
             }
         }
@@ -316,13 +334,13 @@ namespace PhotonVR.UI
             Color baseTint = showActiveFill ? activeTint : normalTint;
             Color targetTint = Color.Lerp(baseTint, hoverTint, showActiveFill ? (_hoverLerp * 0.35f) : _hoverLerp);
             if (playerStyle) targetTint = Color.Lerp(baseTint, hoverTint, _hoverLerp);
-            if (!_interactable) targetTint.a *= 0.45f;
+            if (!_interactable) targetTint = disabledTint;
             _instanceMat.SetColor(PropTintColor, targetTint);
 
             _instanceMat.SetVector(PropContact, new Vector4(_contact.x, _contact.y, playerStyle ? 0f : _hoverLerp, _press));
             float baseRim = showActiveFill ? .40f : .20f;
             float rimAlpha = borderWidthOverride > 0.0005f ? Mathf.Min(.72f, baseRim + .28f * _hoverLerp) : 0f;
-            _instanceMat.SetColor(PropRimColor, new Color(0.953f, 0.965f, 0.980f, rimAlpha));
+            _instanceMat.SetColor(PropRimColor, UiColor.WithAlpha(UiColor.Rim, rimAlpha));
         }
 
         private void OnDestroy()

@@ -6,11 +6,14 @@ using UnityEngine.Networking;
 
 namespace PhotonVR.UI
 {
-    // Bounded LRU cover/avatar cache with at most two concurrent transfers and playback-priority gating.
+    // Byte-capped (48 MiB) LRU cover/avatar cache with at most two concurrent transfers,
+    // off-main-thread downscaling to <= 384px, and playback-priority gating.
     [RequireComponent(typeof(MeshRenderer))]
     public sealed class DiscoveryImage : MonoBehaviour
     {
-        private const int MaxCachedTextures = 32;
+        private const int MaxCoverDim = 384;
+        private const long MaxCacheBytes = 48L * 1024 * 1024;
+        private const int MaxCachedTextures = 160;
         private const float MaxPlaybackDeferSeconds = 2.5f;
         private const float FadeDurationSeconds = 0.15f;
 
@@ -18,6 +21,7 @@ namespace PhotonVR.UI
         {
             public string Url;
             public Texture2D Texture;
+            public long Bytes;
             public int Refs;
             public bool Evicted;
             public LinkedListNode<string> Node;
@@ -25,16 +29,20 @@ namespace PhotonVR.UI
 
         private static readonly Dictionary<string, CacheEntry> Cache = new Dictionary<string, CacheEntry>(StringComparer.Ordinal);
         private static readonly LinkedList<string> Lru = new LinkedList<string>();
+        private static long s_cachedBytes;
         private static int transfers;
 
         public static bool DeferDownloads { get; set; }
         public static int CachedCount => Cache.Count;
+        public static long CachedBytes => s_cachedBytes;
 
         public static void ClearCache()
         {
             foreach (var entry in Cache.Values)
             {
                 entry.Evicted = true;
+                entry.Node = null;
+                entry.Bytes = 0L;
                 if (entry.Refs <= 0 && entry.Texture != null)
                 {
                     Destroy(entry.Texture);
@@ -43,12 +51,75 @@ namespace PhotonVR.UI
             }
             Cache.Clear();
             Lru.Clear();
+            s_cachedBytes = 0L;
+        }
+
+        private static long ComputeTextureBytes(Texture2D texture)
+        {
+            if (texture == null) return 0L;
+            return (long)Mathf.Max(1, texture.width) * Mathf.Max(1, texture.height) * 4L;
+        }
+
+        private static void EvictEntry(CacheEntry victim)
+        {
+            if (victim == null || victim.Evicted) return;
+            if (!string.IsNullOrEmpty(victim.Url))
+            {
+                Cache.Remove(victim.Url);
+            }
+            if (victim.Node != null)
+            {
+                if (victim.Node.List == Lru)
+                {
+                    Lru.Remove(victim.Node);
+                }
+                victim.Node = null;
+            }
+            if (victim.Bytes > 0L)
+            {
+                s_cachedBytes = Math.Max(0L, s_cachedBytes - victim.Bytes);
+                victim.Bytes = 0L;
+            }
+            victim.Evicted = true;
+            if (victim.Refs <= 0 && victim.Texture != null)
+            {
+                Destroy(victim.Texture);
+                victim.Texture = null;
+            }
+        }
+
+        private static CacheEntry FindOldestVictim(LinkedListNode<string> protectedNode)
+        {
+            // Prefer evicting the oldest unpinned (Refs <= 0) entry first.
+            for (var node = Lru.Last; node != null; node = node.Previous)
+            {
+                if (node == protectedNode) continue;
+                if (Cache.TryGetValue(node.Value, out var candidate) && candidate.Refs <= 0)
+                {
+                    return candidate;
+                }
+            }
+            // Fall back to oldest LRU entry (destroyed on ReleaseCacheEntry when Refs drops to 0).
+            for (var node = Lru.Last; node != null; node = node.Previous)
+            {
+                if (node == protectedNode) continue;
+                if (Cache.TryGetValue(node.Value, out var candidate))
+                {
+                    return candidate;
+                }
+            }
+            return null;
         }
 
         private static CacheEntry TryAcquireCached(string url)
         {
-            if (string.IsNullOrEmpty(url) || !Cache.TryGetValue(url, out var entry) || entry.Texture == null)
+            if (string.IsNullOrEmpty(url) || !Cache.TryGetValue(url, out var entry))
                 return null;
+            if (entry.Texture == null)
+            {
+                EvictEntry(entry);
+                return null;
+            }
             if (entry.Node != null)
             {
                 Lru.Remove(entry.Node);
@@ -61,35 +132,33 @@ namespace PhotonVR.UI
         private static CacheEntry StoreAndAcquire(string url, Texture2D texture)
         {
             if (texture == null) return null;
-            if (Cache.TryGetValue(url, out var existing) && existing.Texture != null)
+            if (Cache.TryGetValue(url, out var existing))
             {
-                Destroy(texture);
-                if (existing.Node != null)
+                if (existing.Texture != null)
                 {
-                    Lru.Remove(existing.Node);
-                    Lru.AddFirst(existing.Node);
-                }
-                existing.Refs++;
-                return existing;
-            }
-            var node = Lru.AddFirst(url);
-            var entry = new CacheEntry { Url = url, Texture = texture, Refs = 1, Node = node };
-            Cache[url] = entry;
-            while (Cache.Count > MaxCachedTextures && Lru.Last != null)
-            {
-                string oldestKey = Lru.Last.Value;
-                Lru.RemoveLast();
-                if (Cache.TryGetValue(oldestKey, out var victim))
-                {
-                    Cache.Remove(oldestKey);
-                    victim.Node = null;
-                    victim.Evicted = true;
-                    if (victim.Refs <= 0 && victim.Texture != null)
+                    Destroy(texture);
+                    if (existing.Node != null)
                     {
-                        Destroy(victim.Texture);
-                        victim.Texture = null;
+                        Lru.Remove(existing.Node);
+                        Lru.AddFirst(existing.Node);
                     }
+                    existing.Refs++;
+                    return existing;
                 }
+                EvictEntry(existing);
+            }
+
+            long bytes = ComputeTextureBytes(texture);
+            var node = Lru.AddFirst(url);
+            var entry = new CacheEntry { Url = url, Texture = texture, Bytes = bytes, Refs = 1, Node = node };
+            Cache[url] = entry;
+            s_cachedBytes += bytes;
+
+            while (s_cachedBytes > MaxCacheBytes || Cache.Count > MaxCachedTextures)
+            {
+                var victim = FindOldestVictim(node);
+                if (victim == null) break;
+                EvictEntry(victim);
             }
             return entry;
         }
@@ -112,6 +181,7 @@ namespace PhotonVR.UI
         private string _url;
         private bool _round;
         private int _slot;
+        private int _loadGen;
         private float _fade = 1f;
         private Texture2D _painted;
 
@@ -151,17 +221,21 @@ namespace PhotonVR.UI
 
         private IEnumerator Download()
         {
+            int gen = _loadGen;
+            string requestUrl = _url;
             yield return new WaitForSecondsRealtime(.16f);
             float deferDeadline = Time.unscaledTime + MaxPlaybackDeferSeconds;
             while ((DeferDownloads && Time.unscaledTime < deferDeadline) || transfers >= 2) yield return null;
-            var hit = TryAcquireCached(_url);
+            if (gen != _loadGen || _url != requestUrl || !isActiveAndEnabled) yield break;
+            var hit = TryAcquireCached(requestUrl);
             if (hit != null)
             {
                 _cached = hit;
                 BeginFadeIn(hit.Texture);
                 yield break;
             }
-            _request = UnityWebRequest.Get(_url);
+            byte[] downloadedBytes = null;
+            _request = UnityWebRequest.Get(requestUrl);
             _request.downloadHandler = new DownloadHandlerBuffer();
             _request.timeout = 7;
             _request.redirectLimit = 2;
@@ -177,27 +251,52 @@ namespace PhotonVR.UI
                 }
                 if (_request.result == UnityWebRequest.Result.Success)
                 {
-                    byte[] bytes = _request.downloadHandler?.data;
-                    if (bytes != null && bytes.Length > 0)
-                    {
-                        var tex = new Texture2D(2, 2, TextureFormat.RGBA32, mipChain: true, linear: false);
-                        if (SpatialImageDecoder.TryLoadImage(tex, bytes, 512))
-                        {
-                            tex.wrapMode = TextureWrapMode.Clamp;
-                            tex.filterMode = FilterMode.Trilinear;
-                            tex.anisoLevel = 8;
-                            tex.Apply(updateMipmaps: true, makeNoLongerReadable: true);
-                            _cached = StoreAndAcquire(_url, tex);
-                            BeginFadeIn(_cached?.Texture);
-                        }
-                        else
-                        {
-                            Destroy(tex);
-                        }
-                    }
+                    downloadedBytes = _request.downloadHandler?.data;
                 }
             }
             finally { EndRequest(); }
+
+            if (downloadedBytes == null || downloadedBytes.Length == 0) yield break;
+            if (gen != _loadGen || _url != requestUrl || !isActiveAndEnabled) yield break;
+
+            bool decodeDone = false;
+            byte[] readyBytes = null;
+            SpatialImageDecoder.TryDownscaleOnBackgroundAsync(downloadedBytes, MaxCoverDim, data =>
+            {
+                readyBytes = data;
+                decodeDone = true;
+            });
+            while (!decodeDone) yield return null;
+
+            if (gen != _loadGen || _url != requestUrl || !isActiveAndEnabled) yield break;
+            if (readyBytes == null || readyBytes.Length == 0) yield break;
+
+            var hitAfterDecode = TryAcquireCached(requestUrl);
+            if (hitAfterDecode != null)
+            {
+                _cached = hitAfterDecode;
+                BeginFadeIn(hitAfterDecode.Texture);
+                yield break;
+            }
+
+            var tex = new Texture2D(2, 2, TextureFormat.RGBA32, mipChain: false, linear: false);
+            if (SpatialImageDecoder.TryLoadImage(tex, readyBytes, MaxCoverDim))
+            {
+                tex = SpatialImageDecoder.DownscaleTextureIfOversized(tex, MaxCoverDim);
+                if (tex != null)
+                {
+                    tex.wrapMode = TextureWrapMode.Clamp;
+                    tex.filterMode = FilterMode.Bilinear;
+                    tex.anisoLevel = 4;
+                    tex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+                    _cached = StoreAndAcquire(requestUrl, tex);
+                    BeginFadeIn(_cached?.Texture);
+                }
+            }
+            else
+            {
+                Destroy(tex);
+            }
         }
 
         private void BeginFadeIn(Texture2D image)
@@ -221,8 +320,8 @@ namespace PhotonVR.UI
             float source = image == null ? aspect : (float)image.width / Mathf.Max(1, image.height);
             _block.SetFloat("_Filled", image == null ? 1f : 0f);
             _block.SetTexture("_MainTex", image != null ? image : Texture2D.whiteTexture);
-            Color placeholder = Color.HSVToRGB(.575f + (_slot % 4) * .018f, .18f, .24f);
-            Color tint = image != null ? new Color(1f, 1f, 1f, alpha) : placeholder;
+            Color placeholder = Color.Lerp(UiColor.SurfacePanel, UiColor.SurfaceModal, (_slot % 4) / 3f);
+            Color tint = image != null ? UiColor.WithAlpha(Color.white, alpha) : placeholder;
             _block.SetColor("_Color", tint);
             _block.SetVector("_Crop", new Vector4(Mathf.Min(1, aspect / source), Mathf.Min(1, source / aspect), aspect, _round ? .5f : .072f));
             _target.SetPropertyBlock(_block);
@@ -238,6 +337,7 @@ namespace PhotonVR.UI
 
         private void Release()
         {
+            _loadGen++;
             StopAllCoroutines();
             _request?.Abort();
             EndRequest();

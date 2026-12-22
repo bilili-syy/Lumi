@@ -1,3 +1,4 @@
+using Ui = PhotonVR.Editor.SpatialUiFactory;
 using PhotonVR.UI;
 using UnityEngine;
 using UnityEngine.UI;
@@ -38,14 +39,7 @@ namespace PhotonVR.Editor
             float badgeCenterX = -totalW * 0.5f + badgeW * 0.5f;
             float barCenterX = totalW * 0.5f - barW * 0.5f;
 
-            var badgeMat = CreateGlassPanelMaterial(
-                "Mat_LiveStatusBadge.mat",
-                badgeW / badgeH,
-                0.48f,
-                new Color(0.58f, 0.14f, 0.16f, 0.78f),
-                0.006f,
-                useBackdrop: false,
-                renderQueue: 3118);
+            var badgeMat = Ui.Panel("Mat_LiveStatusBadge.mat", badgeW / badgeH, UiPanelStyle.Danger, UiRadius.Pill, 0.006f, false, UiLayer.Popover + 8);
             var badgeBg = CreateCleanQuad(
                 "LiveBadgePlate",
                 root.transform,
@@ -54,27 +48,18 @@ namespace PhotonVR.Editor
                 badgeMat);
             Object.DestroyImmediate(badgeBg.GetComponent<Collider>());
 
-            Text statusLabel = CreateWorldUiText(
+            Text statusLabel = Ui.Text(
                 root.transform,
                 "LiveStatusLabel",
                 new Vector3(badgeCenterX, 0f, -0.006f),
-                new Vector2(210f, 44f),
-                "LIVE · 直播中",
-                22,
+                new Vector2(220f, 44f),
+                PhotonVR.Core.UiStrings.LiveNow, UiType.Caption,
                 TextAnchor.MiddleCenter,
                 FontStyle.Bold,
-                TextPrimary);
-            statusLabel.supportRichText = false;
+                UiColor.TextPrimary);
             statusLabel.horizontalOverflow = HorizontalWrapMode.Overflow;
 
-            var qualityBarMat = CreateGlassPanelMaterial(
-                "Mat_LiveQualityBarPlate.mat",
-                barW / barH,
-                0.48f,
-                new Color(0.055f, 0.068f, 0.088f, 0.72f),
-                0.006f,
-                useBackdrop: false,
-                renderQueue: 3116);
+            var qualityBarMat = Ui.Panel("Mat_LiveQualityBarPlate.mat", barW / barH, UiPanelStyle.Panel, UiRadius.Pill, 0.006f, false, UiLayer.Popover + 6);
             var qualityBarBg = CreateCleanQuad(
                 "LiveQualityBarPlate",
                 root.transform,
@@ -83,44 +68,20 @@ namespace PhotonVR.Editor
                 qualityBarMat);
             Object.DestroyImmediate(qualityBarBg.GetComponent<Collider>());
 
-            var qualityTabMat = CreateGlassPanelMaterial(
-                "Mat_LiveQualityTab.mat",
-                tabW / tabH,
-                0.46f,
-                Color.clear,
-                0.0f,
-                useBackdrop: false,
-                renderQueue: 3118);
+            var qualityTabMat = Ui.Panel("Mat_LiveQualityTab.mat", tabW / tabH, UiPanelStyle.Control, UiRadius.Pill, 0.0f, false, UiLayer.Popover + 8);
 
-            Color tabNormal = new Color(1f, 1f, 1f, 0f);
-            Color tabHover = new Color(0.76f, 0.92f, 1f, 0.18f);
-            Color tabActive = new Color(0.39f, 0.52f, 0.60f, 0.68f);
             string[] defaultTabLabels = { "原画", "蓝光", "超清", "高清", "标清" };
             var qualityTabs = new SpatialGlassButton[maxQualityTabs];
 
             for (int i = 0; i < maxQualityTabs; i++)
             {
                 float tabX = barCenterX + (i - (maxQualityTabs - 1) * 0.5f) * tabPitch;
-                var tab = CreateGroupedTabButton(
-                    root.transform,
-                    "Btn_LiveQualityTab" + i,
-                    defaultTabLabels[i],
-                    new Vector3(tabX, 0f, 0f),
-                    new Vector2(tabW, tabH),
-                    new Vector2(tabHitW, tabHitH),
-                    qualityTabMat,
-                    tabNormal,
-                    tabHover,
-                    tabActive,
-                    fontSize: 22,
-                    fontStyle: FontStyle.Bold);
+                var tab = Ui.Button(root.transform, "Btn_LiveQualityTab" + i, defaultTabLabels[i], new Vector3(tabX, 0f, 0f),
+                    new Vector2(tabW, tabH), qualityTabMat, UiButtonStyle.Tab, UiType.Caption, new Vector2(tabHitW, tabHitH));
                 tab.ConfigureTabBehavior(stationaryText: true, useExternalActivePill: false);
                 Text tabText = tab.GetComponentInChildren<Text>(true);
                 if (tabText != null)
-                {
-                    tabText.supportRichText = false;
                     tabText.horizontalOverflow = HorizontalWrapMode.Overflow;
-                }
                 qualityTabs[i] = tab;
             }
 

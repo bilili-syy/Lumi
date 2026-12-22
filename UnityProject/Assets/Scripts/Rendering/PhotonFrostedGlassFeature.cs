@@ -1,3 +1,4 @@
+using PhotonVR.UI;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
@@ -97,6 +98,10 @@ namespace PhotonVR.Rendering
                 new ShaderTagId("UniversalForward"),
                 new ShaderTagId("UniversalForwardOnly")
             };
+            private static readonly ShaderTagId[] ModalTags =
+            {
+                GlassTags[0], ForegroundTags[0], ForegroundTags[1], ForegroundTags[2]
+            };
 
             private Material _blurMat;
             private readonly MaterialPropertyBlock _mpb = new MaterialPropertyBlock();
@@ -195,22 +200,22 @@ namespace PhotonVR.Rendering
                 // 2. Render Layer 5 (UI) in exact painter's order so Text/Icons NEVER blur and Modals cleanly cover Toolbars:
                 //    (a) Toolbar Frosted Glass [2500..3139]
                 //    (b) Toolbar Crisp Foreground (Icons, Text, SeekBar, GrabBar, Corners) [2500..3139]
-                //    (c) Modal Frosted Glass [3140..3300]
-                //    (d) Modal Crisp Foreground (Thumbnails, Modal Text, Pointer Ray & Reticle) [3140..3300]
+                // Modal passes split by queue so the glass selection rim sorts BETWEEN the
+                // UniversalForward thumbnail and badge. Only the lower range samples blur.
                 AddDrawPass(renderGraph, renderingData, cameraData, lightData, activeColor, activeDepth,
-                    "PhotonGlass_ToolbarSurfaces", GlassTags, new RenderQueueRange(2500, 3139),
+                    "PhotonGlass_ToolbarSurfaces", GlassTags, new RenderQueueRange(2500, UiLayer.ModalStart - 1),
                     hasBlur, toolbarBlur, modalBlur);
 
                 AddDrawPass(renderGraph, renderingData, cameraData, lightData, activeColor, activeDepth,
-                    "PhotonGlass_ToolbarForeground", ForegroundTags, new RenderQueueRange(2500, 3139),
+                    "PhotonGlass_ToolbarForeground", ForegroundTags, new RenderQueueRange(2500, UiLayer.ModalStart - 1),
                     false, TextureHandle.nullHandle, TextureHandle.nullHandle);
 
                 AddDrawPass(renderGraph, renderingData, cameraData, lightData, activeColor, activeDepth,
-                    "PhotonGlass_ModalSurfaces", GlassTags, new RenderQueueRange(3140, 3300),
+                    "PhotonGlass_ModalSurfaces", ModalTags, new RenderQueueRange(UiLayer.ModalStart, UiLayer.Thumbnail - 1),
                     hasBlur, toolbarBlur, modalBlur);
 
                 AddDrawPass(renderGraph, renderingData, cameraData, lightData, activeColor, activeDepth,
-                    "PhotonGlass_ModalForeground", ForegroundTags, new RenderQueueRange(3140, 3300),
+                    "PhotonGlass_ModalForeground", ModalTags, new RenderQueueRange(UiLayer.Thumbnail, 3300),
                     false, TextureHandle.nullHandle, TextureHandle.nullHandle);
             }
 

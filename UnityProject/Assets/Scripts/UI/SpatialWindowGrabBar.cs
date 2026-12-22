@@ -98,8 +98,8 @@ namespace PhotonVR.UI
             if (_instanceMat != null)
             {
                 Color c = _dragging
-                    ? new Color(1f, 1f, 1f, 1f)
-                    : (_hovered ? new Color(1f, 1f, 1f, 0.96f) : new Color(1f, 1f, 1f, 13f/255f));
+                    ? UiColor.PrimaryHover
+                    : (_hovered ? UiColor.TextPrimary : UiColor.WithAlpha(UiColor.TextPrimary, 13f/255f));
                 if (_instanceMat.HasProperty("_TintColor"))
                 {
                     _instanceMat.SetColor("_TintColor", c);

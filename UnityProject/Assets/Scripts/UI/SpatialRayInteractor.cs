@@ -133,7 +133,7 @@ namespace PhotonVR.UI
 
         public void PulseVideoTap()
         {
-            SendHaptic(InputDevices.GetDeviceAtXRNode(_ownerHand), .16f, .020f);
+            SendHaptic(InputDevices.GetDeviceAtXRNode(_ownerHand), UiHaptics.Click);
         }
 
         // Corner resize state (opposite corner pinned in 3D space)
@@ -226,11 +226,11 @@ namespace PhotonVR.UI
             _pointerVisualAlpha = Mathf.Clamp01(alpha);
             if (_lineMat != null)
             {
-                _lineMat.color = new Color(0.95f, 0.97f, 1.0f, 0.58f * _pointerVisualAlpha);
+                _lineMat.color = UiColor.WithAlpha(UiColor.Pointer, UiColor.Pointer.a * _pointerVisualAlpha);
             }
             if (_reticleMat != null)
             {
-                _reticleMat.color = new Color(1.0f, 1.0f, 1.0f, 0.96f * _pointerVisualAlpha);
+                _reticleMat.color = UiColor.WithAlpha(UiColor.Reticle, UiColor.Reticle.a * _pointerVisualAlpha);
             }
             if (_pointerVisualAlpha <= 0.005f && !IsModalOpen())
             {
@@ -280,8 +280,8 @@ namespace PhotonVR.UI
             if (unlit != null)
             {
                 _lineMat = new Material(unlit);
-                _lineMat.color = new Color(0.95f, 0.97f, 1.0f, 0.58f);
-                _lineMat.renderQueue = 3200;
+                _lineMat.color = UiColor.Pointer;
+                _lineMat.renderQueue = UiLayer.Pointer;
                 _line.sharedMaterial = _lineMat;
 
                 _reticleDot = GameObject.CreatePrimitive(PrimitiveType.Sphere);
@@ -290,8 +290,8 @@ namespace PhotonVR.UI
                 Destroy(_reticleDot.GetComponent<Collider>());
                 _reticleDot.transform.localScale = Vector3.one * 0.014f;
                 _reticleMat = new Material(unlit);
-                _reticleMat.color = new Color(1.0f, 1.0f, 1.0f, 0.96f);
-                _reticleMat.renderQueue = 3205;
+                _reticleMat.color = UiColor.Reticle;
+                _reticleMat.renderQueue = UiLayer.Reticle;
                 _reticleDot.GetComponent<MeshRenderer>().sharedMaterial = _reticleMat;
                 _reticleDot.SetActive(false);
             }
@@ -489,7 +489,7 @@ namespace PhotonVR.UI
                 bool swallowedByWake = _hudVisibility.EvaluateWakeBeforeRaycast(anyTrigDown, anyTrigHeld);
                 if (swallowedByWake)
                 {
-                    if (anyTrigDown && hasXr) SendHaptic(primary.Device, 0.10f, 0.016f);
+                    if (anyTrigDown && hasXr) SendHaptic(primary.Device, UiHaptics.Subtle);
                     if (hasXr && _pointerVisualAlpha > 0.02f)
                     {
                         DrawRay(primary.Ray, primary.Ray.GetPoint(1.0f), false);
@@ -549,7 +549,7 @@ namespace PhotonVR.UI
                 if (hoverChanged && btn != null)
                 {
                     if (_hudVisibility != null && !_hudVisibility.IsHiddenOrFadingOut) _hudVisibility.NotifyExplicitActivity("hover_enter");
-                    if (hasXr) SendHaptic(primary.Device, 0.08f, 0.016f);
+                    if (hasXr) SendHaptic(primary.Device, UiHaptics.Hover);
                 }
                 UpdateHoveredGrabBar(grabBar);
 
@@ -557,7 +557,7 @@ namespace PhotonVR.UI
                 _hoveredCorner = corner;
                 if (cornerHoverChanged && corner != null && hasXr)
                 {
-                    SendHaptic(primary.Device, 0.07f, 0.014f);
+                    SendHaptic(primary.Device, UiHaptics.Hover);
                 }
                 UpdateCornerHints(corner != null);
 
@@ -592,11 +592,11 @@ namespace PhotonVR.UI
                         // Q1.2: Clicking outside open More popover closes More FIRST and consumes this press!
                         _swallowingMoreCloseTrigger = true;
                         if (_onCloseMoreMenu != null) _onCloseMoreMenu();
-                        if (hasXr) SendHaptic(primary.Device, 0.10f, 0.016f);
+                        if (hasXr) SendHaptic(primary.Device, UiHaptics.Dismiss);
                         return;
                     }
                     if (_hudVisibility != null) _hudVisibility.NotifyExplicitActivity("button_click");
-                    if (hasXr) SendHaptic(primary.Device, 0.22f, 0.028f);
+                    if (hasXr) SendHaptic(primary.Device, UiHaptics.Click);
                     btn.TriggerClick();
                     return;
                 }
@@ -622,7 +622,7 @@ namespace PhotonVR.UI
                     {
                         _swallowingMoreCloseTrigger = true;
                         if (_onCloseMoreMenu != null) _onCloseMoreMenu();
-                        if (hasXr) SendHaptic(primary.Device, 0.10f, 0.016f);
+                        if (hasXr) SendHaptic(primary.Device, UiHaptics.Dismiss);
                         return;
                     }
 
@@ -640,7 +640,7 @@ namespace PhotonVR.UI
                     }
                     if (_hudVisibility != null && !_hudVisibility.IsHiddenOrFadingOut &&
                         _hudVisibility.RequestManualHide("backdrop_blank_click", anyTrigHeld) && hasXr)
-                        SendHaptic(primary.Device, 0.10f, 0.016f);
+                        SendHaptic(primary.Device, UiHaptics.Dismiss);
                 }
             }
             else
@@ -668,7 +668,7 @@ namespace PhotonVR.UI
                     {
                         _swallowingMoreCloseTrigger = true;
                         if (_onCloseMoreMenu != null) _onCloseMoreMenu();
-                        if (hasXr) SendHaptic(primary.Device, 0.10f, 0.016f);
+                        if (hasXr) SendHaptic(primary.Device, UiHaptics.Dismiss);
                         return;
                     }
                     if (!anyGripHeld && BeginPanoramaPress(primary.Ray, primary.Node)) return;
@@ -676,7 +676,7 @@ namespace PhotonVR.UI
                     {
                         if (_hudVisibility.RequestManualHide("blank_space_click", anyTrigHeld) && hasXr)
                         {
-                            SendHaptic(primary.Device, 0.10f, 0.016f);
+                            SendHaptic(primary.Device, UiHaptics.Dismiss);
                         }
                         return;
                     }
@@ -750,7 +750,7 @@ namespace PhotonVR.UI
             _activeGrabBar = bar;
             _activeGrabBar.BeginDrag(hand.Ray, hitDist);
             if (screenController != null) screenController.IsDragging = true;
-            if (hasXr) SendHaptic(hand.Device, 0.16f, 0.024f);
+            if (hasXr) SendHaptic(hand.Device, UiHaptics.Grab);
             UpdateCornerHints(false);
         }
 
@@ -816,8 +816,8 @@ namespace PhotonVR.UI
             Vector3 mid = 0.5f * (left.WorldPos + right.WorldPos);
             _twoHandWindowOffset = screenController.transform.position - mid;
 
-            SendHaptic(left.Device, 0.18f, 0.024f);
-            SendHaptic(right.Device, 0.18f, 0.024f);
+            SendHaptic(left.Device, UiHaptics.Grab);
+            SendHaptic(right.Device, UiHaptics.Grab);
             UpdateCornerHints(true);
             Debug.Log("[PhotonR3] TwoHandScale startDist=" + _twoHandStartDist.ToString("F3") + " startScale=" + _twoHandStartScale.ToString("F2"));
         }
@@ -916,7 +916,7 @@ namespace PhotonVR.UI
             _anchoredOppositeWorld = win.position - _cornerPlaneRight * (sx * curW * 0.5f) - _cornerPlaneUp * (sy * curH * 0.5f);
 
             screenController.IsDragging = true;
-            if (hasXr) SendHaptic(hand.Device, 0.16f, 0.024f);
+            if (hasXr) SendHaptic(hand.Device, UiHaptics.Grab);
             UpdateCornerHints(true);
             Debug.Log("[PhotonR3] CornerResize begin corner=" + corner.CornerKind + " scale=" + screenController.UserScaleMultiplier.ToString("F2"));
         }
@@ -971,7 +971,7 @@ namespace PhotonVR.UI
         private void BeginSeekScrub(SpatialSeekBar bar, Vector3 hitPoint, HandSample hand, bool hasXr)
         {
             if (_hudVisibility != null) _hudVisibility.NotifyExplicitActivity("seek_start");
-            if (hasXr) SendHaptic(hand.Device, 0.12f, 0.018f);
+            if (hasXr) SendHaptic(hand.Device, UiHaptics.Subtle);
             _mode = InteractionMode.SeekScrub;
             _ownerHand = hand.Node;
             _pointerHand = hand.Node;
@@ -1020,8 +1020,8 @@ namespace PhotonVR.UI
 
         private void ProcessModalInput(HandSample primary, bool hasXr)
         {
-            if (_lineMat != null) _lineMat.color = new Color(0.95f, 0.97f, 1.0f, 0.58f);
-            if (_reticleMat != null) _reticleMat.color = new Color(1.0f, 1.0f, 1.0f, 0.96f);
+            if (_lineMat != null) _lineMat.color = UiColor.Pointer;
+            if (_reticleMat != null) _reticleMat.color = UiColor.Reticle;
 
             if (_modalDragBar != null)
             {
@@ -1035,7 +1035,7 @@ namespace PhotonVR.UI
                 }
                 _modalDragBar.EndDrag();
                 _modalDragBar = null;
-                if (hasXr) SendHaptic(primary.Device, 0.10f, 0.016f);
+                if (hasXr) SendHaptic(primary.Device, UiHaptics.Subtle);
             }
 
             RaycastHit modalHit;
@@ -1053,7 +1053,7 @@ namespace PhotonVR.UI
                     _modalDragBar = pill;
                     _modalDragByGrip = primary.GripDown;
                     pill.BeginDrag(primary.Ray, modalHit.distance);
-                    if (hasXr) SendHaptic(primary.Device, 0.16f, 0.024f);
+                    if (hasXr) SendHaptic(primary.Device, UiHaptics.Grab);
                     return;
                 }
 
@@ -1061,11 +1061,11 @@ namespace PhotonVR.UI
                 if (modalBtn != null && !modalBtn.Interactable) modalBtn = null;
                 if (modalBtn != null) modalBtn.SetContactPoint(modalHit.point);
                 bool hoverChanged = UpdateHoveredButton(modalBtn);
-                if (hoverChanged && modalBtn != null && hasXr) SendHaptic(primary.Device, 0.08f, 0.016f);
+                if (hoverChanged && modalBtn != null && hasXr) SendHaptic(primary.Device, UiHaptics.Hover);
 
                 if (modalBtn != null && primary.TrigDown)
                 {
-                    if (hasXr) SendHaptic(primary.Device, 0.22f, 0.028f);
+                    if (hasXr) SendHaptic(primary.Device, UiHaptics.Click);
                     modalBtn.TriggerClick();
                 }
             }
@@ -1076,7 +1076,7 @@ namespace PhotonVR.UI
                 if (hasXr) DrawRay(primary.Ray, primary.Ray.GetPoint(1.35f), false);
                 if (primary.TrigDown && _onModalOutsideClick != null)
                 {
-                    if (hasXr) SendHaptic(primary.Device, 0.12f, 0.018f);
+                    if (hasXr) SendHaptic(primary.Device, UiHaptics.Dismiss);
                     _onModalOutsideClick();
                 }
             }
@@ -1242,6 +1242,11 @@ namespace PhotonVR.UI
             }
             if (dev.TryGetFeatureValue(CommonUsages.gripButton, out bool btn) && btn) return true;
             return false;
+        }
+
+        private static void SendHaptic(InputDevice dev, UiHapticPreset preset)
+        {
+            SendHaptic(dev, preset.Amplitude, preset.Duration);
         }
 
         private static void SendHaptic(InputDevice dev, float amplitude, float duration)

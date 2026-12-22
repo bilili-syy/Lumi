@@ -10,7 +10,7 @@ namespace PhotonVR.UI
     // A VOD seek only reconstructs the short interval in which a bullet could still be on screen.
     public sealed class SpatialDanmakuLayer : MonoBehaviour
     {
-        private const float Oversample = 2.0f;
+        private const float Oversample = UiType.Oversample;
         private const int MaxRealtimeQueue = 64;
 
         private sealed class Bullet
@@ -36,7 +36,7 @@ namespace PhotonVR.UI
         private readonly Queue<RealtimeBullet> _realtimeQueue = new Queue<RealtimeBullet>(MaxRealtimeQueue);
         private readonly float[] _tails = new float[7];
         private IReadOnlyList<DanmakuItem> _items;
-        private int _next, _baseSize = 40, _fontSize = 80, _lanes = 5;
+        private int _next, _baseSize = UiType.Title, _fontSize = UiType.WorldSize(UiType.Title), _lanes = 5;
         private float _speed = 1f;
         private double _last = -1;
         private double _lastWall = -1;
@@ -88,7 +88,7 @@ namespace PhotonVR.UI
 
         public void SetStyle(int size, int speed, int density)
         {
-            _baseSize = 32 + 8 * Mathf.Clamp(size, 0, 2);
+            _baseSize = size <= 0 ? UiType.Subtitle : size == 1 ? UiType.Title : UiType.Display;
             _speed = .75f + Mathf.Clamp(speed, 0, 2) * .25f;
             _lanes = 3 + 2 * Mathf.Clamp(density, 0, 2);
             UpdateTypography();
@@ -221,7 +221,7 @@ namespace PhotonVR.UI
                 b.Label.GetComponent<Outline>().effectDistance = new Vector2(stroke, -stroke);
             }
             b.Label.text = text;
-            b.Label.color = b.Personal ? new Color(.57f, 1f, .92f) : new Color(1, 1, 1, .95f);
+            b.Label.color = b.Personal ? UiColor.Success : UiColor.TextPrimary;
             b.Crisp?.Sync(force: false);
             float measured = b.Crisp != null ? b.Crisp.GetPreferredWidth() : b.Label.preferredWidth;
             b.Width = measured + 12 * Oversample;
@@ -259,7 +259,7 @@ namespace PhotonVR.UI
             label.raycastTarget = false;
             label.supportRichText = false;
             var outline = go.AddComponent<Outline>();
-            outline.effectColor = new Color(0,0,0,.88f);
+            outline.effectColor = UiColor.Outline;
             outline.useGraphicAlpha = true;
             var crisp = go.AddComponent<SpatialCrispText>();
             crisp.ConfigureDiagnostic(legacyOnly: false, outline: true, lockScale: true);

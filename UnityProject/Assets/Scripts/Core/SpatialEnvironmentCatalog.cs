@@ -62,14 +62,14 @@ namespace PhotonVR.Core
     /// Pure C# catalog of Quest 3 spatial viewing scenes & calibrated edge glow/feather profiles
     /// (docs/quest3-environments.md).
     /// - Preserves MR Passthrough edge parameters 100% untouched.
-    /// - Selects WarmLounge ("暖灯静室") as first-time default virtual environment for long-session eye comfort.
+    /// - Uses DuskLake for first-time virtual viewing while legacy scenes are hidden.
     /// - Provides deterministic dark-scene edge calibration presets for exact same-frame A/B/C comparison.
     /// </summary>
     public static class SpatialEnvironmentCatalog
     {
-        /// <summary>R16: 暮光木屋 / 湖畔栈台 / 月照雪岭 are kept in the build but hidden from the picker. Set true to restore them.</summary>
+        /// <summary>Show 暮光木屋 and 月照雪岭 in the picker when enabled.</summary>
         public const bool ShowLegacyScenes = false;
-        public const SpatialSceneId DefaultVirtualScene = ShowLegacyScenes ? SpatialSceneId.WarmLounge : SpatialSceneId.Mars;
+        public const SpatialSceneId DefaultVirtualScene = ShowLegacyScenes ? SpatialSceneId.WarmLounge : SpatialSceneId.DuskLake;
 
         public static bool IsLegacyHidden(SpatialSceneId id)
         {
@@ -104,7 +104,7 @@ namespace PhotonVR.Core
                 DisplayName = "暮光木屋",
                 Subtitle = "暖光与山谷",
                 IsVirtual = true,
-                IsDefaultVirtual = true,
+                IsDefaultVirtual = DefaultVirtualScene == SpatialSceneId.WarmLounge,
                 ClearR = 0.042f, ClearG = 0.036f, ClearB = 0.038f,
                 StandardEdge = new SpatialEdgeProfile
                 {
@@ -122,7 +122,7 @@ namespace PhotonVR.Core
                 DisplayName = "湖畔栈台",
                 Subtitle = "静水与远岸",
                 IsVirtual = true,
-                IsDefaultVirtual = false,
+                IsDefaultVirtual = DefaultVirtualScene == SpatialSceneId.DuskLake,
                 ClearR = 0.032f, ClearG = 0.044f, ClearB = 0.068f,
                 StandardEdge = new SpatialEdgeProfile
                 {
@@ -158,7 +158,7 @@ namespace PhotonVR.Core
                 DisplayName = "火星 · 杰泽罗",
                 Subtitle = "毅力号实拍全景",
                 IsVirtual = true,
-                ClearR = .33f, ClearG = .15f, ClearB = .086f,
+                ClearR = .06f, ClearG = .035f, ClearB = .03f,
                 StandardEdge = new SpatialEdgeProfile
                 {
                     FeatherWidth = .009f, NearIntensity = .43f, FarIntensity = .15f,
@@ -311,7 +311,7 @@ namespace PhotonVR.Core
         }
 
         /// <summary>
-        /// Quick A-button / M-key toggle between MR Passthrough and LastVirtualScene (default WarmLounge).
+        /// Quick A-button / M-key toggle between MR Passthrough and LastVirtualScene.
         /// </summary>
         public SpatialSceneId TogglePassthroughAndLastVirtual()
         {

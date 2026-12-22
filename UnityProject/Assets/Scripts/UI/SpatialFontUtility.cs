@@ -24,7 +24,8 @@ namespace PhotonVR.UI
             "观影环境点选立即平滑切换不中断播放久看护眼远山静水微暮深蓝影院氛围现实空间自由观影" +
             "手机号登录透视看手机关闭空白处点击搜索视频发现继续观看收藏喜欢作品粉丝获赞个人中心作者主页" +
             "播放队列最近看过分类快捷控制清晰度诊断热门历史清空本机返回重试取消确认全站当前亮度设置" +
-            "字号速度密度标准稀疏密集小大慢快输入关键词0123456789:：·…×✓›+-/%()（）ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+            "字号速度密度标准稀疏密集小大慢快输入关键词" +
+            "0123456789:：·…×✓›+-/%()（）ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
         private static Font _cachedCjkFont;
         private static bool _prewarmed;
@@ -336,7 +337,7 @@ namespace PhotonVR.UI
             if (outline)
             {
                 mat.EnableKeyword("OUTLINE_ON");
-                mat.SetColor(ShaderUtilities.ID_OutlineColor, new Color(0f, 0f, 0f, 0.90f));
+                mat.SetColor(ShaderUtilities.ID_OutlineColor, UiColor.Outline);
                 mat.SetFloat(ShaderUtilities.ID_OutlineWidth, 0.16f);
             }
             else
@@ -355,9 +356,9 @@ namespace PhotonVR.UI
             _prewarmed = true;
             try
             {
-                font.RequestCharactersInTexture(PrewarmGlyphs, 66, FontStyle.Bold);
-                font.RequestCharactersInTexture(PrewarmGlyphs, 56, FontStyle.Normal);
-                font.RequestCharactersInTexture(PrewarmGlyphs, 52, FontStyle.Bold);
+                font.RequestCharactersInTexture(PrewarmGlyphs, UiType.WorldSize(UiType.Subtitle), FontStyle.Bold);
+                font.RequestCharactersInTexture(PrewarmGlyphs, UiType.WorldSize(UiType.Body), FontStyle.Normal);
+                font.RequestCharactersInTexture(PrewarmGlyphs, UiType.WorldSize(UiType.Caption), FontStyle.Bold);
             }
             catch (Exception)
             {

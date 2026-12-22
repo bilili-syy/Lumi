@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Compiles all Java sources in AndroidPlugin/source-bridge/ using local JDK 17 javac
+Compiles AndroidPlugin/source-bridge/ and the standalone update bridge using local JDK 17 javac
 against minimal compile-only Android SDK API stubs (generated in a temporary directory).
 Verifies 0 syntax/type/signature errors across upstream douyin-tv protocol + our Unity bridge.
 """
@@ -31,17 +31,132 @@ public abstract class Context {
     public abstract File getCacheDir();
     public abstract PackageManager getPackageManager();
     public abstract String getPackageName();
+    public static final int RECEIVER_NOT_EXPORTED = 4;
+    public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter) { return null; }
+    public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, int flags) { return null; }
+    public void unregisterReceiver(BroadcastReceiver receiver) {}
 }
 """,
     "android/content/pm/PackageManager.java": """
 package android.content.pm;
 public abstract class PackageManager {
+    public static final int GET_SIGNING_CERTIFICATES = 0x08000000;
     public abstract PackageInfo getPackageInfo(String pkg, int flags) throws Exception;
+    public PackageInfo getPackageArchiveInfo(String apk, int flags) { return null; }
+    public boolean canRequestPackageInstalls() { return false; }
+    public PackageInstaller getPackageInstaller() { return null; }
 }
 """,
     "android/content/pm/PackageInfo.java": """
 package android.content.pm;
-public class PackageInfo { public String versionName = ""; }
+public class PackageInfo {
+    public String versionName = "", packageName;
+    public SigningInfo signingInfo;
+    public long version;
+    public long getLongVersionCode() { return version; }
+}
+""",
+    "android/content/pm/SigningInfo.java": """
+package android.content.pm;
+public class SigningInfo {
+    public Signature[] signers;
+    public Signature[] getApkContentsSigners() { return signers; }
+}
+""",
+    "android/content/pm/Signature.java": """
+package android.content.pm;
+public class Signature {
+    private final byte[] bytes;
+    public Signature(byte[] value) { bytes = value; }
+    public byte[] toByteArray() { return bytes; }
+}
+""",
+    "android/content/pm/PackageInstaller.java": """
+package android.content.pm;
+import java.io.*;
+public class PackageInstaller {
+    public static final String EXTRA_STATUS = "status", EXTRA_SESSION_ID = "id";
+    public static final int STATUS_PENDING_USER_ACTION = -1, STATUS_SUCCESS = 0, STATUS_FAILURE = 1,
+        STATUS_FAILURE_BLOCKED = 2, STATUS_FAILURE_ABORTED = 3, STATUS_FAILURE_INVALID = 4,
+        STATUS_FAILURE_CONFLICT = 5, STATUS_FAILURE_STORAGE = 6, STATUS_FAILURE_INCOMPATIBLE = 7,
+        STATUS_FAILURE_TIMEOUT = 8;
+    public static class SessionParams {
+        public static final int MODE_FULL_INSTALL = 1, USER_ACTION_REQUIRED = 1;
+        public String pkg;
+        public int action;
+        public SessionParams(int mode) {}
+        public void setAppPackageName(String name) { pkg = name; }
+        public void setRequireUserAction(int value) { action = value; }
+    }
+    public static class Session implements AutoCloseable {
+        public OutputStream openWrite(String name, long offset, long length) throws IOException { return null; }
+        public void fsync(OutputStream stream) throws IOException {}
+        public void abandon() {}
+        public void close() {}
+        public void commit(android.content.IntentSender sender) {}
+    }
+    public int createSession(SessionParams params) throws IOException { return 1; }
+    public Session openSession(int id) throws IOException { return null; }
+    public void abandonSession(int id) {}
+}
+""",
+    "android/content/IntentSender.java": "package android.content; public class IntentSender {}",
+    "android/content/IntentFilter.java": """
+package android.content;
+public class IntentFilter {
+    public final String action;
+    public IntentFilter(String value) { action = value; }
+}
+""",
+    "android/content/BroadcastReceiver.java": """
+package android.content;
+public abstract class BroadcastReceiver { public abstract void onReceive(Context ctx, Intent intent); }
+""",
+    "android/content/Intent.java": """
+package android.content;
+public class Intent {
+    public static final String EXTRA_INTENT = "intent";
+    public final String action;
+    public int status;
+    public Intent confirm;
+    public Intent(String action) { this.action = action; }
+    public Intent(String action, android.net.Uri data) { this(action); }
+    public Intent setPackage(String pkg) { return this; }
+    public String getAction() { return action; }
+    public Object resolveActivity(android.content.pm.PackageManager pm) { return null; }
+    public Intent getParcelableExtra(String key) { return confirm; }
+    public <T> T getParcelableExtra(String key, Class<T> type) { return type.cast(confirm); }
+    public int getIntExtra(String key, int fallback) { return "status".equals(key) ? status : fallback; }
+}
+""",
+    "android/app/Activity.java": """
+package android.app;
+public abstract class Activity extends android.content.Context {
+    public void runOnUiThread(Runnable task) { task.run(); }
+    public void startActivity(android.content.Intent intent) {}
+}
+""",
+    "android/app/PendingIntent.java": """
+package android.app;
+import android.content.*;
+public class PendingIntent {
+    public static final int FLAG_MUTABLE = 0x02000000, FLAG_UPDATE_CURRENT = 0x08000000;
+    public static PendingIntent getBroadcast(Context c, int id, Intent intent, int flags) { return new PendingIntent(); }
+    public IntentSender getIntentSender() { return new IntentSender(); }
+    public void cancel() {}
+}
+""",
+    "android/provider/Settings.java": """
+package android.provider;
+public class Settings { public static final String ACTION_MANAGE_UNKNOWN_APP_SOURCES = "settings"; }
+""",
+    "android/os/StatFs.java": """
+package android.os;
+public class StatFs {
+    public static long available = Long.MAX_VALUE;
+    public StatFs(String path) {}
+    public long getAvailableBytes() { return available; }
+}
 """,
     "android/content/SharedPreferences.java": """
 package android.content;
@@ -99,7 +214,8 @@ public class Handler {
     public Handler() {}
     public Handler(Looper looper) {}
     public boolean post(Runnable r) { return false; }
-    public boolean postDelayed(Runnable r, long delayMillis) { return false; }
+    public static boolean acceptDelayed;
+    public boolean postDelayed(Runnable r, long delayMillis) { return acceptDelayed; }
     public void removeCallbacks(Runnable r) {}
 }
 """,
@@ -152,7 +268,21 @@ public final class Bitmap {
 package android.graphics;
 import java.nio.charset.StandardCharsets;
 public class BitmapFactory {
+    public static volatile int lastInSampleSize;
+    public static class Options {
+        public boolean inJustDecodeBounds;
+        public int inSampleSize = 1;
+        public int outWidth;
+        public int outHeight;
+    }
     public static Bitmap decodeByteArray(byte[] data, int offset, int length) {
+        return decodeByteArray(data, offset, length, null);
+    }
+    public static Bitmap decodeByteArray(byte[] data, int offset, int length, Options opts) {
+        if (opts != null) {
+            opts.outWidth = -1;
+            opts.outHeight = -1;
+        }
         if (data == null || offset < 0 || length <= 0 || offset + length > data.length) return null;
         String s = new String(data, offset, length, StandardCharsets.US_ASCII);
         if (s.startsWith("STUB_IMG:")) {
@@ -162,7 +292,25 @@ public class BitmapFactory {
                     boolean alpha = "ALPHA".equals(parts[1]);
                     int w = Integer.parseInt(parts[2]);
                     int h = Integer.parseInt(parts[3]);
-                    return new Bitmap(w, h, alpha);
+                    if (w <= 0 || h <= 0) return null;
+                    if (opts != null && opts.inJustDecodeBounds) {
+                        opts.outWidth = w;
+                        opts.outHeight = h;
+                        return null;
+                    }
+                    int requested = (opts != null && opts.inSampleSize > 1) ? opts.inSampleSize : 1;
+                    int sample = 1;
+                    while (sample * 2 <= requested) {
+                        sample *= 2;
+                    }
+                    lastInSampleSize = sample;
+                    int outW = Math.max(1, w / sample);
+                    int outH = Math.max(1, h / sample);
+                    if (opts != null) {
+                        opts.outWidth = outW;
+                        opts.outHeight = outH;
+                    }
+                    return new Bitmap(outW, outH, alpha);
                 } catch (Exception ignored) {}
             }
         }
@@ -415,8 +563,16 @@ public class WebView {
     "android/util/Log.java": """
 package android.util;
 public class Log {
-    public static int d(String tag, String msg) { return 0; }
-    public static int i(String tag, String msg) { return 0; }
+    public static String login;
+    public static int d(String tag, String msg) {
+        if ("dytvlogin".equals(tag)) login = msg;
+        return 0;
+    }
+    public static final java.util.List<String> schema = new java.util.ArrayList<>();
+    public static int i(String tag, String msg) {
+        if ("dytv-search-schema".equals(tag)) schema.add(msg);
+        return 0;
+    }
     public static int w(String tag, String msg) { return 0; }
     public static int w(String tag, String msg, Throwable tr) { return 0; }
     public static int e(String tag, String msg) { return 0; }
@@ -784,6 +940,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import ink.pengfei.douyin.net.DouyinApi;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -822,7 +979,7 @@ public class LiveStreamProxyTest {
         }
     }
 
-    private static final class StubContext extends Context {
+    static final class StubContext extends Context {
         private final SharedPreferences prefs = new MemoryPrefs();
         @Override public Context getApplicationContext() { return this; }
         @Override public SharedPreferences getSharedPreferences(String name, int mode) { return prefs; }
@@ -1505,6 +1662,293 @@ public class LiveStreamProxyTest {
             // 9. Regression check for Defect #1: DouyinUnityBridge.setActiveStreamId("") must not abort active live room
             DouyinUnityBridge bridge = DouyinUnityBridge.init(new StubContext());
             try {
+                // Keep this offline. Cancel inside the rate-limit wait, before bootstrap or search HTTP.
+                DouyinApi searchApi = new DouyinApi(cookies);
+                java.lang.reflect.Field lastSearch = DouyinApi.class.getDeclaredField("searchLastAt");
+                lastSearch.setAccessible(true);
+                long previousSearch = lastSearch.getLong(null);
+                long stamp = System.currentTimeMillis();
+                lastSearch.setLong(null, stamp);
+                CountDownLatch waiting = new CountDownLatch(1);
+                java.util.concurrent.atomic.AtomicBoolean cancel = new java.util.concurrent.atomic.AtomicBoolean();
+                Future<DouyinApi.SearchPageResult> request = clientPool.submit(() ->
+                        searchApi.searchVideos("offline", 0, "", "", () -> {
+                            waiting.countDown();
+                            return cancel.get();
+                        }));
+                try {
+                    check(waiting.await(1, TimeUnit.SECONDS), "video search enters rate-limit wait");
+                    Future<Long> cooldown = clientPool.submit(searchApi::searchCooldownRemainingSec);
+                    check(cooldown.get(500, TimeUnit.MILLISECONDS) == 0 && !request.isDone(),
+                            "cooldown readable during video search wait");
+                    cancel.set(true);
+                    check(request.get(500, TimeUnit.MILLISECONDS).canceled && lastSearch.getLong(null) == stamp,
+                            "canceled wait exits early without consuming search interval");
+                } finally {
+                    cancel.set(true);
+                    request.cancel(true);
+                    lastSearch.setLong(null, previousSearch);
+                }
+
+                java.lang.reflect.Field poolField = DouyinUnityBridge.class.getDeclaredField("searchExecutor");
+                poolField.setAccessible(true);
+                ExecutorService searchPool = (ExecutorService) poolField.get(bridge);
+                CountDownLatch releaseSearch = new CountDownLatch(1);
+                searchPool.submit(() -> { releaseSearch.await(); return null; });
+                java.util.concurrent.CompletableFuture<String> firstSearch = new java.util.concurrent.CompletableFuture<>();
+                java.util.concurrent.CompletableFuture<String> secondSearch = new java.util.concurrent.CompletableFuture<>();
+                java.util.concurrent.CompletableFuture<String> latestSearch = new java.util.concurrent.CompletableFuture<>();
+                java.lang.reflect.Field blockedUntil = DouyinApi.class.getDeclaredField("searchBlockedUntil");
+                blockedUntil.setAccessible(true);
+                long previousBlock = blockedUntil.getLong(null);
+                blockedUntil.setLong(null, System.currentTimeMillis() + 60000L);
+                try {
+                    bridge.browseAsync("search", "one", "", firstSearch::complete);
+                    bridge.cancelSearch();
+                    bridge.browseAsync("search", "two", "", secondSearch::complete);
+                    bridge.browseAsync("search", "latest", "", latestSearch::complete);
+                    releaseSearch.countDown();
+                    for (String payload : Arrays.asList(firstSearch.get(1, TimeUnit.SECONDS), secondSearch.get(1, TimeUnit.SECONDS))) {
+                        JSONObject canceled = new JSONObject(payload);
+                        check(!canceled.optBoolean("ok", true) && canceled.optBoolean("canceled", false)
+                                && "canceled".equals(canceled.optString("errorKind")), "queued search returns canceled JSON");
+                    }
+                    JSONObject risk = new JSONObject(latestSearch.get(1, TimeUnit.SECONDS));
+                    long seconds = risk.optLong("cooldownSec", 0L);
+                    check(!risk.optBoolean("ok", true) && "risk".equals(risk.optString("errorKind")) && seconds > 0
+                            && ("搜索触发抖音安全验证，请 " + seconds + " 秒后再试").equals(risk.optString("error")),
+                            "latest search reports cooldown without duplicate guidance");
+                } finally {
+                    releaseSearch.countDown();
+                    blockedUntil.setLong(null, previousBlock);
+                }
+
+                // 9b. Video search filter sanitization, query parameter generation, cache key separation, and searchVideosAsync contract
+                check(DouyinApi.sanitizeSearchSortType(0) == 0
+                        && DouyinApi.sanitizeSearchSortType(1) == 1
+                        && DouyinApi.sanitizeSearchSortType(2) == 2
+                        && DouyinApi.sanitizeSearchSortType(-1) == 0
+                        && DouyinApi.sanitizeSearchSortType(3) == 0
+                        && DouyinApi.sanitizeSearchSortType(99) == 0,
+                        "sanitizeSearchSortType clamps allowed values {0,1,2}");
+                check(DouyinApi.sanitizeSearchPublishTime(0) == 0
+                        && DouyinApi.sanitizeSearchPublishTime(1) == 1
+                        && DouyinApi.sanitizeSearchPublishTime(7) == 7
+                        && DouyinApi.sanitizeSearchPublishTime(182) == 182
+                        && DouyinApi.sanitizeSearchPublishTime(-1) == 0
+                        && DouyinApi.sanitizeSearchPublishTime(30) == 0
+                        && DouyinApi.sanitizeSearchPublishTime(365) == 0,
+                        "sanitizeSearchPublishTime clamps allowed values {0,1,7,182}");
+
+                java.lang.reflect.Method buildParams = DouyinApi.class.getDeclaredMethod(
+                        "buildSearchQueryParams", String.class, String.class, String.class,
+                        int.class, String.class, String.class, int.class, int.class);
+                buildParams.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                Map<String, String> pDefault = (Map<String, String>) buildParams.invoke(
+                        searchApi, "aweme_general", "normal_search", "vr", 0, "", "", 0, 0);
+                @SuppressWarnings("unchecked")
+                Map<String, String> pInvalid = (Map<String, String>) buildParams.invoke(
+                        searchApi, "aweme_general", "normal_search", "vr", 0, "", "", 99, 30);
+                @SuppressWarnings("unchecked")
+                Map<String, String> pSortOnly = (Map<String, String>) buildParams.invoke(
+                        searchApi, "aweme_general", "normal_search", "vr", 0, "", "", 1, 0);
+                @SuppressWarnings("unchecked")
+                Map<String, String> pTimeOnly = (Map<String, String>) buildParams.invoke(
+                        searchApi, "aweme_general", "normal_search", "vr", 0, "", "", 0, 182);
+                @SuppressWarnings("unchecked")
+                Map<String, String> pBoth = (Map<String, String>) buildParams.invoke(
+                        searchApi, "aweme_general", "normal_search", "vr", 12, "sid1", "bt1", 2, 7);
+                @SuppressWarnings("unchecked")
+                Map<String, String> pMixedInvalid = (Map<String, String>) buildParams.invoke(
+                        searchApi, "aweme_general", "normal_search", "vr", 0, "", "", -5, 1);
+                check("0".equals(pDefault.get("is_filter_search"))
+                        && "0".equals(pDefault.get("sort_type"))
+                        && "0".equals(pDefault.get("publish_time"))
+                        && "0".equals(pInvalid.get("is_filter_search"))
+                        && "0".equals(pInvalid.get("sort_type"))
+                        && "0".equals(pInvalid.get("publish_time"))
+                        && "1".equals(pSortOnly.get("is_filter_search"))
+                        && "1".equals(pSortOnly.get("sort_type"))
+                        && "0".equals(pSortOnly.get("publish_time"))
+                        && "1".equals(pTimeOnly.get("is_filter_search"))
+                        && "0".equals(pTimeOnly.get("sort_type"))
+                        && "182".equals(pTimeOnly.get("publish_time"))
+                        && "1".equals(pBoth.get("is_filter_search"))
+                        && "2".equals(pBoth.get("sort_type"))
+                        && "7".equals(pBoth.get("publish_time"))
+                        && "1".equals(pMixedInvalid.get("is_filter_search"))
+                        && "0".equals(pMixedInvalid.get("sort_type"))
+                        && "1".equals(pMixedInvalid.get("publish_time")),
+                        "buildSearchQueryParams emits sanitized sort_type, publish_time, and is_filter_search");
+
+                java.lang.reflect.Method buildCacheKey = DouyinApi.class.getDeclaredMethod(
+                        "buildSearchCacheKey", int.class, String.class, int.class, String.class, int.class, int.class);
+                buildCacheKey.setAccessible(true);
+                String kBase = (String) buildCacheKey.invoke(null, 0, "vr", 0, "", 0, 0);
+                String kInvalid = (String) buildCacheKey.invoke(null, 0, "vr", 0, "", 99, -7);
+                String kSort1 = (String) buildCacheKey.invoke(null, 0, "vr", 0, "", 1, 0);
+                String kSort2 = (String) buildCacheKey.invoke(null, 0, "vr", 0, "", 2, 0);
+                String kTime1 = (String) buildCacheKey.invoke(null, 0, "vr", 0, "", 0, 1);
+                String kTime7 = (String) buildCacheKey.invoke(null, 0, "vr", 0, "", 0, 7);
+                String kTime182 = (String) buildCacheKey.invoke(null, 0, "vr", 0, "", 0, 182);
+                String kCombo = (String) buildCacheKey.invoke(null, 0, "vr", 0, "", 2, 7);
+                java.util.Set<String> distinctKeys = new java.util.HashSet<>(Arrays.asList(
+                        kBase, kSort1, kSort2, kTime1, kTime7, kTime182, kCombo));
+                check(kBase.equals(kInvalid) && distinctKeys.size() == 7,
+                        "buildSearchCacheKey separates all valid sortType/publishTime pairs and canonicalizes invalid values");
+
+                java.lang.reflect.Field cacheField = DouyinApi.class.getDeclaredField("SEARCH_CACHE");
+                cacheField.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                java.util.Map<String, Object> searchCache = (java.util.Map<String, Object>) cacheField.get(null);
+                Class<?> cachedSearchCls = Class.forName("ink.pengfei.douyin.net.DouyinApi$CachedSearch");
+                java.lang.reflect.Constructor<?> cachedCtor = cachedSearchCls.getDeclaredConstructor(DouyinApi.SearchPageResult.class);
+                cachedCtor.setAccessible(true);
+                java.lang.reflect.Field bridgeApiField = DouyinUnityBridge.class.getDeclaredField("api");
+                bridgeApiField.setAccessible(true);
+                DouyinApi bridgeApi = (DouyinApi) bridgeApiField.get(bridge);
+                int bridgeSession = bridgeApi.loginSessionVersion();
+
+                ink.pengfei.douyin.model.Aweme cachedUnfilteredItem = ink.pengfei.douyin.model.Aweme.from(
+                        new JSONObject().put("aweme_id", "9001").put("desc", "unfiltered").put("create_time", 1700000100L)
+                                .put("video", new JSONObject().put("play_addr", new JSONObject().put("url_list",
+                                        new JSONArray().put("https://sample.invalid/aweme/v1/play/?file_id=u1")))));
+                ink.pengfei.douyin.model.Aweme cachedFilteredItem = ink.pengfei.douyin.model.Aweme.from(
+                        new JSONObject().put("aweme_id", "9002").put("desc", "filtered").put("create_time", 1700000200L)
+                                .put("video", new JSONObject().put("play_addr", new JSONObject().put("url_list",
+                                        new JSONArray().put("https://sample.invalid/aweme/v1/play/?file_id=f1")))));
+
+                DouyinApi.SearchPageResult cachedUnfiltered = new DouyinApi.SearchPageResult();
+                cachedUnfiltered.httpStatus = 200;
+                cachedUnfiltered.statusCode = 0;
+                cachedUnfiltered.nextOffset = 12;
+                cachedUnfiltered.hasMore = true;
+                cachedUnfiltered.searchId = "sid_default";
+                cachedUnfiltered.backtrace = "bt_default";
+                cachedUnfiltered.items.add(cachedUnfilteredItem);
+
+                DouyinApi.SearchPageResult cachedFiltered = new DouyinApi.SearchPageResult();
+                cachedFiltered.httpStatus = 200;
+                cachedFiltered.statusCode = 0;
+                cachedFiltered.nextOffset = 12;
+                cachedFiltered.hasMore = true;
+                cachedFiltered.searchId = "sid_filtered";
+                cachedFiltered.backtrace = "bt_filtered";
+                cachedFiltered.items.add(cachedFilteredItem);
+
+                DouyinApi.SearchPageResult cachedLoginReq = new DouyinApi.SearchPageResult();
+                cachedLoginReq.httpStatus = 200;
+                cachedLoginReq.statusCode = 2483;
+                cachedLoginReq.loginRequired = true;
+
+                String keyDefault = (String) buildCacheKey.invoke(null, bridgeSession, "filter_cache_kw", 0, "", 0, 0);
+                String keyFiltered = (String) buildCacheKey.invoke(null, bridgeSession, "filter_cache_kw", 0, "", 2, 7);
+                String keyLoginReq = (String) buildCacheKey.invoke(null, bridgeSession, "login_req_kw", 0, "", 1, 1);
+
+                long prevBlockForFilter = blockedUntil.getLong(null);
+                blockedUntil.setLong(null, System.currentTimeMillis() + 60000L);
+                CountDownLatch releaseFilterSearch = new CountDownLatch(1);
+                CountDownLatch releaseAuthChange = new CountDownLatch(1);
+                try {
+                    searchCache.put(keyDefault, cachedCtor.newInstance(cachedUnfiltered));
+                    searchCache.put(keyFiltered, cachedCtor.newInstance(cachedFiltered));
+                    searchCache.put(keyLoginReq, cachedCtor.newInstance(cachedLoginReq));
+
+                    // Direct DouyinApi cache separation check (unfiltered vs filtered vs cache-miss hitting cooldown)
+                    DouyinApi.SearchPageResult apiDefault = bridgeApi.searchVideos("filter_cache_kw", 0, "", "");
+                    DouyinApi.SearchPageResult apiFiltered = bridgeApi.searchVideos("filter_cache_kw", 0, "", "", 2, 7, () -> false);
+                    DouyinApi.SearchPageResult apiMiss = bridgeApi.searchVideos("filter_cache_kw", 0, "", "", 1, 0, () -> false);
+                    check("sid_default".equals(apiDefault.searchId)
+                            && "sid_filtered".equals(apiFiltered.searchId)
+                            && apiMiss.verificationRequired && apiMiss.cooldownSec > 0,
+                            "SEARCH_CACHE separates filtered and unfiltered queries without collision");
+
+                    // Bridge searchVideosAsync + browseAsync("search", ...) delegation + searchGen cancellation + structured errors
+                    searchPool.submit(() -> { releaseFilterSearch.await(); return null; });
+                    java.util.concurrent.CompletableFuture<String> canceledDirect = new java.util.concurrent.CompletableFuture<>();
+                    java.util.concurrent.CompletableFuture<String> supersededDirect = new java.util.concurrent.CompletableFuture<>();
+                    java.util.concurrent.CompletableFuture<String> riskDirect = new java.util.concurrent.CompletableFuture<>();
+                    bridge.searchVideosAsync("filter_cache_kw", "", 1, 182, canceledDirect::complete);
+                    bridge.cancelSearch();
+                    bridge.searchVideosAsync("filter_cache_kw", "", 2, 1, supersededDirect::complete);
+                    bridge.searchVideosAsync("uncached_risk_kw", "", 1, 7, riskDirect::complete);
+                    releaseFilterSearch.countDown();
+                    for (String payload : Arrays.asList(canceledDirect.get(1, TimeUnit.SECONDS), supersededDirect.get(1, TimeUnit.SECONDS))) {
+                        JSONObject c = new JSONObject(payload);
+                        check(!c.optBoolean("ok", true) && c.optBoolean("canceled", false)
+                                && "canceled".equals(c.optString("errorKind")),
+                                "searchVideosAsync respects searchGen cancellation");
+                    }
+                    JSONObject riskPayload = new JSONObject(riskDirect.get(1, TimeUnit.SECONDS));
+                    long riskCd = riskPayload.optLong("cooldownSec", 0L);
+                    check(!riskPayload.optBoolean("ok", true) && "risk".equals(riskPayload.optString("errorKind"))
+                            && riskCd > 0 && riskPayload.optString("error").contains(String.valueOf(riskCd)),
+                            "searchVideosAsync reports structured risk cooldown fields");
+
+                    java.util.concurrent.CompletableFuture<String> filteredOk = new java.util.concurrent.CompletableFuture<>();
+                    bridge.searchVideosAsync("filter_cache_kw", "", 2, 7, filteredOk::complete);
+                    JSONObject fOk = new JSONObject(filteredOk.get(1, TimeUnit.SECONDS));
+                    check(fOk.optBoolean("ok", false) && fOk.optBoolean("hasMore", false)
+                            && fOk.optJSONArray("items") != null && fOk.optJSONArray("items").length() == 1
+                            && "9002".equals(fOk.optJSONArray("items").optJSONObject(0).optString("id"))
+                            && fOk.optJSONArray("items").optJSONObject(0).optLong("createTime", -1L) == 1700000200L
+                            && "sid_filtered".equals(new JSONObject(fOk.optString("nextCursor")).optString("id")),
+                            "searchVideosAsync returns structured ok/items(with createTime)/hasMore/nextCursor for filtered query");
+
+                    java.util.concurrent.CompletableFuture<String> browseCompat = new java.util.concurrent.CompletableFuture<>();
+                    bridge.browseAsync("search", "filter_cache_kw", "", browseCompat::complete);
+                    JSONObject bCompat = new JSONObject(browseCompat.get(1, TimeUnit.SECONDS));
+                    check(bCompat.optBoolean("ok", false) && bCompat.optJSONArray("items") != null
+                            && "9001".equals(bCompat.optJSONArray("items").optJSONObject(0).optString("id"))
+                            && bCompat.optJSONArray("items").optJSONObject(0).optLong("createTime", -1L) == 1700000100L
+                            && "sid_default".equals(new JSONObject(bCompat.optString("nextCursor")).optString("id")),
+                            "browseAsync(\"search\", ...) delegates to searchVideosAsync(..., 0, 0, ...)");
+
+                    java.util.concurrent.CompletableFuture<String> loginReqFut = new java.util.concurrent.CompletableFuture<>();
+                    bridge.searchVideosAsync("login_req_kw", "", 1, 1, loginReqFut::complete);
+                    JSONObject loginReqJson = new JSONObject(loginReqFut.get(1, TimeUnit.SECONDS));
+                    check(!loginReqJson.optBoolean("ok", true) && loginReqJson.optBoolean("loginRequired", false)
+                            && !loginReqJson.optBoolean("authExpired", true)
+                            && "login".equals(loginReqJson.optString("errorKind"))
+                            && !loginReqJson.optString("error").isEmpty(),
+                            "searchVideosAsync returns structured loginRequired/authExpired/errorKind fields");
+
+                    java.util.concurrent.CompletableFuture<String> emptyKwFut = new java.util.concurrent.CompletableFuture<>();
+                    bridge.searchVideosAsync("", "", 0, 0, emptyKwFut::complete);
+                    JSONObject serverErrJson = new JSONObject(emptyKwFut.get(1, TimeUnit.SECONDS));
+                    check(!serverErrJson.optBoolean("ok", true) && "server".equals(serverErrJson.optString("errorKind"))
+                            && !serverErrJson.optString("error").isEmpty(),
+                            "searchVideosAsync returns structured server error fields on empty keyword");
+
+                    java.util.concurrent.CompletableFuture<String> badCursorFut = new java.util.concurrent.CompletableFuture<>();
+                    bridge.searchVideosAsync("filter_cache_kw", "{malformed", 0, 0, badCursorFut::complete);
+                    JSONObject netErrJson = new JSONObject(badCursorFut.get(1, TimeUnit.SECONDS));
+                    check(!netErrJson.optBoolean("ok", true) && "network".equals(netErrJson.optString("errorKind"))
+                            && !netErrJson.optString("error").isEmpty(),
+                            "searchVideosAsync returns structured network error fields on exception");
+
+                    // Session drop while queued -> authExpired=true
+                    bridgeApi.cookies().put("sessionid", "test-session-token");
+                    searchPool.submit(() -> { releaseAuthChange.await(); return null; });
+                    java.util.concurrent.CompletableFuture<String> authDropFut = new java.util.concurrent.CompletableFuture<>();
+                    bridge.searchVideosAsync("filter_cache_kw", "", 1, 7, authDropFut::complete);
+                    bridgeApi.cookies().put("sessionid", "");
+                    releaseAuthChange.countDown();
+                    JSONObject authDropJson = new JSONObject(authDropFut.get(1, TimeUnit.SECONDS));
+                    check(!authDropJson.optBoolean("ok", true) && authDropJson.optBoolean("authExpired", false)
+                            && !authDropJson.optString("error").isEmpty(),
+                            "searchVideosAsync reports authExpired=true when login session drops mid-flight");
+                } finally {
+                    releaseFilterSearch.countDown();
+                    releaseAuthChange.countDown();
+                    bridgeApi.cookies().put("sessionid", "");
+                    searchCache.remove(keyDefault);
+                    searchCache.remove(keyFiltered);
+                    searchCache.remove(keyLoginReq);
+                    blockedUntil.setLong(null, prevBlockForFilter);
+                }
+
                 java.lang.reflect.Field spField = DouyinUnityBridge.class.getDeclaredField("streamProxy");
                 spField.setAccessible(true);
                 LocalStreamProxy bridgeLocal = (LocalStreamProxy) spField.get(bridge);
@@ -1535,6 +1979,47 @@ public class LiveStreamProxyTest {
                 ink.pengfei.douyin.model.Aweme portrait = ink.pengfei.douyin.model.Aweme.from(
                         new JSONObject().put("aweme_id", "42").put("video", new JSONObject()
                                 .put("play_addr", hdAddr).put("play_addr_h264", uhdAddr)));
+                JSONArray extras = new JSONArray().put(new JSONObject().put("hashtag_name", " VR180 "))
+                        .put(new JSONObject().put("hashtag_name", "VR180")).put(new JSONObject().put("hashtag_name", " "));
+                for (int i=0; i<13; i++) extras.put(new JSONObject().put("hashtag_name", "tag" + i));
+                JSONObject video = new JSONObject().put("play_addr", new JSONObject().put("url_list", new JSONArray().put(hd)));
+                JSONObject sample = new JSONObject().put("aweme_id", "43").put("create_time", 1734567890L).put("text_extra", extras).put("video", video);
+                for (Object truth : new Object[]{true, 1, "1", "TRUE"}) {
+                    JSONObject meta = new JSONObject().put("is_spatial_video", truth);
+                    for (Object encoded : new Object[]{meta, meta.toString()}) {
+                        video.put("meta", encoded);
+                        check(ink.pengfei.douyin.model.Aweme.from(sample).isSpatialVideo, "spatial video meta");
+                    }
+                }
+                var clip = ink.pengfei.douyin.model.Aweme.from(sample);
+                video.put("meta", "malformed");
+                check(!ink.pengfei.douyin.model.Aweme.from(sample).isSpatialVideo, "ignore malformed meta");
+                var album = ink.pengfei.douyin.model.Aweme.from(sample.put("aweme_type", 68));
+                var images = ink.pengfei.douyin.model.Aweme.from(sample.put("aweme_type", 0).put("images", new JSONArray().put(1)));
+                var serialize = DouyinUnityBridge.class.getDeclaredMethod("serializeAwemeList", java.util.List.class, boolean.class);
+                serialize.setAccessible(true);
+                JSONArray rows = (JSONArray) serialize.invoke(bridge, java.util.Arrays.asList(album, images, clip, portrait), false);
+                check(rows.length() == 2 && album.images && images.images, "filter playable albums");
+                JSONObject row = rows.optJSONObject(0);
+                JSONArray tags = row.optJSONArray("hashtags");
+                check(tags.length() == 12 && "VR180".equals(tags.optString(0)) && "tag10".equals(tags.optString(11)), "bounded ordered tags");
+                check(row.optBoolean("isSpatialVideo") && row.optInt("width", -1) == 0 && row.optInt("height", -1) == 0,
+                        "format DTO unknown geometry");
+                check(row.has("createTime") && row.optLong("createTime", -1L) == 1734567890L
+                        && rows.optJSONObject(1).has("createTime") && rows.optJSONObject(1).optLong("createTime", -1L) == 0L,
+                        "serializeAwemeList includes createTime Unix seconds");
+                // This portrait fixture has an explicit 2160x3840 play_addr_h264, preferred over play_addr.
+                check(rows.optJSONObject(1).optInt("width") == 2160 && rows.optJSONObject(1).optInt("height") == 3840,
+                        "format DTO real H264 geometry");
+                var sms = DouyinApi.class.getDeclaredMethod("smsRiskBlocked", int.class, int.class, String.class, JSONObject.class);
+                sms.setAccessible(true);
+                for (int code : new int[]{1019,1023,1024,1104,1105,4031}) {
+                    check((boolean)sms.invoke(null, 200, code, "private", null), "SMS risk code");
+                    check(("HTTP 200, code=" + code + ", riskBlocked=true").equals(android.util.Log.login), "SMS log fields");
+                }
+                check((boolean)sms.invoke(null, 200, 7, "请求频繁", null) && (boolean)sms.invoke(null, 429, -1, "", null)
+                        && !(boolean)sms.invoke(null, 200, 7, "验证码错误", null), "SMS throttle and ordinary error");
+                System.out.println("[PASS] Aweme tags, spatial meta, album filtering, bridge geometry and SMS risk logs");
                 String priorModel = android.os.Build.MODEL;
                 // Initialize the stub decoder cache before overriding only the 4K capability.
                 ink.pengfei.douyin.model.Aweme.hasHardwareHevcDecoder();
@@ -1584,20 +2069,69 @@ public class LiveStreamProxyTest {
                         && AndroidLivePlayer.frameIntervalNsFor(3840, 2160) == 33_000_000L,
                         "AndroidLivePlayer supports 2K/4K up to 3840, clamps >3840, keeps even dims, and uses adaptive 16ms/33ms pacing");
 
-                // 10b. DouyinUnityBridge.transcodeImageToJpeg contract (opaque->JPEG, alpha->PNG, downscale, invalid->null)
-                check(DouyinUnityBridge.transcodeImageToJpeg(null, 512) == null
-                        && DouyinUnityBridge.transcodeImageToJpeg(new byte[0], 512) == null
-                        && DouyinUnityBridge.transcodeImageToJpeg("not-an-image".getBytes(StandardCharsets.US_ASCII), 512) == null,
+                // 10b. DouyinUnityBridge.transcodeImageToJpeg contract (inSampleSize + downscale, opaque->JPEG 85, alpha->PNG 100, invalid->null)
+                check(DouyinUnityBridge.transcodeImageToJpeg(null, 384) == null
+                        && DouyinUnityBridge.transcodeImageToJpeg(new byte[0], 384) == null
+                        && DouyinUnityBridge.transcodeImageToJpeg("not-an-image".getBytes(StandardCharsets.US_ASCII), 384) == null,
                         "transcodeImageToJpeg returns null cleanly on null/empty/invalid input");
+                android.graphics.BitmapFactory.lastInSampleSize = 0;
                 byte[] transcodedOpaque = DouyinUnityBridge.transcodeImageToJpeg(
                         "STUB_IMG:OPAQUE:1024:512".getBytes(StandardCharsets.US_ASCII), 512);
+                int sampleFor1024 = android.graphics.BitmapFactory.lastInSampleSize;
                 byte[] transcodedAlpha = DouyinUnityBridge.transcodeImageToJpeg(
                         "STUB_IMG:ALPHA:256:128".getBytes(StandardCharsets.US_ASCII), 512);
+                byte[] transcodedDefaultMax = DouyinUnityBridge.transcodeImageToJpeg(
+                        "STUB_IMG:OPAQUE:1080:1920".getBytes(StandardCharsets.US_ASCII), 0);
+                int sampleFor1080p = android.graphics.BitmapFactory.lastInSampleSize;
                 check(transcodedOpaque != null
-                        && "JPEG:512x256:q90".equals(new String(transcodedOpaque, StandardCharsets.US_ASCII))
+                        && sampleFor1024 == 2
+                        && "JPEG:512x256:q85".equals(new String(transcodedOpaque, StandardCharsets.US_ASCII))
                         && transcodedAlpha != null
-                        && "PNG:256x128:q100".equals(new String(transcodedAlpha, StandardCharsets.US_ASCII)),
-                        "transcodeImageToJpeg downscales >maxDim preserving aspect and picks JPEG(90) vs PNG(100)");
+                        && "PNG:256x128:q100".equals(new String(transcodedAlpha, StandardCharsets.US_ASCII))
+                        && transcodedDefaultMax != null
+                        && sampleFor1080p == 4
+                        && "JPEG:216x384:q85".equals(new String(transcodedDefaultMax, StandardCharsets.US_ASCII)),
+                        "transcodeImageToJpeg uses inSampleSize, downscales <=maxDim (default 384), and picks JPEG(85) vs PNG(100)");
+
+                // 10c. DouyinUnityBridge.transcodeImageToJpegAsync runs on PhotonVR-ImageDecode daemon thread, downscales >384px, handles invalid bytes safely
+                final String callerThreadName = Thread.currentThread().getName();
+                final java.util.concurrent.CountDownLatch asyncDownscaleLatch = new java.util.concurrent.CountDownLatch(1);
+                final java.util.concurrent.atomic.AtomicReference<byte[]> asyncOut = new java.util.concurrent.atomic.AtomicReference<>();
+                final java.util.concurrent.atomic.AtomicReference<String> asyncThreadName = new java.util.concurrent.atomic.AtomicReference<>();
+                final java.util.concurrent.atomic.AtomicBoolean asyncDaemon = new java.util.concurrent.atomic.AtomicBoolean(false);
+                DouyinUnityBridge.transcodeImageToJpegAsync(
+                        "STUB_IMG:OPAQUE:1080:1920".getBytes(StandardCharsets.US_ASCII),
+                        384,
+                        data -> {
+                            asyncOut.set(data);
+                            asyncThreadName.set(Thread.currentThread().getName());
+                            asyncDaemon.set(Thread.currentThread().isDaemon());
+                            asyncDownscaleLatch.countDown();
+                        });
+                check(asyncDownscaleLatch.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                        && asyncOut.get() != null
+                        && "JPEG:216x384:q85".equals(new String(asyncOut.get(), StandardCharsets.US_ASCII))
+                        && asyncThreadName.get() != null
+                        && asyncThreadName.get().startsWith("PhotonVR-ImageDecode")
+                        && !asyncThreadName.get().equals(callerThreadName)
+                        && asyncDaemon.get(),
+                        "transcodeImageToJpegAsync runs on PhotonVR-ImageDecode daemon thread and downscales >384px to <=384px");
+
+                final java.util.concurrent.CountDownLatch asyncInvalidLatch = new java.util.concurrent.CountDownLatch(3);
+                final java.util.concurrent.atomic.AtomicInteger asyncNullCount = new java.util.concurrent.atomic.AtomicInteger(0);
+                DouyinUnityBridge.BytesCallback nullRecorder = data -> {
+                    if (data == null && Thread.currentThread().getName().startsWith("PhotonVR-ImageDecode")) {
+                        asyncNullCount.incrementAndGet();
+                    }
+                    asyncInvalidLatch.countDown();
+                };
+                DouyinUnityBridge.transcodeImageToJpegAsync(null, 384, nullRecorder);
+                DouyinUnityBridge.transcodeImageToJpegAsync(new byte[0], 384, nullRecorder);
+                DouyinUnityBridge.transcodeImageToJpegAsync("not-an-image".getBytes(StandardCharsets.US_ASCII), 384, nullRecorder);
+                DouyinUnityBridge.transcodeImageToJpegAsync("STUB_IMG:OPAQUE:800:600".getBytes(StandardCharsets.US_ASCII), 384, null);
+                check(asyncInvalidLatch.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                        && asyncNullCount.get() == 3,
+                        "transcodeImageToJpegAsync delivers null safely on null/empty/invalid bytes and ignores null callback");
                 AndroidLivePlayer lp = new AndroidLivePlayer();
                 lp.setVolume(0.5f);
                 ByteBuffer sb = lp.getStateBuffer();
@@ -1820,12 +2354,300 @@ public class LiveStreamProxyTest {
 """
 
 
+COMPANION_TEST_JAVA = r"""
+package com.photonvr.douyin;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import org.json.JSONObject;
+import com.photonvr.douyin.DouyinUnityBridge.JsonCallback;
+
+public final class LoginCompanionTest implements LoginCompanionServer.Bridge {
+    private static final String SUCCESS = "{\"ok\":true,\"loggedIn\":true,\"nickname\":\"测试用户\"}";
+    private static final String WAIT = "{\"ok\":true,\"loggedIn\":false,\"identityHash\":\"private\"}";
+    private static final String DENIED = "{\"ok\":false,\"error\":\"forbidden\"}";
+    private final AtomicInteger calls = new AtomicInteger(), sms = new AtomicInteger(), mfa = new AtomicInteger();
+    private final AtomicLong now = new AtomicLong();
+    private final InetAddress loop = InetAddress.getByAddress(new byte[]{127,0,0,1});
+    private final LoginCompanionServer server = new LoginCompanionServer(this, now::get, 600_000, loop);
+    private final DouyinUnityBridge unity = DouyinUnityBridge.init(new LiveStreamProxyTest.StubContext());
+    private final Method deliver = DouyinUnityBridge.class.getDeclaredMethod("deliverLogin", JsonCallback.class, JSONObject.class);
+    private volatile boolean success;
+    private volatile String qrToken, mobile, code;
+    private volatile CompletableFuture<JsonCallback> delayed;
+    private int port;
+    private String host, prefix;
+
+    LoginCompanionTest() throws Exception {
+        // Exercise the actual bridge completion hook without contacting a login provider or binding a LAN port.
+        Field field = DouyinUnityBridge.class.getDeclaredField("loginCompanion");
+        field.setAccessible(true);
+        field.set(unity, server);
+        deliver.setAccessible(true);
+    }
+
+    public String getAccountSummaryJson() { calls.incrementAndGet(); return success ? SUCCESS : WAIT; }
+    public void requestQrCodeAsync(JsonCallback cb) { calls.incrementAndGet(); cb.onResult(WAIT); }
+    public void sendSmsLoginCodeAsync(String m, JsonCallback cb) {
+        calls.incrementAndGet(); sms.incrementAndGet(); mobile = m; cb.onResult(WAIT);
+    }
+    public void sendPendingMfaCodeAsync(JsonCallback cb) {
+        calls.incrementAndGet(); mfa.incrementAndGet(); cb.onResult(WAIT);
+    }
+    public void submitSmsLoginAsync(String m, String c, JsonCallback cb) { mobile = m; code = c; login(cb); }
+    public void verifyPendingMfaCodeAsync(String c, JsonCallback cb) { code = c; login(cb); }
+    public void pollQrStatusAsync(String t, String ticket, String way, JsonCallback cb) { qrToken = t; login(cb); }
+    private void login(JsonCallback cb) {
+        calls.incrementAndGet();
+        if (delayed != null) { delayed.complete(cb); return; }
+        try { deliver.invoke(unity, cb, new JSONObject(success ? SUCCESS : WAIT)); }
+        catch (Exception e) { throw new AssertionError(e); }
+        // This fixture completes inline, before the worker can write or flush the HTTP response.
+        if (cb instanceof LoginCompanionServer.HttpReply) require(server.isRunning(), "bridge stopped before HTTP flush");
+    }
+
+    private static void require(boolean value, String what) {
+        if (!value) throw new AssertionError(what);
+    }
+    private static void pass(String what) { System.out.println("PASS [companion] " + what); }
+    private static void await(BooleanSupplier condition, String what) throws Exception {
+        long start = System.nanoTime();
+        while (!condition.getAsBoolean() && System.nanoTime() - start < 2_000_000_000L) Thread.sleep(5);
+        require(condition.getAsBoolean(), what);
+    }
+    private void start(LoginCompanionServer target) {
+        target.start();
+        URI uri = URI.create(target.getCompanionUrl());
+        require(target.isRunning() && "http".equals(uri.getScheme()) && "127.0.0.1".equals(uri.getHost())
+                && uri.getPath().matches("/[a-z2-7]{20}/"), "invalid session URL");
+        port = uri.getPort();
+        host = "Host: " + uri.getAuthority() + "\r\n";
+        prefix = uri.getPath();
+    }
+    private static String response(Socket socket, int status, boolean html) throws Exception {
+        socket.setSoTimeout(3000);
+        String raw = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        int split = raw.indexOf("\r\n\r\n");
+        require(split > 0 && raw.startsWith("HTTP/1.1 " + status + " "), "expected HTTP " + status);
+        String head = raw.substring(0, split + 2), body = raw.substring(split + 4);
+        for (String header : new String[]{"Cache-Control: no-store", "Referrer-Policy: no-referrer",
+                "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY", "Connection: close",
+                "Content-Type: " + (html ? "text/html" : "application/json") + "; charset=utf-8",
+                "Content-Length: " + body.getBytes(StandardCharsets.UTF_8).length}) {
+            require(head.contains("\r\n" + header + "\r\n"), "missing or invalid " + header);
+        }
+        if (status == 403) require(DENIED.equals(body), "403 must not disclose identity or HTML");
+        return body;
+    }
+    private String request(String method, String path, String headers, String body, int status, boolean html) throws Exception {
+        try (Socket socket = new Socket(loop, port)) {
+            String length = body.isEmpty() ? "" : "Content-Length: " + body.getBytes(StandardCharsets.UTF_8).length + "\r\n";
+            String wire = method + " " + path + " HTTP/1.1\r\n" + headers + length + "\r\n" + body;
+            socket.getOutputStream().write(wire.getBytes(StandardCharsets.UTF_8));
+            return response(socket, status, html);
+        }
+    }
+    private String api(String method, String name, int status) throws Exception {
+        return request(method, prefix + "api/" + name, host, "", status, false);
+    }
+    private void access() throws Exception {
+        require(!server.isRunning() && server.getCompanionUrl().isEmpty(), "must start closed");
+        start(server);
+        String wrong = "/" + (prefix.charAt(1) == 'a' ? 'b' : 'a') + prefix.substring(2);
+        for (String path : new String[]{"/", "/login", "/api/status", wrong, wrong + "api/status"})
+            request("GET", path, host, "", 403, false);
+        String[] changes = {"qr", "sms_send", "sms_login", "mfa_send", "mfa_verify"};
+        for (String name : changes) {
+            request("POST", "/api/" + name, host, "", 403, false);
+            request("POST", wrong + "api/" + name, host, "", 403, false);
+            api("GET", name, 405);
+        }
+        request("GET", "/api/qr_poll", host, "", 403, false);
+        request("POST", "/api/sms_send", host + "Content-Length: 16384\r\n", "", 403, false);
+        api("POST", "status", 405);
+        api("POST", "qr_poll", 405);
+        request("POST", prefix, host, "", 405, false);
+        pass("missing/wrong token 403, all seven API methods and page methods enforced");
+        for (String headers : new String[]{"", host + host, "Host: evil.com:" + port + "\r\n", "Host: 127.0.0.1\r\n",
+                "Host: 127.0.0.1:1\r\n", "Host: 127.0.0.1@localhost:" + port + "\r\n",
+                "Host: 192.168.1.2:" + port + "\r\n", host + "Origin: http://evil.com\r\n",
+                host + ("Origin: http://127.0.0.1:" + port + "\r\n").repeat(2),
+                host + "Origin: null\r\n", host + "Origin: http://localhost:" + port + "\r\n"})
+            request("POST", prefix + "api/sms_send", headers, "", 403, false);
+        pass("Host required, unique, local and port-bound, cross-origin POST rejected");
+        String send = prefix + "api/sms_send";
+        for (String size : new String[]{"-1", "+2", "1x", "0\r\nContent-Length: 0"})
+            request("POST", send, host + "Content-Length: " + size + "\r\n", "", 400, false);
+        for (String size : new String[]{"16384", "99999999999999999999"})
+            request("POST", send, host + "Content-Length: " + size + "\r\n", "", 413, false);
+        request("POST", send, host + "Transfer-Encoding: chunked\r\n", "", 400, false);
+        request("POST", send, host + "X: 1\r\n".repeat(64), "", 431, false);
+        request("POST", send, host + "X: " + "a".repeat(4094) + "\r\n", "", 431, false);
+        require(calls.get() == 0, "rejected request reached bridge");
+        pass("header count/line, framing and byte limits, zero bridge calls on rejection");
+        for (String path : new String[]{prefix, prefix.substring(0, prefix.length()-1), prefix + "login"}) {
+            String html = request("GET", path, host, "", 200, true);
+            require(html.startsWith("<!doctype html>") && !html.contains("fetch('/api/") && !html.contains("__SESSION__"), "HTML");
+            for (String name : changes) require(html.contains("fetch('" + prefix + "api/" + name + "',{method:'POST'"), "POST " + name);
+            require(html.contains(prefix + "api/qr_poll?token="), "QR poll URL");
+        }
+        require(WAIT.equals(api("GET", "status", 200)), "status JSON");
+        request("POST", prefix + "api/qr", "Host: localhost:" + port + "\r\nOrigin: http://localhost:" + port + "\r\n", "", 200, false);
+        api("GET", "qr_poll?token=q%2Br", 200);
+        require("q+r".equals(qrToken), "QR token forwarding");
+        pass("three page aliases, scoped JS, same-origin QR POST, status JSON and security headers");
+        String old = prefix;
+        start(server);
+        require(!old.equals(prefix), "token reused");
+        request("GET", old + "api/status", host, "", 403, false);
+        pass("100-bit Base32 session rotation revokes prior token");
+    }
+
+    private void limits() throws Exception {
+        request("POST", prefix + "api/sms_send", host, "mobile=测试", 200, false);
+        require("测试".equals(mobile), "UTF-8 byte framing");
+        JSONObject retry = new JSONObject(api("POST", "sms_send", 429));
+        require(!retry.optBoolean("ok", true) && retry.optInt("retryAfterSec") == 60 && sms.get() == 1
+                && "发送过于频繁，请 60 秒后再试".equals(retry.optString("error")), "SMS throttle");
+        api("POST", "mfa_send", 200);
+        api("POST", "mfa_send", 429);
+        server.stop();
+        start(server);
+        now.set(TimeUnit.SECONDS.toNanos(60) - 1);
+        for (String name : new String[]{"sms_send", "mfa_send"})
+            require(new JSONObject(api("POST", name, 429)).optInt("retryAfterSec") == 1, "round up");
+        require(sms.get() == 1 && mfa.get() == 1, "blocked send reached bridge");
+        now.incrementAndGet();
+        api("POST", "sms_send", 200);
+        api("POST", "mfa_send", 200);
+        require(sms.get() == 2 && mfa.get() == 2, "60s boundary");
+        pass("SMS/MFA 429, retryAfterSec 60/1, restart persistence and exact 60s recovery");
+        now.addAndGet(TimeUnit.SECONDS.toNanos(61));
+        CountDownLatch gate = new CountDownLatch(1);
+        List<CompletableFuture<Void>> sends = new ArrayList<>();
+        for (int i = 0; i < 4; i++) sends.add(CompletableFuture.runAsync(() -> {
+            try {
+                gate.await();
+                try (Socket socket = new Socket(loop, port)) {
+                    socket.setSoTimeout(3000);
+                    socket.getOutputStream().write(("POST " + prefix + "api/sms_send HTTP/1.1\r\n" + host + "\r\n").getBytes(StandardCharsets.US_ASCII));
+                    String reply = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                    require(reply.startsWith("HTTP/1.1 200 ") || reply.startsWith("HTTP/1.1 429 "), "concurrent send");
+                }
+            } catch (Exception e) { throw new AssertionError(e); }
+        }));
+        gate.countDown();
+        CompletableFuture.allOf(sends.toArray(new CompletableFuture<?>[0])).get(5, TimeUnit.SECONDS);
+        require(sms.get() == 3, "duplicate concurrent send");
+        pass("four concurrent SMS requests reserve exactly one bridge send");
+    }
+
+    private void saturation() throws Exception {
+        Field field = LoginCompanionServer.class.getDeclaredField("workers");
+        field.setAccessible(true);
+        ThreadPoolExecutor pool = (ThreadPoolExecutor) field.get(server);
+        require(pool.getMaximumPoolSize() <= 4, "worker cap");
+        List<Socket> held = new ArrayList<>();
+        try {
+            for (int i = 0; i < 12; i++) held.add(new Socket(loop, port));
+            await(() -> pool.getActiveCount() == 4 && pool.getQueue().size() == 8, "saturation");
+            try (Socket extra = new Socket(loop, port)) { response(extra, 503, false); }
+            require(pool.getLargestPoolSize() == 4, "worker overflow");
+        } finally {
+            server.stop();
+            for (Socket socket : held) socket.close();
+        }
+        await(() -> pool.getActiveCount() == 0 && pool.getQueue().isEmpty(), "connections not cleared");
+        pass("4 workers + 8 queued sockets, 13th gets 503 and stop clears pending clients");
+    }
+
+    private void idle() throws Exception {
+        LoginCompanionServer shortLived = new LoginCompanionServer(this, now::get, 250, loop);
+        try {
+            start(shortLived);
+            now.addAndGet(200_000_000L);
+            request("GET", "/", host, "", 403, false);
+            now.addAndGet(50_000_000L);
+            await(() -> !shortLived.isRunning(), "403 extended lifetime");
+            require(shortLived.getCompanionUrl().isEmpty(), "expired URL");
+            start(shortLived);
+            now.addAndGet(200_000_000L);
+            api("GET", "status", 200);
+            now.addAndGet(200_000_000L);
+            api("GET", "status", 200);
+            now.addAndGet(250_000_000L);
+            await(() -> !shortLived.isRunning(), "idle shutdown");
+            pass("250ms idle expiry ignores 403 and resets on authenticated activity");
+        } finally { shortLived.stop(); }
+    }
+
+    private void completion() throws Exception {
+        success = true;
+        for (String name : new String[]{"sms_login", "qr_poll", "mfa_verify", "status"}) {
+            start(server);
+            boolean post = name.equals("sms_login") || name.equals("mfa_verify");
+            String json = request(post ? "POST" : "GET", prefix + "api/" + name, host,
+                    post ? "mobile=test&code=123456" : "", 200, false);
+            require(new JSONObject(json).optBoolean("loggedIn") && "测试用户".equals(new JSONObject(json).optString("nickname")), "missing success JSON");
+            if (post) require("123456".equals(code), "code forwarding");
+            await(() -> !server.isRunning(), "login did not revoke URL");
+            require(server.getCompanionUrl().isEmpty(), "success URL");
+            pass(name + " complete UTF-8 HTTP 200 then closed");
+        }
+        start(server);
+        delayed = new CompletableFuture<>();
+        CompletableFuture<String> prior = CompletableFuture.supplyAsync(() -> {
+            try { return api("POST", "sms_login", 200); }
+            catch (Exception e) { throw new AssertionError(e); }
+        });
+        JsonCallback old = delayed.get(3, TimeUnit.SECONDS);
+        start(server);
+        old.onResult(SUCCESS);
+        require(SUCCESS.equals(prior.get(3, TimeUnit.SECONDS)) && server.isRunning(), "stale completion revoked new session");
+        pass("late HTTP completion cannot close a new session");
+        delayed = null;
+        login(json -> require(!server.isRunning(), "headset callback before stop"));
+        require(!server.isRunning(), "headset login");
+        start(server);
+        unity.shutdown();
+        require(!server.isRunning(), "bridge shutdown");
+        pass("headset login and bridge shutdown revoke companion");
+    }
+
+    public static void main(String[] args) throws Exception {
+        LoginCompanionTest test = new LoginCompanionTest();
+        try {
+            test.access();
+            test.limits();
+            test.saturation();
+            test.idle();
+            test.completion();
+        } finally { test.server.stop(); }
+    }
+}
+"""
+
+
 def main() -> int:
     java_files = sorted(SRC_DIR.rglob("*.java"))
     if not java_files:
         print("[FAIL] No Java files found in", SRC_DIR)
         return 1
 
+    java_files.append(ROOT / 'UnityProject/Assets/Plugins/Android/AppUpdateBridge.java')
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         stub_src = tmp_path / "stubs"
@@ -1892,11 +2714,20 @@ def main() -> int:
             live_fixture = tmp_path / 'live_test' / 'com' / 'photonvr' / 'douyin' / 'LiveStreamProxyTest.java'
             live_fixture.parent.mkdir(parents=True, exist_ok=True)
             live_fixture.write_text(LIVE_PROXY_TEST_JAVA.strip() + '\n', encoding='utf-8')
+            companion_fixture = live_fixture.with_name('LoginCompanionTest.java')
+            companion_fixture.write_text(COMPANION_TEST_JAVA.strip() + '\n', encoding='utf-8')
             subprocess.run(['javac', '--release', '11', '-encoding', 'UTF-8', '-cp', cp,
-                            '-d', str(bridge_out), str(live_fixture)], check=True)
+                            '-d', str(bridge_out), str(live_fixture), str(companion_fixture)], check=True)
             subprocess.run(['java', '-Dsun.net.http.allowRestrictedHeaders=true', '-cp', cp,
                             'com.photonvr.douyin.LiveStreamProxyTest'],
                            check=True, timeout=25)
+            subprocess.run(['java', '-cp', cp, 'com.photonvr.douyin.LoginCompanionTest'],
+                           check=True, timeout=25)
+            for test in ('com.photonvr.media.AppUpdateBridgeTest', 'ink.pengfei.douyin.net.SearchSchemaTest'):
+                source = ROOT / 'docs/qa' / (test.split('.')[-1] + '.java')
+                subprocess.run(['javac', '--release', '11', '-encoding', 'UTF-8', '-cp', cp,
+                                '-d', str(bridge_out), str(source)], check=True)
+                subprocess.run(['java', '-cp', cp, test, str(tmp_path)], check=True, timeout=25)
         return 0
 
 

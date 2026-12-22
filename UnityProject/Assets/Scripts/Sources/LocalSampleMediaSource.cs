@@ -202,8 +202,12 @@ namespace PhotonVR.Sources
                 return null;
 #endif
             }
+            string badge = MediaFormatClassifier.Badge(format);
             return new MediaItem { Id = "user_" + name, Title = "[本地] " + Path.GetFileNameWithoutExtension(name),
                 Author = "用户本地视频", Uri = uri, DetectedFormat = format, SwapEyes = format.SwapEyes,
+                FormatBadge = badge,
+                FormatConfidence = format.HasMp4Metadata || badge.Length != 0 ? FormatConfidence.High : FormatConfidence.None,
+                FormatSource = format.HasMp4Metadata ? FormatSource.Mp4Box : badge.Length != 0 ? FormatSource.Title : FormatSource.None,
                 Capabilities = Capabilities.Clone() };
         }
 

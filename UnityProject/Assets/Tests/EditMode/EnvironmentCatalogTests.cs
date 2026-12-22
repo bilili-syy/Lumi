@@ -7,15 +7,18 @@ namespace PhotonVR.Tests
     public sealed class EnvironmentCatalogTests
     {
         [Test]
-        public void DefaultVirtualScene_IsWarmLounge_AndMrEdgeRemainsUntouched()
+        public void DefaultVirtualScene_IsDuskLake_AndMrEdgeRemainsUntouched()
         {
             // R16: legacy scenes stay in the catalog (stable saved IDs) but are hidden from the picker.
-            Assert.AreEqual(SpatialSceneId.Mars, SpatialEnvironmentCatalog.DefaultVirtualScene);
+            Assert.AreEqual(SpatialSceneId.DuskLake, SpatialEnvironmentCatalog.DefaultVirtualScene);
+            Assert.IsTrue(SpatialEnvironmentCatalog.GetSpec(SpatialSceneId.DuskLake).IsDefaultVirtual);
+            Assert.IsFalse(SpatialEnvironmentCatalog.GetSpec(SpatialSceneId.WarmLounge).IsDefaultVirtual);
             Assert.AreEqual(6, SpatialEnvironmentCatalog.Count);
             Assert.IsTrue(SpatialEnvironmentCatalog.IsLegacyHidden(SpatialSceneId.WarmLounge));
             Assert.IsFalse(SpatialEnvironmentCatalog.IsLegacyHidden(SpatialSceneId.Mars));
             Assert.AreEqual(SpatialSceneId.DuskLake, SpatialEnvironmentCatalog.RestoreScene((int)SpatialSceneId.DuskLake));
-            Assert.AreEqual(SpatialSceneId.Mars, SpatialEnvironmentCatalog.RestoreScene((int)SpatialSceneId.WarmLounge));
+            Assert.AreEqual(SpatialSceneId.DuskLake, SpatialEnvironmentCatalog.RestoreScene((int)SpatialSceneId.WarmLounge));
+            Assert.AreEqual(SpatialSceneId.DuskLake, SpatialEnvironmentCatalog.RestoreScene((int)SpatialSceneId.MoonlitClouds));
             Assert.AreEqual(SpatialSceneId.HomeTheater, SpatialEnvironmentCatalog.RestoreScene(6));
             Assert.IsTrue(SpatialEnvironmentCatalog.GetSpec(SpatialSceneId.HomeTheater).IsVirtual);
             var mars = new SpatialEnvironmentState(SpatialSceneId.Mars);
@@ -23,7 +26,7 @@ namespace PhotonVR.Tests
             Assert.AreEqual(SpatialSceneId.Mars, mars.SetTemporaryPassthroughPeek(false));
             for (int i = 0; i < SpatialEnvironmentCatalog.Count; i++)
                 Assert.AreEqual(i == 4 ? SpatialSceneId.Mars : i == 5 ? SpatialSceneId.HomeTheater : (SpatialSceneId)i, SpatialEnvironmentCatalog.GetSpecByIndex(i).Id);
-            Assert.AreEqual(SpatialSceneId.Mars, SpatialEnvironmentCatalog.RestoreScene(4));
+            Assert.AreEqual(SpatialSceneId.DuskLake, SpatialEnvironmentCatalog.RestoreScene(4));
             Assert.AreEqual(SpatialSceneId.Mars, SpatialEnvironmentCatalog.RestoreScene(5));
 
             var mr = SpatialEnvironmentCatalog.ResolveEdgeProfile(SpatialSceneId.PassthroughMR, DarkEdgeCalibrationOverride.AutoSceneDefault);
@@ -46,8 +49,9 @@ namespace PhotonVR.Tests
         {
             var st = new SpatialEnvironmentState(SpatialSceneId.PassthroughMR, SpatialEnvironmentCatalog.DefaultVirtualScene);
 
-            // R16: first quick toggle from MR enters the default virtual scene (Mars)
-            Assert.AreEqual(SpatialSceneId.Mars, st.TogglePassthroughAndLastVirtual());
+            Assert.AreEqual(SpatialSceneId.DuskLake, st.TogglePassthroughAndLastVirtual());
+            Assert.AreEqual(SpatialSceneId.DuskLake, st.LastVirtualScene);
+            Assert.AreEqual(SpatialSceneId.Mars, st.SelectUserScene(SpatialSceneId.Mars));
             Assert.AreEqual(SpatialSceneId.Mars, st.LastVirtualScene);
 
             // User picks DuskLake -> becomes LastVirtualScene

@@ -11,6 +11,7 @@ namespace PhotonVR.UI
         [SerializeField] private SpatialGlassButton[] options;
         [SerializeField] private Text status;
         private TouchScreenKeyboard _keyboard;
+        private int _keyboardDismissedFrame = -1;
         private string _draft = "";
         private Func<string,bool> _submit;
         private float _clearUntil;
@@ -78,6 +79,16 @@ namespace PhotonVR.UI
             SetDraft(_draft);
         }
 
+        public bool HandleBack()
+        {
+            // The OS keyboard can dismiss itself earlier in this same frame.
+            if (!Editing) return _keyboardDismissedFrame == Time.frameCount;
+            if (_keyboard != null && _keyboard.status == TouchScreenKeyboard.Status.Visible)
+                SetDraft(_keyboard.text ?? _draft);
+            EndEdit();
+            return true;
+        }
+
         private void EndEdit()
         {
             if (_keyboard != null) _keyboard.active = false;
@@ -105,11 +116,16 @@ namespace PhotonVR.UI
             if (!Editing) return;
             if (_keyboard != null)
             {
-                if (_draft != _keyboard.text) SetDraft(_keyboard.text);
-                if (_keyboard.status != TouchScreenKeyboard.Status.Visible) EndEdit();
+                var state = _keyboard.status;
+                if ((state == TouchScreenKeyboard.Status.Visible || state == TouchScreenKeyboard.Status.Done) && _draft != _keyboard.text)
+                    SetDraft(_keyboard.text ?? _draft);
+                if (state != TouchScreenKeyboard.Status.Visible)
+                {
+                    _keyboardDismissedFrame = Time.frameCount;
+                    EndEdit();
+                }
                 return;
             }
-            if (Input.GetKeyDown(KeyCode.Escape)) { EndEdit(); return; }
             foreach (char c in Input.inputString)
             {
                 if (c == '\r' || c == '\n') { Submit(); break; }

@@ -10,7 +10,7 @@ namespace PhotonVR.Rendering
     /// <summary>
     /// Coordinates smooth 380ms cross-fade switching across MR Passthrough + 4 virtual viewing scenes, while strictly preserving:
     /// - Meta Quest BoundaryVisibilityFeature ordering (restore boundary BEFORE leaving MR; suppress AFTER MR active).
-    /// - Persisted user scene & last-virtual-scene preference (default WarmLounge), untouched by temp phone peek or immersive exit.
+    /// - Persisted user scene & last-virtual-scene preference, untouched by temp phone peek or immersive exit.
     /// - Unified calibrated dark-scene edge glow & video feathering synced to AmbientLightSampler + SpatialScreenController.
     /// - Lightweight non-black fallback on missing resources (never black-flashing or interrupting video playback).
     /// </summary>
@@ -18,6 +18,8 @@ namespace PhotonVR.Rendering
     {
         private static readonly int PropUseBackdrop = Shader.PropertyToID("_UseBackdrop");
         private static readonly int PropEnvAlpha = Shader.PropertyToID("_EnvAlpha");
+        private static readonly int PropEnvExposure = Shader.PropertyToID("_PhotonEnvExposure");
+        private readonly EnvironmentExposureState _exposure = new EnvironmentExposureState();
         private static readonly int PropGlassBackdropAvailable = Shader.PropertyToID("_PhotonGlassBackdropAvailable");
 
         private const string PrefKeyActiveScene = "photonvr.env.activeScene";
@@ -40,7 +42,7 @@ namespace PhotonVR.Rendering
 
         private readonly Dictionary<SpatialSceneId, GameObject> _sceneRoots = new Dictionary<SpatialSceneId, GameObject>();
         private readonly Dictionary<SpatialSceneId, List<Material>> _sceneMaterials = new Dictionary<SpatialSceneId, List<Material>>();
-        private SpatialSceneId _renderedVirtualScene = SpatialSceneId.WarmLounge;
+        private SpatialSceneId _renderedVirtualScene = SpatialEnvironmentCatalog.DefaultVirtualScene;
         private bool _hasRenderedVirtual;
 
         public event Action<SpatialSceneId, SpatialEdgeProfile> SceneOrEdgeChanged;
@@ -54,6 +56,28 @@ namespace PhotonVR.Rendering
         public BoundaryVisibilityState CurrentBoundaryState
         {
             get { return _adapter != null ? _adapter.CurrentBoundaryVisibility : BoundaryVisibilityState.Unsupported; }
+        }
+
+        public int EnvBrightnessPercent => _exposure.BrightnessPercent;
+        public void SetEnvBrightness(int percent) => _exposure.SetBrightness(percent);
+        public void PreviewEnvBrightness(int percent) => _exposure.PreviewBrightness(percent);
+        public void CancelEnvBrightnessPreview() => _exposure.CancelPreview();
+        public void ResetEnvBrightness() => _exposure.ResetBrightness();
+
+        private void OnEnable()
+        {
+            // Initialize before any camera can draw, including the first frame before player setup.
+            Shader.SetGlobalFloat(PropEnvExposure, CurrentMode == EnvironmentMode.PassthroughMR || PanoramaActive
+                ? 1f : _exposure.EffectiveExposure);
+        }
+
+        // Called once per frame after HUD visibility and the panel stack have settled.
+        public float TickExposure(bool playing, bool hudVisible, bool panelOpen)
+        {
+            float exposure = _exposure.Tick(Time.unscaledDeltaTime, playing, hudVisible, panelOpen,
+                CurrentScene == SpatialSceneId.PassthroughMR, PanoramaActive);
+            Shader.SetGlobalFloat(PropEnvExposure, exposure);
+            return exposure;
         }
 
         public void ConfigureEnvironments(
@@ -471,6 +495,12 @@ namespace PhotonVR.Rendering
                     if (!clonedByAsset.TryGetValue(src, out inst))
                     {
                         inst = new Material(src);
+                        // Existing Mars imports predate the builder's 8x setting. Keep their .meta intact.
+                        if (id == SpatialSceneId.Mars && inst.HasProperty("_Dust"))
+                        {
+                            Texture dust = inst.GetTexture("_Dust");
+                            if (dust != null && dust.anisoLevel < 8) dust.anisoLevel = 8;
+                        }
                         clonedByAsset[src] = inst;
                         mats.Add(inst);
                     }

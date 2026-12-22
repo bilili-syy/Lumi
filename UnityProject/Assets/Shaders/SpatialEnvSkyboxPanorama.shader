@@ -60,6 +60,7 @@ Shader "PhotonVR/EnvSkyboxPanorama"
                 half4 _SunsetGlow;
                 float _EnvAlpha;
             CBUFFER_END
+            half _PhotonEnvExposure;
 
             Varyings vert(Attributes IN)
             {
@@ -77,10 +78,16 @@ Shader "PhotonVR/EnvSkyboxPanorama"
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(IN);
                 float3 d = normalize(IN.dirOS);
                 float phi = atan2(d.x, d.z) + _YawOffset;
-                float u = frac(phi / (2.0 * PI) + 0.5);
+                float u = phi / (2.0 * PI) + 0.5;
                 float v = clamp(asin(clamp(d.y, -0.9995, 0.9995)) / PI + 0.5, 0.002, 0.998);
 
-                half3 sky = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, float2(u, v)).rgb * (half)_Exposure;
+                // Differentiate the continuous ray so neither atan2 nor yaw wrapping spikes the mip level.
+                float3 dx = ddx(d);
+                float3 dy = ddy(d);
+                float inv2PiH = rcp(2.0 * PI * max(1e-5, dot(d.xz, d.xz)));
+                float2 gradX = float2((d.z * dx.x - d.x * dx.z) * inv2PiH, ddx(v));
+                float2 gradY = float2((d.z * dy.x - d.x * dy.z) * inv2PiH, ddy(v));
+                half3 sky = SAMPLE_TEXTURE2D_GRAD(_MainTex, sampler_MainTex, float2(frac(u), v), gradX, gradY).rgb * (half)_Exposure;
                 float horizonMask = exp(-abs(d.y) / max(_HorizonHeight, 0.01)) * _HorizonTint.a;
                 sky = lerp(sky, _HorizonTint.rgb, (half)horizonMask);
                 if (_SunsetGlow.a > 0.001h)
@@ -89,7 +96,7 @@ Shader "PhotonVR/EnvSkyboxPanorama"
                     float rightMask = smoothstep(-0.15, 0.72, d.x) * smoothstep(-0.08, 0.06, d.y) * exp(-max(d.y - 0.04, 0.0) * 3.8);
                     sky += _SunsetGlow.rgb * (half)(rightMask * _SunsetGlow.a);
                 }
-                return half4(sky * (half)saturate(_EnvAlpha), 1.0h);
+                return half4(sky * (half)saturate(_EnvAlpha) * _PhotonEnvExposure, 1.0h);
             }
             ENDHLSL
         }

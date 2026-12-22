@@ -27,6 +27,6 @@ Material:
     m_Floats:
     - _EnvAlpha: 1
     m_Colors:
-    - _GlowColor: {r: 1, g: 0.68, b: 0.32, a: 0.26}
+    - _GlowColor: {r: 1, g: 0.68, b: 0.32, a: 0.14}
   m_BuildTextureStacks: []
   m_AllowLocking: 1

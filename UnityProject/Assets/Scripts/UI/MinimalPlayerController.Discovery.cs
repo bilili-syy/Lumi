@@ -40,7 +40,7 @@ namespace PhotonVR.UI
         internal double ResumeAt(string id) => _resumePersistenceEnabled ? _resumeStore.GetResumePosition(id) : 0;
         internal void ManageAccount() { CloseTools(); ToggleQrLoginPanel(); }
         internal void QuickControls() => ShowTools(dockPlaybackContent);
-        internal void ExitLibrary() { CloseTools(); _inputResolver?.RequireInputReleaseBeforeResume(); }
+        internal void ExitLibrary() { CloseTools(); }
 
         private void EnsureDouyinSourceEventsBound()
         {

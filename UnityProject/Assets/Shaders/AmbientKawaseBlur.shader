@@ -7,6 +7,7 @@ Shader "PhotonVR/AmbientKawaseBlur"
         _TexelOffset ("Blur Offset", Float) = 1.0
         _BlendAlpha ("Temporal Blend Alpha", Range(0.0, 1.0)) = 0.2
         _MaxPeak ("Peak Clamp", Range(0.2, 1.0)) = 0.90
+        _MaxLumaDelta ("Max Luminance Change Per Sample", Float) = 0
         _AspectRatio ("Display Aspect (W/H)", Float) = 0.5625
         _RotationDeg ("Rotation Metadata (0/90/180/270)", Float) = 0
         _FlipY ("Vertical Flip (0 or 1)", Float) = 0
@@ -31,6 +32,7 @@ Shader "PhotonVR/AmbientKawaseBlur"
         float _TexelOffset;
         float _BlendAlpha;
         float _MaxPeak;
+        float _MaxLumaDelta;
         float _AspectRatio;
         float _RotationDeg;
         float _FlipY;
@@ -124,6 +126,27 @@ Shader "PhotonVR/AmbientKawaseBlur"
                 if (peak > (half)_MaxPeak && peak > 0.0001h)
                 {
                     blended *= ((half)_MaxPeak / peak);
+                }
+                if (_MaxLumaDelta > 0.0)
+                {
+                    const float3 weights = float3(0.2126, 0.7152, 0.0722);
+                    float prevLuma = dot((float3)prev, weights);
+                    float blendedLuma = dot((float3)blended, weights);
+                    if (abs(blendedLuma - prevLuma) > _MaxLumaDelta)
+                    {
+                        float target = clamp(blendedLuma, prevLuma - _MaxLumaDelta, prevLuma + _MaxLumaDelta);
+                        float3 scaled = blendedLuma > 1e-4
+                            ? (float3)blended * (target / max(blendedLuma, 1e-4))
+                            : (float3)prev * (target / max(prevLuma, 1e-4));
+                        // Preserve target luminance when a saturated channel would clip after scaling.
+                        float scaledPeak = max(scaled.r, max(scaled.g, scaled.b));
+                        if (scaledPeak > _MaxPeak)
+                        {
+                            float chroma = saturate((_MaxPeak - target) / max(scaledPeak - target, 1e-4));
+                            scaled = lerp(target.xxx, scaled, chroma);
+                        }
+                        blended = (half3)scaled;
+                    }
                 }
                 return half4(max(blended, 0.0h), 1.0h);
             }

@@ -84,7 +84,10 @@ namespace PhotonVR.Sources
             public string streamUrl;
             public int width;
             public int height;
+            public bool isSpatialVideo;
+            public string[] hashtags;
             public long durationMs;
+            public long createTime;
             public long diggCount;
             public long commentCount;
             public bool userDigged;
@@ -157,23 +160,53 @@ namespace PhotonVR.Sources
 
             public void onResult(string jsonPayload)
             {
-                UnityMainThreadDispatcher.Instance.Enqueue(() =>
-                {
-                    if (_onResult != null) _onResult(jsonPayload ?? "{}");
-                });
+                // Only complete the task here. BridgeCall decodes on the captured Unity context.
+                _onResult(jsonPayload);
             }
         }
 
         private AndroidJavaObject _bridge;
+
+        private Task<T> BridgeCallJsonAsync<T>(Action<JsonCallbackProxy> invoke, Func<string, T> decode,
+            Func<string, string, T> failure, CancellationToken ct, int timeoutMs = BridgeCall.DefaultTimeoutMs,
+            Action onCancel = null)
+        {
+            if (ct.IsCancellationRequested) return Task.FromCanceled<T>(ct);
+            if (!EnsureInitialized()) return Task.FromResult(failure("bridge", "抖音桥接未初始化"));
+            return BridgeCall.RunAsync<T>(complete => invoke(new JsonCallbackProxy(complete)), decode,
+                failure, ct, timeoutMs, onCancel);
+        }
+
+        private static MediaPageResult FeedFailure(string kind, string message)
+        {
+            return new MediaPageResult { Error = PlaybackErrorKind.NetworkError, ErrorMessage = message };
+        }
+
+        private MediaPageResult DecodeFeed(string json, Action<string, AwemeDto> storeMetadata)
+        {
+            var dto = JsonUtility.FromJson<FeedResponseDto>(json);
+            if (dto == null || !dto.ok)
+                return FeedFailure("server", string.IsNullOrEmpty(dto?.error) ? "频道加载失败" : dto.error);
+            var page = new MediaPageResult { HasMore = dto.hasMore, NextCursor = dto.nextCursor ?? "" };
+            if (dto.items == null) return page;
+            foreach (AwemeDto a in dto.items)
+            {
+                if (a == null || string.IsNullOrEmpty(a.id) || string.IsNullOrEmpty(a.streamUrl)) continue;
+                if (storeMetadata != null) storeMetadata(a.id, a);
+                page.Items.Add(ToMedia(a));
+            }
+            return page;
+        }
 #endif
 
-        private readonly Dictionary<string, AwemeDto> _metaById = new Dictionary<string, AwemeDto>();
+        private const int MaxMetadataCacheEntries = 500;
+        private readonly BoundedLruCache<string, AwemeDto> _metaById = new BoundedLruCache<string, AwemeDto>(MaxMetadataCacheEntries);
 
         public void GetToolbarInfo(string id, out long likes, out long comments, out string avatar)
         {
             likes = comments = 0;
             avatar = null;
-            if (string.IsNullOrEmpty(id) || !_metaById.TryGetValue(id, out var item)) return;
+            if (string.IsNullOrEmpty(id) || !_metaById.TryGet(id, out var item)) return;
             likes = item.diggCount;
             comments = item.commentCount;
             avatar = item.authorAvatar;
@@ -301,7 +334,7 @@ namespace PhotonVR.Sources
             _channel = channel;
             foreach (var kv in _pendingCandidateMeta)
             {
-                _metaById[kv.Key] = kv.Value;
+                _metaById.Set(kv.Key, kv.Value);
             }
             _pendingCandidateMeta.Clear();
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
@@ -355,74 +388,24 @@ namespace PhotonVR.Sources
         /// </summary>
         public Task<MediaPageResult> FetchCandidateFirstPageAsync(DouyinChannel candidateChannel, int count, CancellationToken ct)
         {
-            var tcs = new TaskCompletionSource<MediaPageResult>();
+            if (ct.IsCancellationRequested) return Task.FromCanceled<MediaPageResult>(ct);
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            if (!EnsureInitialized())
-            {
-                tcs.SetResult(new MediaPageResult
-                {
-                    Error = PlaybackErrorKind.Unknown,
-                    ErrorMessage = "抖音桥接未初始化"
-                });
-                return tcs.Task;
-            }
             if (candidateChannel == DouyinChannel.Following && !GetCachedLoggedIn())
-            {
-                tcs.SetResult(new MediaPageResult
-                {
-                    Error = PlaybackErrorKind.NetworkError,
-                    ErrorMessage = "登录后可查看关注"
-                });
-                return tcs.Task;
-            }
-
+                return Task.FromResult(FeedFailure("login", "登录后可查看关注"));
             _pendingCandidateMeta.Clear();
-            Action<string> handleCandidateJson = json =>
+            return BridgeCallJsonAsync(cb =>
             {
-                if (ct.IsCancellationRequested)
-                {
-                    tcs.TrySetCanceled();
-                    return;
-                }
-                var dto = JsonUtility.FromJson<FeedResponseDto>(json);
-                var page = new MediaPageResult();
-                if (dto == null || !dto.ok)
-                {
-                    page.Error = PlaybackErrorKind.NetworkError;
-                    page.ErrorMessage = dto != null && !string.IsNullOrEmpty(dto.error) ? dto.error : "频道加载失败";
-                    tcs.TrySetResult(page);
-                    return;
-                }
-                if (dto.items != null)
-                {
-                    foreach (AwemeDto a in dto.items)
-                    {
-                        if (a == null || string.IsNullOrEmpty(a.id) || string.IsNullOrEmpty(a.streamUrl)) continue;
-                        _pendingCandidateMeta[a.id] = a;
-                        page.Items.Add(ToMedia(a));
-                    }
-                }
-                page.HasMore = dto.hasMore;
-                page.NextCursor = dto.nextCursor ?? "";
-                tcs.TrySetResult(page);
-            };
-
-            if (candidateChannel == DouyinChannel.Following)
-            {
-                _bridge.Call("fetchFollowFeedIsolatedAsync", 0L, true, new JsonCallbackProxy(handleCandidateJson));
-            }
-            else
-            {
-                _bridge.Call("fetchFeedIsolatedAsync", count > 0 ? count : 10, true, true, new JsonCallbackProxy(handleCandidateJson));
-            }
+                if (candidateChannel == DouyinChannel.Following)
+                    _bridge.Call("fetchFollowFeedIsolatedAsync", 0L, true, cb);
+                else _bridge.Call("fetchFeedIsolatedAsync", count > 0 ? count : 10, true, true, cb);
+            }, json => DecodeFeed(json, (id, a) => _pendingCandidateMeta[id] = a), FeedFailure, ct);
 #else
-            tcs.SetResult(new MediaPageResult
+            return Task.FromResult(new MediaPageResult
             {
                 Error = PlaybackErrorKind.UnsupportedFormat,
                 ErrorMessage = "当前环境不支持在线频道"
             });
 #endif
-            return tcs.Task;
         }
 
         public bool EnsureInitialized()
@@ -438,6 +421,9 @@ namespace PhotonVR.Sources
                 using (var bridgeClass = new AndroidJavaClass("com.photonvr.douyin.DouyinUnityBridge"))
                 {
                     _bridge = bridgeClass.CallStatic<AndroidJavaObject>("init", activity);
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN && DEVELOPMENT_BUILD
+                    if (_bridge != null) _bridge.Call("setSearchSchemaProbeEnabled", true);
+#endif
                 }
                 return _bridge != null;
             }
@@ -492,63 +478,47 @@ namespace PhotonVR.Sources
         public DouyinAccountSummary GetAccountSummary()
         {
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            if (EnsureInitialized())
+            try
             {
-                string json = _bridge.Call<string>("getAccountSummaryJson");
+                string json = EnsureInitialized() ? _bridge.Call<string>("getAccountSummaryJson") : null;
                 if (!string.IsNullOrEmpty(json))
                 {
                     var parsed = JsonUtility.FromJson<DouyinAccountSummary>(json);
                     if (parsed != null) return parsed;
                 }
             }
+            catch (Exception ex) { Debug.LogWarning("[Douyin] Account summary failed: " + ex.GetType().Name); }
 #endif
             return new DouyinAccountSummary { loggedIn = false, nickname = "" };
         }
 
-        public Task<DouyinSmsResponse> SendSmsLoginCodeAsync(string mobileDigits)
+        public Task<DouyinSmsResponse> SendSmsLoginCodeAsync(string mobileDigits, CancellationToken ct = default)
         {
-            var tcs = new TaskCompletionSource<DouyinSmsResponse>();
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            if (!EnsureInitialized())
-            {
-                tcs.SetResult(new DouyinSmsResponse { ok = false, message = "登录桥接未初始化" });
-                return tcs.Task;
-            }
-            _bridge.Call("sendSmsLoginCodeAsync", mobileDigits ?? "", new JsonCallbackProxy(json =>
-            {
-                var resp = JsonUtility.FromJson<DouyinSmsResponse>(json);
-                tcs.TrySetResult(resp ?? new DouyinSmsResponse { ok = false, message = "短信服务无响应" });
-            }));
+            return BridgeCallJsonAsync(cb => _bridge.Call("sendSmsLoginCodeAsync", mobileDigits ?? "", cb),
+                json => JsonUtility.FromJson<DouyinSmsResponse>(json) ?? new DouyinSmsResponse { message = "短信服务无响应" },
+                (kind, msg) => new DouyinSmsResponse { message = msg, error = msg }, ct, BridgeCall.LoginTimeoutMs);
 #else
-            tcs.SetResult(new DouyinSmsResponse { ok = false, message = "仅在 Quest/PICO 真机构建中可用" });
+            return Task.FromResult(new DouyinSmsResponse { message = "仅在 Quest/PICO 真机构建中可用" });
 #endif
-            return tcs.Task;
         }
 
-        public Task<DouyinSmsResponse> SubmitSmsLoginAsync(string mobileDigits, string codeDigits)
+        public Task<DouyinSmsResponse> SubmitSmsLoginAsync(string mobileDigits, string codeDigits, CancellationToken ct = default)
         {
-            var tcs = new TaskCompletionSource<DouyinSmsResponse>();
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            if (!EnsureInitialized())
-            {
-                tcs.SetResult(new DouyinSmsResponse { ok = false, message = "登录桥接未初始化" });
-                return tcs.Task;
-            }
-            _bridge.Call("submitSmsLoginAsync", mobileDigits ?? "", codeDigits ?? "", new JsonCallbackProxy(json =>
-            {
-                var resp = JsonUtility.FromJson<DouyinSmsResponse>(json);
-                tcs.TrySetResult(resp ?? new DouyinSmsResponse { ok = false, message = "登录服务无响应" });
-            }));
+            return BridgeCallJsonAsync(cb => _bridge.Call("submitSmsLoginAsync", mobileDigits ?? "", codeDigits ?? "", cb),
+                json => JsonUtility.FromJson<DouyinSmsResponse>(json) ?? new DouyinSmsResponse { message = "登录服务无响应" },
+                (kind, msg) => new DouyinSmsResponse { message = msg, error = msg }, ct, BridgeCall.LoginTimeoutMs);
 #else
-            tcs.SetResult(new DouyinSmsResponse { ok = false, message = "仅在 Quest/PICO 真机构建中可用" });
+            return Task.FromResult(new DouyinSmsResponse { message = "仅在 Quest/PICO 真机构建中可用" });
 #endif
-            return tcs.Task;
         }
 
         public bool IsLoggedIn()
         {
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            return EnsureInitialized() && _bridge.Call<bool>("isLoggedIn");
+            try { return EnsureInitialized() && _bridge.Call<bool>("isLoggedIn"); }
+            catch (Exception) { return false; }
 #elif UNITY_EDITOR
             return PreviewRequest!=null;
 #else
@@ -579,112 +549,52 @@ namespace PhotonVR.Sources
 #endif
         }
 
-        public Task<DouyinQrResponse> RequestQrCodeAsync()
+        public Task<DouyinQrResponse> RequestQrCodeAsync(CancellationToken ct = default)
         {
-            var tcs = new TaskCompletionSource<DouyinQrResponse>();
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            if (!EnsureInitialized())
-            {
-                tcs.SetResult(new DouyinQrResponse { ok = false, error = "Android 抖音桥接未初始化" });
-                return tcs.Task;
-            }
-            _bridge.Call("requestQrCodeAsync", new JsonCallbackProxy(json =>
-            {
-                var resp = JsonUtility.FromJson<DouyinQrResponse>(json);
-                tcs.TrySetResult(resp ?? new DouyinQrResponse { ok = false, error = "二维码响应为空" });
-            }));
+            return BridgeCallJsonAsync(cb => _bridge.Call("requestQrCodeAsync", cb),
+                json => JsonUtility.FromJson<DouyinQrResponse>(json) ?? new DouyinQrResponse { error = "二维码响应为空" },
+                (kind, msg) => new DouyinQrResponse { error = msg }, ct, BridgeCall.LoginTimeoutMs);
 #else
-            tcs.SetResult(new DouyinQrResponse { ok = false, error = "仅在 Quest/PICO 个人自用 Android 构建中可用" });
+            return Task.FromResult(new DouyinQrResponse { error = "仅在 Quest/PICO 个人自用 Android 构建中可用" });
 #endif
-            return tcs.Task;
         }
 
-        public Task<DouyinQrStatusResponse> PollQrStatusAsync(string token)
+        public Task<DouyinQrStatusResponse> PollQrStatusAsync(string token, CancellationToken ct = default)
         {
-            var tcs = new TaskCompletionSource<DouyinQrStatusResponse>();
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            if (!EnsureInitialized())
-            {
-                tcs.SetResult(new DouyinQrStatusResponse { ok = false, error = "桥接未初始化" });
-                return tcs.Task;
-            }
-            _bridge.Call("pollQrStatusAsync", token ?? "", "", "", new JsonCallbackProxy(json =>
-            {
-                var resp = JsonUtility.FromJson<DouyinQrStatusResponse>(json);
-                tcs.TrySetResult(resp ?? new DouyinQrStatusResponse { ok = false });
-            }));
+            return BridgeCallJsonAsync(cb => _bridge.Call("pollQrStatusAsync", token ?? "", "", "", cb),
+                json => JsonUtility.FromJson<DouyinQrStatusResponse>(json) ?? new DouyinQrStatusResponse { error = "二维码状态为空" },
+                (kind, msg) => new DouyinQrStatusResponse { error = msg }, ct, BridgeCall.LoginTimeoutMs);
 #else
-            tcs.SetResult(new DouyinQrStatusResponse { ok = false, status = "unsupported" });
+            return Task.FromResult(new DouyinQrStatusResponse { status = "unsupported" });
 #endif
-            return tcs.Task;
         }
 
         public Task<MediaPageResult> LoadPageAsync(string cursor, int count, CancellationToken cancellationToken)
         {
             if (IsCollection) return LoadCollectionPage(_section, _value, cursor, cancellationToken);
-            var tcs = new TaskCompletionSource<MediaPageResult>();
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            if (!EnsureInitialized())
+            return BridgeCallJsonAsync(cb =>
             {
-                tcs.SetResult(new MediaPageResult
+                if (_channel == DouyinChannel.Following)
                 {
-                    Error = PlaybackErrorKind.Unknown,
-                    ErrorMessage = "抖音桥接初始化失败，请切换本地源。"
-                });
-                return tcs.Task;
-            }
-
-            Action<string> handleFeedJson = json =>
-            {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    tcs.TrySetCanceled();
-                    return;
+                    long.TryParse(cursor, out long cVal);
+                    _bridge.Call("fetchFollowFeedAsync", cVal, cb);
                 }
-                var dto = JsonUtility.FromJson<FeedResponseDto>(json);
-                var page = new MediaPageResult();
-                if (dto == null || !dto.ok)
+                else
                 {
-                    page.Error = PlaybackErrorKind.NetworkError;
-                    page.ErrorMessage = dto != null && !string.IsNullOrEmpty(dto.error) ? dto.error : "抖音推荐流拉取失败";
-                    tcs.TrySetResult(page);
-                    return;
+                    _bridge.Call("fetchFeedAsync", count > 0 ? count : 10, _firstPage, cb);
+                    _firstPage = false;
                 }
-
-                if (dto.items != null)
-                {
-                    foreach (AwemeDto a in dto.items)
-                    {
-                        if (a == null || string.IsNullOrEmpty(a.id) || string.IsNullOrEmpty(a.streamUrl)) continue;
-                        _metaById[a.id] = a;
-                        page.Items.Add(ToMedia(a));
-                    }
-                }
-                page.HasMore = dto.hasMore;
-                page.NextCursor = dto.nextCursor ?? "";
-                tcs.TrySetResult(page);
-            };
-
-            if (_channel == DouyinChannel.Following)
-            {
-                long cVal = 0;
-                long.TryParse(cursor, out cVal);
-                _bridge.Call("fetchFollowFeedAsync", cVal, new JsonCallbackProxy(handleFeedJson));
-            }
-            else
-            {
-                bool first = _firstPage;
-                _firstPage = false;
-                _bridge.Call("fetchFeedAsync", count > 0 ? count : 10, first, new JsonCallbackProxy(handleFeedJson));
-            }
+            }, json => DecodeFeed(json, (id, a) => _metaById.Set(id, a)), FeedFailure, cancellationToken);
 #else
-            tcs.SetResult(new MediaPageResult
+            return Task.FromResult(new MediaPageResult
             {
                 Error = PlaybackErrorKind.UnsupportedFormat,
                 ErrorMessage = "PC Editor 不直接运行 Android 抖音协议层，请在 Quest 3 / PICO 真机测试或切至本地样片。"
             });
 #endif
-            return tcs.Task;
         }
 
         public async Task<List<CommentEntry>> LoadCommentsAsync(string mediaId, string cursor, int count, CancellationToken ct)
@@ -695,42 +605,31 @@ namespace PhotonVR.Sources
 
         public Task<CommentPageResult> LoadCommentsPageAsync(string mediaId, string cursor, int count, CancellationToken ct)
         {
-            var tcs = new TaskCompletionSource<CommentPageResult>();
+            if (ct.IsCancellationRequested) return Task.FromCanceled<CommentPageResult>(ct);
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            if (!EnsureInitialized() || string.IsNullOrEmpty(mediaId))
-            {
-                tcs.SetResult(new CommentPageResult { Ok = false, ErrorMessage = "评论服务暂不可用" });
-                return tcs.Task;
-            }
+            if (string.IsNullOrEmpty(mediaId))
+                return Task.FromResult(new CommentPageResult { Ok = false, ErrorMessage = "评论服务暂不可用" });
             AwemeDto meta;
-            _metaById.TryGetValue(mediaId, out meta);
+            _metaById.TryGet(mediaId, out meta);
             long curVal = 0;
             long.TryParse(cursor, out curVal);
-            _bridge.Call(
+            return BridgeCallJsonAsync(cb => _bridge.Call(
                 "fetchCommentsAsync",
                 mediaId,
                 meta != null ? (meta.authorUid ?? "") : "",
                 meta != null ? (meta.authorSecUid ?? "") : "",
                 curVal,
                 count > 0 ? count : 20,
-                new JsonCallbackProxy(json =>
+                cb), json =>
                 {
-                    if (ct.IsCancellationRequested) { tcs.TrySetCanceled(); return; }
-                    CommentResponseDto dto;
-                    try { dto = JsonUtility.FromJson<CommentResponseDto>(json); }
-                    catch (ArgumentException)
-                    {
-                        tcs.TrySetResult(new CommentPageResult { Ok = false, ErrorMessage = "评论响应格式异常" });
-                        return;
-                    }
+                    var dto = JsonUtility.FromJson<CommentResponseDto>(json);
                     if (dto == null || !dto.ok)
                     {
-                        tcs.TrySetResult(new CommentPageResult
+                        return new CommentPageResult
                         {
                             Ok = false,
                             ErrorMessage = dto != null && !string.IsNullOrEmpty(dto.error) ? dto.error : "评论加载失败，请重试"
-                        });
-                        return;
+                        };
                     }
                     var page = new CommentPageResult
                     {
@@ -753,77 +652,62 @@ namespace PhotonVR.Sources
                             });
                         }
                     }
-                    tcs.TrySetResult(page);
-                }));
+                    return page;
+                }, (kind, msg) => new CommentPageResult { Ok = false, ErrorMessage = msg }, ct);
 #else
-            tcs.SetResult(new CommentPageResult { Ok = true, Items = new List<CommentEntry>(), Total = 0, HasMore = false });
+            return Task.FromResult(new CommentPageResult { Ok = true, Items = new List<CommentEntry>(), Total = 0, HasMore = false });
 #endif
-            return tcs.Task;
         }
 
         public Task<List<DanmakuItem>> LoadDanmakuAsync(string mediaId, double startSec, double endSec, CancellationToken ct)
         {
             if (ct.IsCancellationRequested) return Task.FromCanceled<List<DanmakuItem>>(ct);
-            var tcs = new TaskCompletionSource<List<DanmakuItem>>();
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            if (!EnsureInitialized() || string.IsNullOrEmpty(mediaId))
-            {
-                tcs.SetResult(null);
-                return tcs.Task;
-            }
+            if (string.IsNullOrEmpty(mediaId)) return Task.FromResult<List<DanmakuItem>>(null);
             AwemeDto meta;
-            _metaById.TryGetValue(mediaId, out meta);
+            _metaById.TryGet(mediaId, out meta);
             long durMs = meta != null && meta.durationMs > 0 ? meta.durationMs : 60000L;
-            _bridge.Call(
+            return BridgeCallJsonAsync<List<DanmakuItem>>(cb => _bridge.Call(
                 "fetchDanmakuAsync",
                 mediaId,
                 durMs,
                 (long)(startSec * 1000.0),
                 (long)(endSec * 1000.0),
-                new JsonCallbackProxy(json =>
+                cb), json =>
                 {
-                    if (ct.IsCancellationRequested) { tcs.TrySetCanceled(); return; }
-                    DanmakuResponseDto dto;
-                    try { dto = JsonUtility.FromJson<DanmakuResponseDto>(json); }
-                    catch (ArgumentException) { tcs.TrySetResult(null); return; }
-                    if (dto == null || !dto.ok || dto.items == null) { tcs.TrySetResult(null); return; }
+                    var dto = JsonUtility.FromJson<DanmakuResponseDto>(json);
+                    if (dto == null || !dto.ok || dto.items == null) return null;
                     var list = new List<DanmakuItem>(dto.items.Length);
                     foreach (DanmakuDto d in dto.items)
                     {
                         if (d == null) continue;
                         list.Add(new DanmakuItem { Id = d.id, TimeSeconds = d.offsetMs / 1000.0, Text = d.text });
                     }
-                    tcs.TrySetResult(list);
-                }));
+                    return list;
+                }, (kind, msg) => null, ct);
 #else
-            tcs.SetResult(new List<DanmakuItem>());
+            return Task.FromResult(new List<DanmakuItem>());
 #endif
-            return tcs.Task;
         }
 
         public Task<bool> SetLikedAsync(string mediaId, bool liked, CancellationToken ct)
         {
-            var tcs = new TaskCompletionSource<bool>();
+            if (ct.IsCancellationRequested) return Task.FromCanceled<bool>(ct);
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            if (!EnsureInitialized() || string.IsNullOrEmpty(mediaId))
-            {
-                tcs.SetResult(false);
-                return tcs.Task;
-            }
-            _bridge.Call("setLikeAsync", mediaId, liked, new JsonCallbackProxy(json =>
+            if (string.IsNullOrEmpty(mediaId)) return Task.FromResult(false);
+            return BridgeCallJsonAsync(cb => _bridge.Call("setLikeAsync", mediaId, liked, cb), json =>
             {
                 var dto = JsonUtility.FromJson<ActionResponseDto>(json);
-                if (dto != null && dto.ok && _metaById.TryGetValue(mediaId, out var row) && row.userDigged != liked)
+                if (dto != null && dto.ok && _metaById.TryGet(mediaId, out var row) && row.userDigged != liked)
                 {
                     row.diggCount = Math.Max(0L, row.diggCount + (liked ? 1 : -1));
                     row.userDigged = liked;
                 }
-                tcs.TrySetResult(dto != null && dto.ok);
-            }));
+                return dto != null && dto.ok;
+            }, (kind, msg) => false, ct);
 #else
-            tcs.SetResult(false);
+            return Task.FromResult(false);
 #endif
-            return tcs.Task;
         }
 
         public void PrefetchVideo(string awemeId)
@@ -890,38 +774,17 @@ namespace PhotonVR.Sources
 
         public Task<string> ResolveCachedFileAsync(string awemeId, CancellationToken ct)
         {
-            var tcs = new TaskCompletionSource<string>();
+            if (ct.IsCancellationRequested) return Task.FromCanceled<string>(ct);
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            if (!EnsureInitialized() || string.IsNullOrEmpty(awemeId))
+            if (string.IsNullOrEmpty(awemeId)) return Task.FromResult("");
+            return BridgeCallJsonAsync(cb => _bridge.Call("resolveVideoFileAsync", awemeId, cb), json =>
             {
-                tcs.SetResult("");
-                return tcs.Task;
-            }
-            if (ct.IsCancellationRequested)
-            {
-                tcs.TrySetCanceled();
-                return tcs.Task;
-            }
-            CancellationTokenRegistration reg = ct.Register(() =>
-            {
-                CancelForegroundDownload(awemeId);
-                tcs.TrySetCanceled();
-            });
-            _bridge.Call("resolveVideoFileAsync", awemeId, new JsonCallbackProxy(json =>
-            {
-                try { reg.Dispose(); } catch { }
-                if (ct.IsCancellationRequested)
-                {
-                    tcs.TrySetCanceled();
-                    return;
-                }
                 var dto = JsonUtility.FromJson<ResolveCacheResponseDto>(json);
-                tcs.TrySetResult(dto != null && dto.ok ? (dto.localPath ?? "") : "");
-            }));
+                return dto != null && dto.ok ? (dto.localPath ?? "") : "";
+            }, (kind, msg) => "", ct, BridgeCall.DownloadTimeoutMs, () => CancelForegroundDownload(awemeId));
 #else
-            tcs.SetResult("");
+            return Task.FromResult("");
 #endif
-            return tcs.Task;
         }
 
         public void ReportWatch(string mediaId, double progressSeconds)

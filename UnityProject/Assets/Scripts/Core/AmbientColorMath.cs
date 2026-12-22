@@ -29,6 +29,10 @@ namespace PhotonVR.Core
     /// </summary>
     public sealed class AmbientColorSmoother
     {
+        public const float VirtualNearSpeed = 4f;
+        public const float VirtualFarSpeed = 2f;
+        public const float VirtualMaxLumaRate = .6f;
+
         public float SmoothSpeed { get; set; }
         public float MaxChannelPeak { get; set; }
 
@@ -54,6 +58,35 @@ namespace PhotonVR.Core
             if (alpha < 0.0) return 0f;
             if (alpha > 1.0) return 1f;
             return (float)alpha;
+        }
+
+        // Reference for AmbientKawaseBlur.FragTemporal, before render-target quantization.
+        public static RgbColor StepTemporalRgb(RgbColor previous, RgbColor sample, float speed,
+            float deltaTime, float maxLumaRate, float maxPeak)
+        {
+            RgbColor blended = Lerp(previous, sample, ComputeAlpha(speed, deltaTime));
+            float peak = Math.Max(blended.R, Math.Max(blended.G, blended.B));
+            if (peak > maxPeak && peak > .0001f) blended = Scale(blended, maxPeak / peak);
+            float limit = maxLumaRate * deltaTime;
+            if (limit <= 0f) return blended;
+
+            float before = previous.Luminance();
+            float after = blended.Luminance();
+            if (Math.Abs(after - before) <= limit) return blended;
+            float target = before + (after > before ? limit : -limit);
+            if (after <= .0001f) return Scale(previous, target / Math.Max(before, .0001f));
+
+            RgbColor scaled = Scale(blended, target / after);
+            // If hue-preserving scaling would clip a channel, reduce only the excess chroma.
+            peak = Math.Max(scaled.R, Math.Max(scaled.G, scaled.B));
+            if (peak <= maxPeak) return scaled;
+            float chroma = Math.Max(0f, (maxPeak - target) / Math.Max(peak - target, .0001f));
+            return Lerp(new RgbColor(target, target, target), scaled, chroma);
+        }
+
+        private static RgbColor Scale(RgbColor color, float gain)
+        {
+            return new RgbColor(color.R * gain, color.G * gain, color.B * gain);
         }
 
         public RgbColor ClampColor(RgbColor c)

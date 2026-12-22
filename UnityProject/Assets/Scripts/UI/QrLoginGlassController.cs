@@ -51,7 +51,7 @@ namespace PhotonVR.UI
                 {
                     return new SmsLoginResult { Ok = false, SafeMessage = "当前构建未启用登录桥接" };
                 }
-                DouyinSmsResponse resp = await _source.SendSmsLoginCodeAsync(mobileDigits);
+                DouyinSmsResponse resp = await _source.SendSmsLoginCodeAsync(mobileDigits, ct);
                 if (ct.IsCancellationRequested || resp == null)
                 {
                     return new SmsLoginResult { Ok = false, SafeMessage = "发送已取消或无响应" };
@@ -73,7 +73,7 @@ namespace PhotonVR.UI
                 {
                     return new SmsLoginResult { Ok = false, SafeMessage = "当前构建未启用登录桥接" };
                 }
-                DouyinSmsResponse resp = await _source.SubmitSmsLoginAsync(mobileDigits, codeDigits);
+                DouyinSmsResponse resp = await _source.SubmitSmsLoginAsync(mobileDigits, codeDigits, ct);
                 if (ct.IsCancellationRequested || resp == null)
                 {
                     return new SmsLoginResult { Ok = false, SafeMessage = "登录已取消或无响应" };
@@ -112,7 +112,7 @@ namespace PhotonVR.UI
             public async Task<LoginQrInitResult> RequestOptionalQrAsync(CancellationToken ct)
             {
                 if (_source == null) return new LoginQrInitResult { Ok = false, Error = "未启用桥接" };
-                DouyinQrResponse r = await _source.RequestQrCodeAsync();
+                DouyinQrResponse r = await _source.RequestQrCodeAsync(ct);
                 if (ct.IsCancellationRequested || r == null) return new LoginQrInitResult { Ok = false, Error = "已取消" };
                 return new LoginQrInitResult { Ok = r.ok, Token = r.token ?? "", QrBase64 = r.qrcodeBase64 ?? "", ExpireTime = r.expireTime, Error = r.error ?? "" };
             }
@@ -120,7 +120,7 @@ namespace PhotonVR.UI
             public async Task<LoginQrPollResult> PollOptionalQrAsync(string token, CancellationToken ct)
             {
                 if (_source == null) return new LoginQrPollResult { Ok = false, Error = "未启用桥接" };
-                DouyinQrStatusResponse st = await _source.PollQrStatusAsync(token);
+                DouyinQrStatusResponse st = await _source.PollQrStatusAsync(token, ct);
                 if (ct.IsCancellationRequested || st == null) return new LoginQrPollResult { Ok = false, Error = "已取消" };
                 return new LoginQrPollResult { Ok = st.ok, Status = st.status ?? "", LoggedIn = st.loggedIn, Nickname = st.nickname ?? "", Error = st.error ?? "" };
             }
@@ -129,8 +129,8 @@ namespace PhotonVR.UI
         private const float ModalDistanceMeters = 1.30f;
         private const float ModalPitchDownDegrees = 2.0f;
         private const float ModalWidthMeters = 0.68f;
-        private const float ModalHeightMeters = 0.78f;
-        private const int ModalTextRenderQueue = 3162;
+        private const float ModalHeightMeters = 0.86f;
+        private const int ModalTextRenderQueue = UiLayer.ModalText;
 
         [Header("Independent Modal References")]
         [SerializeField] private GameObject modalRoot;
@@ -161,7 +161,11 @@ namespace PhotonVR.UI
         private Action _onClosed;
         private Action _onLoggedOut;
         private bool _pendingOpenAfterTracking;
-        private bool _closingForSuccess;
+        private Coroutine _successFeedback;
+        private string _successfulNickname;
+        private readonly CloseConfirmation _closeConfirmation = new CloseConfirmation();
+        private bool _showingCloseHint;
+        private int _lastCloseRequestFrame = -1;
         private bool _openedFromDarkTheater;
         private bool _tempPassthroughPeekActive;
         private Material _modalTextMat;
@@ -222,37 +226,37 @@ namespace PhotonVR.UI
 
         private void Awake()
         {
-            ApplyModalTextStyle(titleLabel, new Color(0.953f, 0.965f, 0.980f, 1f));
-            ApplyModalTextStyle(subtitleLabel, new Color(0.69f, 0.74f, 0.80f, 0.96f));
-            ApplyModalTextStyle(inputDisplayLabel, new Color(0.96f, 0.98f, 1.0f, 1f));
-            ApplyModalTextStyle(statusDotLabel, new Color(0.32f, 0.86f, 0.74f, 1f));
-            ApplyModalTextStyle(statusLabel, new Color(0.92f, 0.95f, 0.98f, 0.98f));
-            ApplyModalTextStyle(companionInfoLabel, new Color(0.76f, 0.81f, 0.87f, 0.95f));
-            ApplyModalTextStyle(footerLabel, new Color(0.68f, 0.73f, 0.80f, 0.85f));
+            ApplyModalTextStyle(titleLabel, UiColor.TextPrimary);
+            ApplyModalTextStyle(subtitleLabel, UiColor.TextSecondary);
+            ApplyModalTextStyle(inputDisplayLabel, UiColor.TextPrimary);
+            ApplyModalTextStyle(statusDotLabel, UiColor.Success);
+            ApplyModalTextStyle(statusLabel, UiColor.TextPrimary);
+            ApplyModalTextStyle(companionInfoLabel, UiColor.TextSecondary);
+            ApplyModalTextStyle(footerLabel, UiColor.TextSecondary);
 
             if (btnClose != null)
             {
-                ApplyButtonTextMaterial(btnClose, new Color(0.94f, 0.96f, 0.98f, 1f));
-                btnClose.Clicked += HandleCloseRequested;
+                ApplyButtonTextMaterial(btnClose, UiColor.TextPrimary);
+                btnClose.Clicked += RequestClose;
             }
             if (btnPeekPassthrough != null)
             {
-                ApplyButtonTextMaterial(btnPeekPassthrough, new Color(0.92f, 0.95f, 0.98f, 1f));
+                ApplyButtonTextMaterial(btnPeekPassthrough, UiColor.TextPrimary);
                 btnPeekPassthrough.Clicked += HandleTogglePassthroughPeek;
             }
             if (btnPrimaryAction != null)
             {
-                ApplyButtonTextMaterial(btnPrimaryAction, new Color(0.08f, 0.11f, 0.15f, 1f));
+                ApplyButtonTextMaterial(btnPrimaryAction, UiColor.TextOnPrimary);
                 btnPrimaryAction.Clicked += HandlePrimaryActionClicked;
             }
             if (btnSecondaryLeft != null)
             {
-                ApplyButtonTextMaterial(btnSecondaryLeft, new Color(0.94f, 0.96f, 0.98f, 1f));
+                ApplyButtonTextMaterial(btnSecondaryLeft, UiColor.TextPrimary);
                 btnSecondaryLeft.Clicked += HandleSecondaryLeftClicked;
             }
             if (btnSecondaryRight != null)
             {
-                ApplyButtonTextMaterial(btnSecondaryRight, new Color(0.94f, 0.96f, 0.98f, 1f));
+                ApplyButtonTextMaterial(btnSecondaryRight, UiColor.TextPrimary);
                 btnSecondaryRight.Clicked += HandleSecondaryRightClicked;
             }
 
@@ -262,7 +266,7 @@ namespace PhotonVR.UI
                 {
                     SpatialGlassButton keyBtn = keypadButtons[i];
                     if (keyBtn == null) continue;
-                    ApplyButtonTextMaterial(keyBtn, new Color(0.95f, 0.97f, 0.99f, 1f));
+                    ApplyButtonTextMaterial(keyBtn, UiColor.TextPrimary);
                     int slotIndex = i;
                     keyBtn.Clicked += () => HandleKeypadSlotPressed(slotIndex);
                 }
@@ -273,11 +277,14 @@ namespace PhotonVR.UI
 
         public void Open(DouyinMediaSource source, Action<string> onLoginSuccess, Action onClosed, Action onLoggedOut = null)
         {
+            _closeConfirmation.Reset();
+            _showingCloseHint = false;
+            _lastCloseRequestFrame = -1;
             _activeSource = source;
             _onLoginSuccess = onLoginSuccess;
             _onClosed = onClosed;
             _onLoggedOut = onLoggedOut;
-            _closingForSuccess = false;
+            _successfulNickname = null;
             _tempPassthroughPeekActive = false;
             _openedFromDarkTheater = _environmentController != null && _environmentController.CurrentMode == EnvironmentMode.DarkTheater;
 
@@ -299,8 +306,35 @@ namespace PhotonVR.UI
             ShowCenteredAndStartFlow();
         }
 
+        private bool HasUnfinishedLogin => _phoneFlow?.Snapshot?.RequiresCloseConfirmation(
+            _companionFlow?.Snapshot?.State ?? LoginFlowState.Closed) == true;
+
+        public void RequestClose()
+        {
+            if (!IsOpen || _lastCloseRequestFrame == Time.frameCount) return;
+            _lastCloseRequestFrame = Time.frameCount;
+            if (_closeConfirmation.Request(HasUnfinishedLogin, Time.realtimeSinceStartupAsDouble)) Close();
+            else RefreshLoginStatus();
+        }
+
+        private void RefreshLoginStatus()
+        {
+            if (!HasUnfinishedLogin) _closeConfirmation.Reset();
+            _showingCloseHint = _closeConfirmation.IsPending(Time.realtimeSinceStartupAsDouble);
+            if (statusLabel == null) return;
+            statusLabel.text = _showingCloseHint ? "3 秒内再次按 B 或 × 放弃当前登录" :
+                _companionFlow?.Snapshot?.StatusText ?? _phoneFlow?.Snapshot?.StatusText ?? "";
+        }
+
+        // Programmatic closes (including exclusive panel changes) bypass the user confirmation.
         public void Close()
         {
+            _closeConfirmation.Reset();
+            // An exclusive switch during the success message must complete this login exactly once.
+            if (_successFeedback != null) StopCoroutine(_successFeedback);
+            _successFeedback = null;
+            string nickname = _successfulNickname;
+            _successfulNickname = null;
             _pendingOpenAfterTracking = false;
             bool wasVisible = modalRoot != null && modalRoot.activeSelf;
 
@@ -310,15 +344,15 @@ namespace PhotonVR.UI
             if (modalRoot != null) modalRoot.SetActive(false);
             RestoreHiddenScreenContent();
 
-            if (wasVisible && !_closingForSuccess)
-            {
-                Debug.Log("[PhotonLoginModal] Closed reason=cancel");
-            }
-            Action cb = _onClosed;
+            Action<string> success = _onLoginSuccess;
+            Action canceled = _onClosed;
+            _onLoginSuccess = null;
             _onClosed = null;
-            if (cb != null && !_closingForSuccess)
+            if (nickname != null) success?.Invoke(nickname);
+            else
             {
-                cb();
+                if (wasVisible) Debug.Log("[PhotonLoginModal] Closed reason=cancel");
+                canceled?.Invoke();
             }
         }
 
@@ -367,6 +401,8 @@ namespace PhotonVR.UI
             if (_phoneFlow != null) _phoneFlow.Tick();
             if (_companionFlow != null && _companionFlow.IsOpen) _companionFlow.Tick();
 
+            if (_showingCloseHint && !_closeConfirmation.IsPending(Time.realtimeSinceStartupAsDouble))
+                RefreshLoginStatus();
             PollKeyboardDigitsForTesting();
         }
 
@@ -432,7 +468,11 @@ namespace PhotonVR.UI
             PhoneLoginStep step = _phoneFlow.Snapshot.Step;
             if (step == PhoneLoginStep.CompanionMode)
             {
-                if (_companionFlow != null) _companionFlow.Retry();
+                if (_companionFlow != null)
+                {
+                    if (_activeSource != null) _activeSource.StartLoginCompanion();
+                    _companionFlow.Retry();
+                }
                 return;
             }
             _phoneFlow.TriggerPrimaryAction();
@@ -448,14 +488,15 @@ namespace PhotonVR.UI
                     StartCompanionMode();
                     break;
                 case PhoneLoginStep.CodeEntry:
-                    _phoneFlow.BackToPhoneEntry();
+                    if (_phoneFlow.Snapshot.RiskBlockedHint) StartCompanionMode();
+                    else _phoneFlow.BackToPhoneEntry();
                     break;
                 case PhoneLoginStep.CompanionMode:
                     StopCompanionFlowOnly();
                     _phoneFlow.ExitCompanionModeToPhone();
                     break;
                 case PhoneLoginStep.AccountSummary:
-                    Close();
+                    RequestClose();
                     break;
             }
         }
@@ -470,13 +511,8 @@ namespace PhotonVR.UI
             }
             else
             {
-                Close();
+                RequestClose();
             }
-        }
-
-        private void HandleCloseRequested()
-        {
-            Close();
         }
 
         private void HandleTogglePassthroughPeek()
@@ -512,8 +548,8 @@ namespace PhotonVR.UI
         private void StartCompanionMode()
         {
             if (_phoneFlow == null) return;
-            _phoneFlow.EnterCompanionMode();
             StopCompanionFlowOnly();
+            _phoneFlow.EnterCompanionMode();
 
             _companionFlow = new LoginFlowController(new DouyinCompanionServiceAdapter(_activeSource), () => Time.realtimeSinceStartupAsDouble);
             _companionFlow.StateChanged += OnCompanionStateChanged;
@@ -562,8 +598,12 @@ namespace PhotonVR.UI
 
             if (titleLabel != null) titleLabel.text = snap.TitleText;
             if (subtitleLabel != null) subtitleLabel.text = snap.SubtitleText;
-            if (inputDisplayLabel != null) inputDisplayLabel.text = snap.FormattedInputDisplay;
-            if (statusLabel != null) statusLabel.text = snap.StatusText;
+            if (inputDisplayLabel != null)
+            {
+                inputDisplayLabel.fontSize = UiType.WorldSize(UiType.Subtitle);
+                inputDisplayLabel.text = snap.FormattedInputDisplay;
+            }
+            RefreshLoginStatus();
 
             bool showKeypad = snap.Step == PhoneLoginStep.PhoneEntry || snap.Step == PhoneLoginStep.CodeEntry;
             if (keypadContainer != null) keypadContainer.SetActive(showKeypad);
@@ -587,10 +627,9 @@ namespace PhotonVR.UI
 
             if (statusDotLabel != null)
             {
-                if (snap.IsError) statusDotLabel.color = new Color(1.0f, 0.506f, 0.439f, 1f);
-                else if (snap.Step == PhoneLoginStep.LoggedIn || snap.Step == PhoneLoginStep.AccountSummary) statusDotLabel.color = new Color(0.28f, 0.88f, 0.48f, 1f);
-                else if (snap.Step == PhoneLoginStep.SendingCode || snap.Step == PhoneLoginStep.Submitting) statusDotLabel.color = new Color(0.98f, 0.76f, 0.30f, 1f);
-                else statusDotLabel.color = new Color(0.32f, 0.86f, 0.74f, 1f);
+                if (snap.IsError) statusDotLabel.color = UiColor.Danger;
+                else if (snap.Step == PhoneLoginStep.SendingCode || snap.Step == PhoneLoginStep.Submitting) statusDotLabel.color = UiColor.Warning;
+                else statusDotLabel.color = UiColor.Success;
             }
 
             if (btnPrimaryAction != null)
@@ -603,7 +642,7 @@ namespace PhotonVR.UI
             {
                 btnSecondaryLeft.gameObject.SetActive(snap.Step != PhoneLoginStep.SendingCode && snap.Step != PhoneLoginStep.Submitting && snap.Step != PhoneLoginStep.LoggedIn);
                 if (snap.Step == PhoneLoginStep.PhoneEntry) btnSecondaryLeft.SetLabel("其他方式");
-                else if (snap.Step == PhoneLoginStep.CodeEntry) btnSecondaryLeft.SetLabel("更换手机号");
+                else if (snap.Step == PhoneLoginStep.CodeEntry) btnSecondaryLeft.SetLabel(snap.RiskBlockedHint ? "其他方式" : "更换手机号");
                 else if (snap.Step == PhoneLoginStep.AccountSummary) btnSecondaryLeft.SetLabel("关闭");
             }
 
@@ -612,9 +651,7 @@ namespace PhotonVR.UI
                 btnSecondaryRight.gameObject.SetActive(snap.Step != PhoneLoginStep.AccountSummary && snap.Step != PhoneLoginStep.LoggedIn);
                 if (snap.Step == PhoneLoginStep.CodeEntry)
                 {
-                    btnSecondaryRight.SetLabel(snap.ResendCooldownSeconds > 0
-                        ? "重新发送 (" + snap.ResendCooldownSeconds + "s)"
-                        : "重新发送");
+                    btnSecondaryRight.SetLabel(UiStrings.Resend(snap.ResendCooldownSeconds));
                 }
                 else
                 {
@@ -628,16 +665,19 @@ namespace PhotonVR.UI
             if (snap == null || snap.State == LoginFlowState.Closed) return;
 
             if (titleLabel != null) titleLabel.text = "其他方式登录";
-            if (subtitleLabel != null) subtitleLabel.text = "同一 Wi-Fi 下用手机或电脑浏览器打开";
+            if (subtitleLabel != null) subtitleLabel.text = "同一 Wi-Fi 下，用浏览器连续输入两行地址";
             if (keypadContainer != null) keypadContainer.SetActive(false);
 
             if (inputDisplayLabel != null)
             {
-                inputDisplayLabel.text = !string.IsNullOrEmpty(snap.CompanionUrl)
-                    ? snap.CompanionUrl
-                    : "正在启动局域网伴侣页…";
+                // Keep the session token intact on line two, including on 2x oversampled canvases.
+                string url = snap.CompanionUrl ?? "";
+                int slash = url.StartsWith("http://", StringComparison.Ordinal) ? url.IndexOf('/', 7) : -1;
+                inputDisplayLabel.fontSize = UiType.WorldSize(slash >= 0 ? UiType.Caption : UiType.Subtitle);
+                if (slash >= 0) url = url.Insert(slash + 1, "\n");
+                inputDisplayLabel.text = url.Length > 0 ? url : "正在启动局域网伴侣页…";
             }
-            if (statusLabel != null) statusLabel.text = snap.StatusText;
+            RefreshLoginStatus();
             if (companionInfoLabel != null)
             {
                 companionInfoLabel.gameObject.SetActive(true);
@@ -645,9 +685,7 @@ namespace PhotonVR.UI
             }
             if (statusDotLabel != null)
             {
-                statusDotLabel.color = snap.State == LoginFlowState.Failed
-                    ? new Color(1.0f, 0.506f, 0.439f, 1f)
-                    : (snap.State == LoginFlowState.LoggedIn ? new Color(0.28f, 0.88f, 0.48f, 1f) : new Color(0.32f, 0.86f, 0.74f, 1f));
+                statusDotLabel.color = snap.State == LoginFlowState.Failed ? UiColor.Danger : UiColor.Success;
             }
             if (btnPrimaryAction != null) btnPrimaryAction.SetLabel(snap.State == LoginFlowState.Failed ? "重试连接" : "刷新连接");
             if (btnSecondaryLeft != null)
@@ -664,101 +702,24 @@ namespace PhotonVR.UI
 
         private void OnAnyLoginSucceeded(string nickname)
         {
-            if (_closingForSuccess) return;
-            _closingForSuccess = true;
+            if (_successfulNickname != null) return;
+            _successfulNickname = nickname ?? "";
             Debug.Log("[PhotonLoginModal] State=LoggedIn success=true");
-            StartCoroutine(FinishSuccessAfterFeedback(nickname));
+            _successFeedback = StartCoroutine(FinishSuccessAfterFeedback());
         }
 
-        private System.Collections.IEnumerator FinishSuccessAfterFeedback(string nickname)
+        private System.Collections.IEnumerator FinishSuccessAfterFeedback()
         {
             yield return new WaitForSecondsRealtime(0.75f);
-
-            Action<string> successCb = _onLoginSuccess;
-            _onLoginSuccess = null;
-
-            RestoreDarkTheaterIfPeeking();
-            TeardownFlows();
-            if (modalRoot != null) modalRoot.SetActive(false);
-            RestoreHiddenScreenContent();
-            _closingForSuccess = false;
-
-            if (successCb != null)
-            {
-                successCb(nickname ?? "");
-            }
+            _successFeedback = null;
+            Close();
         }
 
         private void PositionModalInFrontOfEye(out float relAngleDeg, out bool bothEyesInMargin)
         {
-            relAngleDeg = 0f;
-            bothEyesInMargin = true;
-            if (_mainCamera == null || modalRoot == null) return;
-
-            Vector3 eyePos = _mainCamera.transform.position;
-            Vector3 gazeForward = _mainCamera.transform.forward;
-            if (gazeForward.sqrMagnitude < 0.0001f) gazeForward = Vector3.forward;
-            gazeForward.Normalize();
-
-            Vector3 flatForward = Vector3.ProjectOnPlane(gazeForward, Vector3.up);
-            if (flatForward.sqrMagnitude < 0.001f) flatForward = Vector3.forward;
-            flatForward.Normalize();
-
-            float gazePitchDeg = Mathf.Asin(Mathf.Clamp(gazeForward.y, -0.85f, 0.85f)) * Mathf.Rad2Deg;
-            float clampedPitchDeg = Mathf.Clamp(gazePitchDeg, -30f, 35f);
-            Quaternion eyeNoRoll = Quaternion.LookRotation(flatForward, Vector3.up) * Quaternion.Euler(-clampedPitchDeg, 0f, 0f);
-            Quaternion targetDirRot = eyeNoRoll * Quaternion.Euler(ModalPitchDownDegrees, 0f, 0f);
-            Vector3 targetDir = (targetDirRot * Vector3.forward).normalized;
-
-            Vector3 modalPos = eyePos + targetDir * ModalDistanceMeters;
-            modalRoot.transform.position = modalPos;
-            modalRoot.transform.rotation = Quaternion.LookRotation(targetDir, Vector3.up);
-            modalRoot.transform.localScale = Vector3.one;
-
-            relAngleDeg = Vector3.Angle(gazeForward, (modalPos - eyePos).normalized);
-            bothEyesInMargin = CheckCornersInStereoMargin();
-        }
-
-        private bool CheckCornersInStereoMargin()
-        {
-            if (_mainCamera == null || modalRoot == null) return true;
-            float hw = ModalWidthMeters * 0.5f;
-            float hh = ModalHeightMeters * 0.5f;
-            Vector3[] localCorners =
-            {
-                new Vector3(-hw, -hh, 0f),
-                new Vector3(hw, -hh, 0f),
-                new Vector3(-hw, hh, 0f),
-                new Vector3(hw, hh, 0f)
-            };
-
-            if (_mainCamera.stereoEnabled)
-            {
-                Camera.StereoscopicEye[] eyes = { Camera.StereoscopicEye.Left, Camera.StereoscopicEye.Right };
-                for (int e = 0; e < eyes.Length; e++)
-                {
-                    Matrix4x4 vp = _mainCamera.GetStereoProjectionMatrix(eyes[e]) * _mainCamera.GetStereoViewMatrix(eyes[e]);
-                    for (int i = 0; i < localCorners.Length; i++)
-                    {
-                        Vector3 wp = modalRoot.transform.TransformPoint(localCorners[i]);
-                        Vector4 clip = vp * new Vector4(wp.x, wp.y, wp.z, 1f);
-                        if (clip.w <= 0.01f) return false;
-                        float nx = clip.x / clip.w;
-                        float ny = clip.y / clip.w;
-                        if (Mathf.Abs(nx) > 0.90f || Mathf.Abs(ny) > 0.90f) return false;
-                    }
-                }
-                return true;
-            }
-
-            Vector3 eyePos = _mainCamera.transform.position;
-            Vector3 fwd = _mainCamera.transform.forward;
-            for (int i = 0; i < localCorners.Length; i++)
-            {
-                Vector3 wp = modalRoot.transform.TransformPoint(localCorners[i]);
-                if (Vector3.Angle(fwd, (wp - eyePos).normalized) > 38f) return false;
-            }
-            return true;
+            ModalPlacement.PlaceInFrontOfEye(_mainCamera, modalRoot, ModalPlacement.Facing.Login,
+                ModalDistanceMeters, ModalWidthMeters, ModalHeightMeters, ModalPitchDownDegrees,
+                out relAngleDeg, out bothEyesInMargin);
         }
 
         private bool HideNearOrIntersectingScreenIfNeeded()
@@ -825,11 +786,11 @@ namespace PhotonVR.UI
             _hiddenScreenCanvases.Clear();
         }
 
-        private void ApplyModalTextStyle(Text txt, Color color)
+        private void ApplyModalTextStyle(Text txt, Color? color = null)
         {
             if (txt == null) return;
             SpatialFontUtility.ApplyChineseFont(txt);
-            txt.color = color;
+            if (color.HasValue) txt.color = color.Value;
             EnsureModalTextMaterial();
             if (_modalTextMat != null) txt.material = _modalTextMat;
         }
@@ -837,8 +798,8 @@ namespace PhotonVR.UI
         private void ApplyButtonTextMaterial(SpatialGlassButton btn, Color color)
         {
             if (btn == null) return;
-            Text txt = btn.GetComponentInChildren<Text>(true);
-            ApplyModalTextStyle(txt, color);
+            btn.SetLabelColor(color);
+            ApplyModalTextStyle(btn.GetComponentInChildren<Text>(true));
         }
 
         private void EnsureModalTextMaterial()
@@ -854,7 +815,7 @@ namespace PhotonVR.UI
 
         private void OnDestroy()
         {
-            if (btnClose != null) btnClose.Clicked -= HandleCloseRequested;
+            if (btnClose != null) btnClose.Clicked -= RequestClose;
             if (btnPeekPassthrough != null) btnPeekPassthrough.Clicked -= HandleTogglePassthroughPeek;
             if (btnPrimaryAction != null) btnPrimaryAction.Clicked -= HandlePrimaryActionClicked;
             if (btnSecondaryLeft != null) btnSecondaryLeft.Clicked -= HandleSecondaryLeftClicked;

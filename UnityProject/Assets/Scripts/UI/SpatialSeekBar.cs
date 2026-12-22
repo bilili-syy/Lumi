@@ -1,4 +1,5 @@
 using System;
+using PhotonVR.Core;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -46,7 +47,7 @@ namespace PhotonVR.UI
             }
             void Tint(MeshRenderer renderer, float alpha)
             {
-                _tint.SetColor("_TintColor", new Color(1,1,1,alpha));
+                _tint.SetColor("_TintColor", UiColor.WithAlpha(UiColor.Accent, alpha));
                 renderer.SetPropertyBlock(_tint);
             }
             Tint(_track, show ? .29f : 0f);
@@ -245,19 +246,19 @@ namespace PhotonVR.UI
                 if (curSec != _lastCurrentSec && currentTimeLabel != null)
                 {
                     _lastCurrentSec = curSec;
-                    currentTimeLabel.text = FormatSeconds(curSec);
+                    currentTimeLabel.SetCrispText(UiFormat.Duration(curSec));
                 }
                 if (durSec != _lastDurationSec)
                 {
                     _lastDurationSec = durSec;
-                    totalTimeLabel.text = FormatSeconds(durSec);
+                    totalTimeLabel.SetCrispText(UiFormat.Duration(durSec));
                 }
             }
             else if (currentTimeLabel != null && (curSec != _lastCurrentSec || durSec != _lastDurationSec))
             {
                 _lastCurrentSec = curSec;
                 _lastDurationSec = durSec;
-                currentTimeLabel.text = FormatSeconds(curSec) + " / " + FormatSeconds(durSec);
+                currentTimeLabel.SetCrispText(UiFormat.Duration(curSec) + " / " + UiFormat.Duration(durSec));
             }
         }
 
@@ -265,13 +266,6 @@ namespace PhotonVR.UI
         {
             if (sec < 0.0 || double.IsNaN(sec) || double.IsInfinity(sec)) return 0;
             return (int)sec;
-        }
-
-        private static string FormatSeconds(int total)
-        {
-            int m = total / 60;
-            int s = total % 60;
-            return string.Format("{0:00}:{1:00}", m, s);
         }
     }
 }

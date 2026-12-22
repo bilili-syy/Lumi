@@ -110,6 +110,29 @@ namespace PhotonVR.Tests
         }
 
         [Test]
+        public void FormatUpgradeUsesOnlyCurrentPositiveGeometry()
+        {
+            var backend = new StagedGeoBackend();
+            using (var session = new PlaybackSession(backend))
+            {
+                Assert.IsTrue(session.SetSourceAsync(new EmptySecondPageSource(), 2).GetAwaiter().GetResult());
+                backend.AutoCompletePrepare = false;
+                Assert.IsTrue(session.Next());
+                var item = session.PendingItem;
+                item.Title = "全景旅行";
+                MediaFormatClassifier.Classify(item);
+                long request = backend.LastRequestId;
+                backend.EmitGeometryOnly(request - 1, 3840, 1920);
+                backend.EmitGeometryOnly(request, 3840, 0);
+                Assert.IsFalse(item.SizeKnown);
+                Assert.IsFalse(item.IsPanorama);
+                backend.EmitFullReady(request, 3840, 1920);
+                Assert.IsTrue(item.SizeKnown);
+                Assert.IsTrue(session.CommittedItem.IsPanorama);
+            }
+        }
+
+        [Test]
         public void Q1_BeforeSwitchHandover_AndEventOrder_AndStagedGeometryCommit()
         {
             var backend = new StagedGeoBackend();

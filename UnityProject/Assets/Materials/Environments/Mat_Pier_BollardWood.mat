@@ -52,8 +52,8 @@ Material:
     - _EmissiveColor: {r: 0, g: 0, b: 0, a: 1}
     - _KeyLightColor: {r: 0.6, g: 0.7, b: 0.92, a: 1}
     - _KeyLightDir: {r: -0.22, g: 0.36, b: 0.9, a: 0.54}
-    - _PointColorA: {r: 1.55, g: 1.116, b: 0.62, a: 2.7124999}
-    - _PointColorB: {r: 1.55, g: 1.116, b: 0.62, a: 2.7124999}
+    - _PointColorA: {r: 1.15, g: 0.828, b: 0.46, a: 2.0125}
+    - _PointColorB: {r: 1.15, g: 0.828, b: 0.46, a: 2.0125}
     - _PointLightA: {r: -2.42, g: 0.84, b: 3.25, a: 5.6}
     - _PointLightB: {r: 2.42, g: 0.84, b: 3.25, a: 5.6}
     - _UvScale: {r: 1.2, g: 1.2, b: 0, a: 0}

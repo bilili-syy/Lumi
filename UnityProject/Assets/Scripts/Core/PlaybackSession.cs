@@ -591,7 +591,7 @@ namespace PhotonVR.Core
                     {
                         RaiseError(new PlaybackErrorInfo(
                             page.Error,
-                            string.IsNullOrEmpty(page.ErrorMessage) ? "数据源加载失败。" : page.ErrorMessage,
+                            string.IsNullOrEmpty(page.ErrorMessage) ? UiStrings.LoadListFailed : page.ErrorMessage,
                             canRetry: true,
                             canSkip: false,
                             canFallbackToLocal: _localFallbackSource != null && _localFallbackSource != _activeSource));
@@ -609,13 +609,13 @@ namespace PhotonVR.Core
             {
                 return false;
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 if (expectedSourceEpoch == _sourceEpoch && myLoadSeq == _pageLoadSeq && capturedSource == _activeSource && _queue.Count == 0)
                 {
                     RaiseError(new PlaybackErrorInfo(
                         PlaybackErrorKind.NetworkError,
-                        "加载视频列表异常: " + ex.Message,
+                        UiStrings.LoadListFailed,
                         canRetry: true,
                         canSkip: false,
                         canFallbackToLocal: _localFallbackSource != null && _localFallbackSource != _activeSource));
@@ -736,8 +736,13 @@ namespace PhotonVR.Core
 
             if (_pendingItem != null)
             {
-                if (width > 0) _pendingItem.Width = width;
-                if (height > 0) _pendingItem.Height = height;
+                if (width > 0 && height > 0)
+                {
+                    _pendingItem.Width = width;
+                    _pendingItem.Height = height;
+                    _pendingItem.SizeKnown = true;
+                    MediaFormatClassifier.UpgradeWithGeometry(_pendingItem);
+                }
                 _pendingItem.RotationDegrees = rotationDeg;
                 if (pixelAspect > 0.01f) _pendingItem.PixelAspectRatio = pixelAspect;
             }
@@ -789,7 +794,7 @@ namespace PhotonVR.Core
             _hasPendingGeometry = false;
             RaiseError(new PlaybackErrorInfo(
                 kind,
-                string.IsNullOrEmpty(message) ? "视频播放失败。" : message,
+                string.IsNullOrEmpty(message) ? UiStrings.PlaybackFailed : message,
                 canRetry: true,
                 canSkip: _queue.Count > 1,
                 canFallbackToLocal: _localFallbackSource != null && _localFallbackSource != _activeSource));

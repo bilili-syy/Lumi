@@ -11,6 +11,7 @@ namespace PhotonVR.Core
         public VideoProjectionMode Projection;
         public VideoStereoLayout Stereo;
         public bool SwapEyes;
+        public bool HasMp4Metadata;
     }
 
     public static class VideoProjectionDetector
@@ -30,6 +31,7 @@ namespace PhotonVR.Core
             catch (Exception) { /* Malformed or revoked documents still have a usable filename. */ }
             finally { if (saved >= 0) { try { stream.Position = saved; } catch (Exception) { } } }
 
+            result.HasMp4Metadata = result.Projection != VideoProjectionMode.Auto || result.Stereo != VideoStereoLayout.Auto;
             // Explicit filename tokens override only their own axis. Never match directory names,
             // substrings of dimensions, frame rates, or the 180 inside an ordinary serial number.
             string name = filename ?? "";
@@ -63,8 +65,8 @@ namespace PhotonVR.Core
         {
             try
             {
-                using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                return Detect(displayName ?? path, stream);
+                using (var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    return Detect(displayName ?? path, stream);
             }
             catch (Exception) { return Detect(displayName ?? path); }
         }
@@ -77,7 +79,7 @@ namespace PhotonVR.Core
             private bool stereoV2, projectionV2;
             private static readonly byte[] SphericalId = { 0xff,0xcc,0x82,0x63,0xf8,0x55,0x4a,0x93,0x88,0x14,0x58,0x7a,0x02,0x52,0x1f,0xdd };
             internal BoxReader(Stream stream) { input = stream; }
-            internal void Read(ref VideoProjectionInfo info) => Boxes(0, input.Length, 0, ref info);
+            internal void Read(ref VideoProjectionInfo info) { Boxes(0, input.Length, 0, ref info); }
 
             private void Fill(long at, byte[] bytes, int count)
             {
@@ -90,7 +92,7 @@ namespace PhotonVR.Core
                     got += n;
                 }
             }
-            private uint U32(int i) => (uint)(buffer[i] << 24 | buffer[i+1] << 16 | buffer[i+2] << 8 | buffer[i+3]);
+            private uint U32(int i) { return (uint)(buffer[i] << 24 | buffer[i+1] << 16 | buffer[i+2] << 8 | buffer[i+3]); }
 
             private void Boxes(long at, long end, int depth, ref VideoProjectionInfo info)
             {
@@ -119,14 +121,16 @@ namespace PhotonVR.Core
                         case "mp4v": case "encv": case "dvh1": case "dvhe":
                             if (length >= 78) Boxes(data + 78, next, depth + 1, ref info);
                             break;
-                        case "st3d" when length >= 5:
+                        case "st3d":
+                            if (length < 5) break;
                             Fill(data, buffer, 5);
                             if (buffer[0] != 0 || buffer[4] > 3) break;
                             stereoV2 = true;
                             info.Stereo = buffer[4] == 0 ? VideoStereoLayout.Mono : buffer[4] == 1 ? VideoStereoLayout.TopBottom : VideoStereoLayout.SideBySide;
                             info.SwapEyes = buffer[4] == 3;
                             break;
-                        case "equi" when length >= 4:
+                        case "equi":
+                            if (length < 4) break;
                             Fill(data, buffer, length >= 20 ? 20 : 4);
                             if (buffer[0] != 0) break;
                             projectionV2 = true;
@@ -134,7 +138,8 @@ namespace PhotonVR.Core
                             long crop = length >= 20 ? (long)U32(12) + U32(16) : 0;
                             info.Projection = Math.Abs(crop - 0x80000000L) < 0x01000000 ? VideoProjectionMode.Equirect180 : VideoProjectionMode.Equirect360;
                             break;
-                        case "uuid" when length > 16 && length - 16 <= xmlBudget:
+                        case "uuid":
+                            if (length <= 16 || length - 16 > xmlBudget) break;
                             Fill(data, buffer, 16);
                             int k = 0;
                             while (k < 16 && SphericalId[k] == buffer[k]) ++k;
@@ -152,10 +157,10 @@ namespace PhotonVR.Core
             private void ParseXml(byte[] bytes, ref VideoProjectionInfo info)
             {
                 var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 131072 };
-                using var xml = XmlReader.Create(new StringReader(Encoding.UTF8.GetString(bytes).Trim('\0','\uFEFF')), settings);
                 string field = "", stereo = "";
                 bool sphere = false;
                 int full = 0, cropped = 0;
+                using (var xml = XmlReader.Create(new StringReader(Encoding.UTF8.GetString(bytes).Trim('\0','\uFEFF')), settings))
                 while (xml.Read())
                 {
                     if (xml.Depth > 32) return;

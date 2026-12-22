@@ -275,13 +275,13 @@ namespace PhotonVR.UI
         private void RefreshButtons()
         {
             int backdrop = _getBackdropMode != null ? _getBackdropMode() : 0;
-            string backdropName = backdrop == 0 ? "背景: 磨砂" : backdrop == 1 ? "背景: 染色" : "背景: 深色实底";
+            string backdropName = backdrop == 0 ? "背景：磨砂" : backdrop == 1 ? "背景：染色" : "背景：深色实底";
             if (btnBackdrop != null) { btnBackdrop.SetLabel(backdropName); btnBackdrop.IsActive = backdrop != 0; }
-            if (btnTextMode != null) { btnTextMode.SetLabel(SpatialCrispText.UseSdf ? "文字: TMP SDF" : "文字: 旧版位图"); btnTextMode.IsActive = SpatialCrispText.UseSdf; }
-            if (btnTextScale != null) { btnTextScale.SetLabel($"字号: {TextScaleOptions[_textScaleIndex]:0.##}×"); btnTextScale.IsActive = _textScaleIndex != 0; }
+            if (btnTextMode != null) { btnTextMode.SetLabel(SpatialCrispText.UseSdf ? "文字：TMP SDF" : "文字：旧版位图"); btnTextMode.IsActive = SpatialCrispText.UseSdf; }
+            if (btnTextScale != null) { btnTextScale.SetLabel($"字号：{TextScaleOptions[_textScaleIndex]:0.##}×"); btnTextScale.IsActive = _textScaleIndex != 0; }
             if (_owner != null) _eyeScaleIndex = (int)_owner.EyePreference;
-            if (btnEyeScale != null) { btnEyeScale.SetLabel($"每眼倍率: {EyeScaleOptions[_eyeScaleIndex]:0.0#}×"); btnEyeScale.IsActive = _eyeScaleIndex != 0; }
-            if (btnCompLayer != null) { btnCompLayer.SetLabel(_compLayerEnabled ? "合成层: OpenXR Quad" : "合成层: 关闭(EyeBuf)"); btnCompLayer.IsActive = _compLayerEnabled; }
+            if (btnEyeScale != null) { btnEyeScale.SetLabel($"每眼倍率：{EyeScaleOptions[_eyeScaleIndex]:0.0#}×"); btnEyeScale.IsActive = _eyeScaleIndex != 0; }
+            if (btnCompLayer != null) { btnCompLayer.SetLabel(_compLayerEnabled ? "合成层：OpenXR Quad" : "合成层：关闭（EyeBuf）"); btnCompLayer.IsActive = _compLayerEnabled; }
         }
 
         public string BuildMetricsReport()
@@ -329,8 +329,8 @@ namespace PhotonVR.UI
             string bgName = backdrop == 0 ? "Frosted" : backdrop == 1 ? "Tint" : "SolidDark";
             string xrInfo = _getXrDiag != null ? _getXrDiag() : "none";
             string report =
-                $"EyeRT={eyeW}×{eyeH}  eyeScale={eyeScale:F2}  urpScale={urpScale:F2}  MSAA={msaa}x  hFOV={hFov:F1}° vFOV={vFov:F1}°  中心PPD(L)={horizontalPpd:F1}×{centerPpd:F1}  dist={dist:F2}m\n" +
-                $"Projected(Queue): 27pt={ProjectedPx(27):F1}px  30pt={ProjectedPx(30):F1}px  33pt={ProjectedPx(33):F1}px  36pt={ProjectedPx(36):F1}px\n" +
+                $"EyeRT={eyeW}×{eyeH}  eyeScale={eyeScale:F2}  urpScale={urpScale:F2}  MSAA={msaa}x  hFOV={hFov:F1}° vFOV={vFov:F1}°  中心PPD（L）={horizontalPpd:F1}×{centerPpd:F1}  dist={dist:F2}m\n" +
+                $"Projected(Queue): {UiType.Caption}pt={ProjectedPx(UiType.Caption):F1}px  {UiType.Body}pt={ProjectedPx(UiType.Body):F1}px  {UiType.Subtitle}pt={ProjectedPx(UiType.Subtitle):F1}px  {UiType.Title}pt={ProjectedPx(UiType.Title):F1}px\n" +
                 $"Mode: bg={bgName}  text={(SpatialCrispText.UseSdf ? "TMP-SDF" : "Legacy")}({SpatialFontUtility.ResolvedTmpFontName})  scale={SpatialCrispText.GlobalScaleMultiplier:0.##}×  diagQuad={(_compLayerEnabled ? "ON" : "OFF")}  [{xrInfo}]";
             return AppendPlaybackDiagnostics(report);
         }
@@ -369,11 +369,11 @@ namespace PhotonVR.UI
             _chartTexture = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: true, linear: false);
             _chartTexture.name = "PhotonR14_ClarityChart";
             var pixels = new Color32[w * h];
-            Color32 bg = new Color32(14, 18, 26, 255);
-            Color32 white = new Color32(246, 250, 255, 255);
-            Color32 cyan = new Color32(120, 224, 255, 255);
-            Color32 grid = new Color32(42, 54, 72, 255);
-            Color32 border = new Color32(190, 212, 238, 255);
+            Color32 bg = UiColor.TextOnPrimary;
+            Color32 white = UiColor.TextPrimary;
+            Color32 marker = UiColor.Accent;
+            Color32 grid = UiColor.WithAlpha(UiColor.SurfaceModal, 1f);
+            Color32 border = UiColor.WithAlpha(UiColor.TextSecondary, 1f);
 
             for (int i = 0; i < pixels.Length; i++) pixels[i] = bg;
 
@@ -422,7 +422,7 @@ namespace PhotonVR.UI
                     bool axis = Mathf.Abs(dx) <= 1 || Mathf.Abs(dy) <= 1;
                     bool diag = Mathf.Abs(Mathf.Abs(dx) - Mathf.Abs(dy)) <= 1 && r <= 210f;
                     if (ring) pixels[y * w + x] = white;
-                    else if (axis) pixels[y * w + x] = cyan;
+                    else if (axis) pixels[y * w + x] = marker;
                     else if (diag) pixels[y * w + x] = grid;
                 }
             }
@@ -453,14 +453,14 @@ namespace PhotonVR.UI
 
             if (eyeBufferChartRenderer != null && eyeBufferChartRenderer.sharedMaterial != null)
             {
-                _eyeChartMat = new Material(eyeBufferChartRenderer.sharedMaterial) { renderQueue = 3156 };
+                _eyeChartMat = new Material(eyeBufferChartRenderer.sharedMaterial) { renderQueue = UiLayer.ModalControl + 4 };
                 _eyeChartMat.SetTexture("_BaseMap", _chartTexture);
                 _eyeChartMat.SetColor("_BaseColor", Color.white);
                 eyeBufferChartRenderer.sharedMaterial = _eyeChartMat;
             }
             if (compFallbackChartRenderer != null && compFallbackChartRenderer.sharedMaterial != null)
             {
-                _compFallbackMat = new Material(compFallbackChartRenderer.sharedMaterial) { renderQueue = 3156 };
+                _compFallbackMat = new Material(compFallbackChartRenderer.sharedMaterial) { renderQueue = UiLayer.ModalControl + 4 };
                 _compFallbackMat.SetTexture("_BaseMap", _chartTexture);
                 _compFallbackMat.SetColor("_BaseColor", Color.white);
                 compFallbackChartRenderer.sharedMaterial = _compFallbackMat;

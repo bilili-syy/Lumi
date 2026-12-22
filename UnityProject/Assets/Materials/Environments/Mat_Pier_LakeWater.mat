@@ -31,8 +31,8 @@ Material:
     m_Floats:
     - _EnvAlpha: 1
     m_Colors:
-    - _BollardLightA: {r: -2.42, g: 0.84, b: 3.25, a: 0.7}
-    - _BollardLightB: {r: 2.42, g: 0.84, b: 3.25, a: 0.7}
+    - _BollardLightA: {r: -2.42, g: 0.84, b: 3.25, a: 0.4}
+    - _BollardLightB: {r: 2.42, g: 0.84, b: 3.25, a: 0.4}
     - _DeepColor: {r: 0.014, g: 0.024, b: 0.044, a: 1}
     - _LanternColor: {r: 1, g: 0.72, b: 0.38, a: 1}
   m_BuildTextureStacks: []

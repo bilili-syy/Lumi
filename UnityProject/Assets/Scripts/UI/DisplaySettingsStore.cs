@@ -1,3 +1,4 @@
+using PhotonVR.Core;
 using PhotonVR.Rendering;
 using PhotonVR.XR;
 using UnityEngine;
@@ -35,6 +36,7 @@ namespace PhotonVR.UI
     public sealed class DisplaySettingsStore
     {
         public const string PrefKeyQuality = "photonvr.display.quality";
+        public const string PrefKeyEnvBrightness = "photonvr.display.envBrightness";
         public const string PrefKeyEye = "photonvr.display.eyeResolution";
         public const string PrefKeyRefreshRate = "photonvr.display.refreshRate";
         public const string PrefKeyVideoDisplayMode = "photonvr.display.videoMode";
@@ -51,6 +53,17 @@ namespace PhotonVR.UI
         public DisplaySettingsStore(IDisplaySettingsStorage storage = null)
         {
             _storage = storage ?? PlayerPrefsDisplaySettingsStorage.Instance;
+        }
+
+        public int LoadEnvBrightness()
+        {
+            return EnvironmentExposureState.ClampPercent(_storage.GetInt(PrefKeyEnvBrightness, EnvironmentExposureState.DefaultPercent));
+        }
+
+        public void SaveEnvBrightness(int percent)
+        {
+            _storage.SetInt(PrefKeyEnvBrightness, EnvironmentExposureState.ClampPercent(percent));
+            _storage.Save();
         }
 
         public OnlineVideoQuality LoadQuality()
@@ -150,6 +163,7 @@ namespace PhotonVR.UI
         public void ResetToDefaults()
         {
             _storage.DeleteKey(PrefKeyQuality);
+            _storage.DeleteKey(PrefKeyEnvBrightness);
             _storage.DeleteKey(PrefKeyEye);
             _storage.SetInt(PrefKeyRefreshRate, (int)DefaultRefreshRate);
             _storage.SetInt(PrefKeyVideoDisplayMode, (int)DefaultVideoDisplayMode);

@@ -192,6 +192,18 @@ namespace PhotonVR.Editor
 
                     if (platform == XRBuildTool.XRTargetPlatform.MetaQuest)
                     {
+                        if (typeName == "MetaQuestFeature")
+                        {
+                            var so = new SerializedObject(f);
+                            var keyboard = so.FindProperty("enableSystemKeyboard");
+                            if (keyboard != null)
+                            {
+                                keyboard.boolValue = true;
+                                so.ApplyModifiedPropertiesWithoutUndo();
+                            }
+                            else Debug.LogWarning("[XRProjectConfigurator] MetaQuestFeature.enableSystemKeyboard missing");
+                        }
+
                         bool isOptionalSensor =
                             typeName.IndexOf("Eye", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             typeName.IndexOf("Face", StringComparison.OrdinalIgnoreCase) >= 0 ||

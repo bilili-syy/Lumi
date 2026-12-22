@@ -50,6 +50,7 @@ Shader "PhotonVR/EnvLanternHalo"
                 half4 _GlowColor;
                 float _EnvAlpha;
             CBUFFER_END
+            half _PhotonEnvExposure;
 
             Varyings vert(Attributes IN)
             {
@@ -70,7 +71,7 @@ Shader "PhotonVR/EnvLanternHalo"
                 if (r2 >= 1.0) discard;
                 float falloff = exp(-r2 * 4.2) * (1.0 - r2);
                 half3 col = _GlowColor.rgb * (half)(_GlowColor.a * falloff * saturate(_EnvAlpha));
-                return half4(col, 1.0h);
+                return half4(col * _PhotonEnvExposure, 1.0h);
             }
             ENDHLSL
         }

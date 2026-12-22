@@ -2,25 +2,32 @@ package com.photonvr.douyin;
 
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 
 /**
  * Lightweight LAN Companion Login Server running on Quest 3 / PICO (default port 8899).
@@ -32,166 +39,327 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class LoginCompanionServer {
     private static final int DEFAULT_PORT = 8899;
 
-    private final DouyinUnityBridge bridge;
-    private ServerSocket serverSocket;
-    private ExecutorService pool;
-    private volatile boolean running;
-    private int boundPort = -1;
+    private static final String JSON = "application/json; charset=utf-8";
+    private static final String ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+    private static final long COOLDOWN = TimeUnit.SECONDS.toNanos(60);
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    interface Bridge {
+        String getAccountSummaryJson();
+        void requestQrCodeAsync(DouyinUnityBridge.JsonCallback cb);
+        void pollQrStatusAsync(String token, String ticket, String way, DouyinUnityBridge.JsonCallback cb);
+        void sendSmsLoginCodeAsync(String mobile, DouyinUnityBridge.JsonCallback cb);
+        void submitSmsLoginAsync(String mobile, String code, DouyinUnityBridge.JsonCallback cb);
+        void sendPendingMfaCodeAsync(DouyinUnityBridge.JsonCallback cb);
+        void verifyPendingMfaCodeAsync(String code, DouyinUnityBridge.JsonCallback cb);
+    }
+
+    private static final class Session {
+        final ServerSocket listener;
+        final String token;
+        final String url;
+        long lastActivityNanos;
+
+        Session(ServerSocket listener, String ip, long now) {
+            this.listener = listener;
+            StringBuilder key = new StringBuilder(20);
+            for (int i = 0; i < 20; i++) key.append(ALPHABET.charAt(RANDOM.nextInt(32)));
+            token = key.toString();
+            url = "http://" + ip + ":" + listener.getLocalPort() + "/" + token + "/";
+            lastActivityNanos = now;
+        }
+    }
+
+    private final Bridge bridge;
+    private final LongSupplier clock;
+    private final long idleNanos;
+    private final InetAddress bindAddress;
+    private final Set<Socket> reading = new HashSet<>();
+    private final ThreadPoolExecutor workers;
+    private volatile Session current;
+    private Long lastSms, lastMfa;
 
     public LoginCompanionServer(DouyinUnityBridge bridge) {
+        this(bridge, System::nanoTime, 600_000, null);
+    }
+
+    LoginCompanionServer(Bridge bridge, LongSupplier clock, long idleMillis, InetAddress bindAddress) {
         this.bridge = bridge;
+        this.clock = clock;
+        this.idleNanos = TimeUnit.MILLISECONDS.toNanos(idleMillis);
+        this.bindAddress = bindAddress;
+        AtomicInteger ids = new AtomicInteger();
+        workers = new ThreadPoolExecutor(4, 4, 5, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8),
+                task -> daemon(task, "Worker-" + ids.incrementAndGet()),
+                (task, pool) -> ((Client) task).reject());
+        // Reuse the same four slots across restarts, even while a previous response drains.
+        workers.allowCoreThreadTimeOut(true);
+    }
+
+    private static Thread daemon(Runnable task, String name) {
+        Thread t = new Thread(task, "PhotonVR-LoginCompanion-" + name);
+        t.setDaemon(true);
+        return t;
     }
 
     public synchronized void start() {
-        if (running) return;
+        stop();
+        ServerSocket listener = null;
         try {
             try {
-                serverSocket = new ServerSocket(DEFAULT_PORT);
+                listener = new ServerSocket(bindAddress == null ? DEFAULT_PORT : 0, 16, bindAddress);
             } catch (IOException busy) {
-                serverSocket = new ServerSocket(0);
+                listener = new ServerSocket(0, 16, bindAddress);
             }
-            boundPort = serverSocket.getLocalPort();
-            running = true;
-            pool = Executors.newCachedThreadPool(r -> {
-                Thread t = new Thread(r, "PhotonVR-LoginCompanion");
-                t.setDaemon(true);
-                return t;
-            });
-            pool.execute(this::acceptLoop);
-        } catch (IOException ignored) {
-            running = false;
+            listener.setSoTimeout((int) Math.max(1, Math.min(1000, TimeUnit.NANOSECONDS.toMillis(idleNanos) / 4)));
+            String ip = bindAddress == null ? detectLanIp() : bindAddress.getHostAddress();
+            Session session = new Session(listener, ip, clock.getAsLong());
+            current = session;
+            daemon(() -> acceptLoop(session), "Accept").start();
+        } catch (IOException e) {
+            if (listener != null) try { listener.close(); } catch (IOException ignored) {}
         }
     }
 
     public synchronized void stop() {
-        running = false;
-        if (serverSocket != null) {
-            try { serverSocket.close(); } catch (IOException ignored) {}
-            serverSocket = null;
-        }
-        if (pool != null) {
-            pool.shutdownNow();
-            pool = null;
-        }
-        boundPort = -1;
+        Session session = current;
+        if (session == null) return;
+        current = null;
+        try { session.listener.close(); } catch (IOException ignored) {}
+        workers.getQueue().clear();
+        // Only incomplete requests are aborted. Unity can observe login before the HTTP reply is flushed.
+        for (Socket socket : reading) close(socket);
+        reading.clear();
     }
 
-    public boolean isRunning() {
-        return running && boundPort > 0;
+    private synchronized void stop(Session session) {
+        if (current == session) stop();
     }
+
+    private static void close(Socket socket) {
+        try { socket.close(); } catch (IOException ignored) {}
+    }
+
+    public boolean isRunning() { return current != null; }
 
     public String getCompanionUrl() {
-        if (!running || boundPort <= 0) return "";
-        String ip = detectLanIp();
-        return "http://" + ip + ":" + boundPort;
+        Session session = current;
+        return session == null ? "" : session.url;
     }
 
-    private void acceptLoop() {
-        while (running) {
-            try {
-                Socket sock = serverSocket.accept();
-                if (!running) {
-                    sock.close();
-                    break;
+    private synchronized boolean active(Session session) {
+        if (current != session) return false;
+        if (clock.getAsLong() - session.lastActivityNanos < idleNanos) return true;
+        stop();
+        return false;
+    }
+
+    private void acceptLoop(Session session) {
+        try {
+            while (active(session)) {
+                Socket socket;
+                try { socket = session.listener.accept(); }
+                catch (SocketTimeoutException idle) { continue; }
+                synchronized (this) {
+                    if (!active(session)) { close(socket); break; }
+                    reading.add(socket);
+                    workers.execute(new Client(session, socket));
                 }
-                pool.execute(() -> handleClient(sock));
-            } catch (IOException e) {
-                if (!running) break;
+            }
+        } catch (IOException closed) {
+            // Closing the listener unblocks accept().
+        } finally {
+            stop(session);
+        }
+    }
+
+    private final class Client implements Runnable {
+        final Session session;
+        final Socket socket;
+
+        Client(Session session, Socket socket) {
+            this.session = session;
+            this.socket = socket;
+        }
+
+        void reject() {
+            reading.remove(socket);
+            try { error(socket, "503 Service Unavailable", "busy"); }
+            catch (IOException ignored) {}
+            finally { close(socket); }
+        }
+
+        public void run() {
+            try {
+                if (!active(session)) return;
+                socket.setSoTimeout(15000);
+                try {
+                    handleClient(session, socket);
+                } catch (RequestError e) {
+                    error(socket, e.status, e.getMessage());
+                }
+            } catch (IOException ignored) {
+                // Timed out, malformed or disconnected client.
+            } finally {
+                synchronized (LoginCompanionServer.this) { reading.remove(socket); }
+                close(socket);
             }
         }
     }
 
-    private void handleClient(Socket sock) {
-        try (Socket s = sock) {
-            s.setSoTimeout(15000);
-            BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
-            String reqLine = br.readLine();
-            if (reqLine == null || reqLine.isEmpty()) return;
-            String[] parts = reqLine.split(" ");
-            if (parts.length < 2) return;
-            String method = parts[0];
-            String fullPath = parts[1];
+    private static final class RequestError extends IOException {
+        final String status;
+        RequestError(String status, String message) {
+            super(message);
+            this.status = status;
+        }
+    }
 
-            int contentLength = 0;
-            String line;
-            while ((line = br.readLine()) != null && !line.isEmpty()) {
-                int idx = line.indexOf(':');
-                if (idx > 0 && "Content-Length".equalsIgnoreCase(line.substring(0, idx).trim())) {
-                    try { contentLength = Integer.parseInt(line.substring(idx + 1).trim()); } catch (NumberFormatException ignored) {}
-                }
-            }
+    private static RequestError forbidden() { return new RequestError("403 Forbidden", "forbidden"); }
+    private static RequestError badRequest() { return new RequestError("400 Bad Request", "bad request"); }
 
-            String body = "";
-            if ("POST".equalsIgnoreCase(method) && contentLength > 0 && contentLength < 16384) {
-                char[] buf = new char[contentLength];
-                int read = 0;
-                while (read < contentLength) {
-                    int n = br.read(buf, read, contentLength - read);
-                    if (n <= 0) break;
-                    read += n;
-                }
-                body = new String(buf, 0, read);
-            }
+    private static String line(DataInputStream in) throws IOException {
+        StringBuilder text = new StringBuilder();
+        for (;;) {
+            int b = in.readUnsignedByte();
+            if (b == '\r' && in.readUnsignedByte() == '\n') return text.toString();
+            if (b != '\t' && (b < 32 || b > 126)) throw forbidden();
+            if (text.length() >= 4096) throw new RequestError("431 Request Header Fields Too Large", "line too long");
+            text.append((char) b);
+        }
+    }
 
-            String path = fullPath;
-            String query = "";
-            int qIdx = fullPath.indexOf('?');
-            if (qIdx >= 0) {
-                path = fullPath.substring(0, qIdx);
-                query = fullPath.substring(qIdx + 1);
-            }
+    private static boolean validHost(Socket socket, String host) {
+        if (host == null) return false;
+        int port = socket.getLocalPort();
+        String suffix = ":" + port;
+        if (host.endsWith(suffix)) host = host.substring(0, host.length() - suffix.length());
+        else if (port != 80) return false;
+        InetAddress local = socket.getLocalAddress();
+        if (local instanceof Inet4Address && local.getHostAddress().equals(host)) return true;
+        return local.isLoopbackAddress() && socket.getInetAddress().isLoopbackAddress()
+                && ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host));
+    }
 
-            OutputStream out = s.getOutputStream();
-            if ("/".equals(path) || "/login".equals(path)) {
-                writeResponse(out, "200 OK", "text/html; charset=utf-8", LOGIN_HTML);
-                return;
+    private static int readHeaders(DataInputStream in, Socket socket) throws IOException {
+        String host = null, origin = null, length = null;
+        for (int count = 0; ; count++) {
+            String header = line(in);
+            if (header.isEmpty()) break;
+            if (count >= 64) throw new RequestError("431 Request Header Fields Too Large", "too many headers");
+            int colon = header.indexOf(':');
+            if (colon <= 0) throw badRequest();
+            String name = header.substring(0, colon);
+            if (!name.matches("[a-zA-Z0-9!#$%&'*+.^_`|~-]+")) throw forbidden();
+            String value = header.substring(colon + 1).trim();
+            if ("Host".equalsIgnoreCase(name)) {
+                if (host != null) throw forbidden();
+                host = value;
+            } else if ("Origin".equalsIgnoreCase(name)) {
+                if (origin != null) throw forbidden();
+                origin = value;
+            } else if ("Content-Length".equalsIgnoreCase(name)) {
+                if (length != null) throw badRequest();
+                length = value;
+            } else if ("Transfer-Encoding".equalsIgnoreCase(name)) {
+                throw badRequest();
             }
-            if ("/api/status".equals(path)) {
-                writeResponse(out, "200 OK", "application/json; charset=utf-8", bridge.getAccountSummaryJson());
-                return;
-            }
-            if ("/api/qr".equals(path)) {
-                String json = awaitBridge(cb -> bridge.requestQrCodeAsync(cb));
-                writeResponse(out, "200 OK", "application/json; charset=utf-8", json);
-                return;
-            }
-            if ("/api/qr_poll".equals(path)) {
-                Map<String, String> p = parseForm(query);
-                String token = p.getOrDefault("token", "");
-                String json = awaitBridge(cb -> bridge.pollQrStatusAsync(token, "", "", cb));
-                writeResponse(out, "200 OK", "application/json; charset=utf-8", json);
-                return;
-            }
-            if ("/api/sms_send".equals(path)) {
-                Map<String, String> p = parseForm(body);
-                String mobile = p.getOrDefault("mobile", "");
-                String json = awaitBridge(cb -> bridge.sendSmsLoginCodeAsync(mobile, cb));
-                writeResponse(out, "200 OK", "application/json; charset=utf-8", json);
-                return;
-            }
-            if ("/api/sms_login".equals(path)) {
-                Map<String, String> p = parseForm(body);
-                String mobile = p.getOrDefault("mobile", "");
-                String code = p.getOrDefault("code", "");
-                String json = awaitBridge(cb -> bridge.submitSmsLoginAsync(mobile, code, cb));
-                writeResponse(out, "200 OK", "application/json; charset=utf-8", json);
-                return;
-            }
-            if ("/api/mfa_send".equals(path)) {
-                String json = awaitBridge(cb -> bridge.sendPendingMfaCodeAsync(cb));
-                writeResponse(out, "200 OK", "application/json; charset=utf-8", json);
-                return;
-            }
-            if ("/api/mfa_verify".equals(path)) {
-                Map<String, String> p = parseForm(body);
-                String code = p.getOrDefault("code", "");
-                String json = awaitBridge(cb -> bridge.verifyPendingMfaCodeAsync(code, cb));
-                writeResponse(out, "200 OK", "application/json; charset=utf-8", json);
-                return;
-            }
+        }
+        if (!validHost(socket, host) || (origin != null && !origin.equals("http://" + host))) throw forbidden();
+        if (length == null) return 0;
+        if (!length.matches("[0-9]+")) throw badRequest();
+        int size = 0;
+        for (int i = 0; i < length.length(); i++) {
+            size = size * 10 + (length.charAt(i) - '0');
+            if (size >= 16384) throw new RequestError("413 Payload Too Large", "payload too large");
+        }
+        return size;
+    }
 
-            writeResponse(out, "404 Not Found", "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"not found\"}");
-        } catch (Exception ignored) {
+    private static String authenticatedPath(Session session, String path) throws RequestError {
+        if (!path.startsWith("/")) throw forbidden();
+        int slash = path.indexOf('/', 1);
+        String token = path.substring(1, slash < 0 ? path.length() : slash);
+        if (!MessageDigest.isEqual(session.token.getBytes(StandardCharsets.US_ASCII),
+                token.getBytes(StandardCharsets.US_ASCII))) throw forbidden();
+        return slash < 0 ? "/" : path.substring(slash);
+    }
+
+    private static void checkMethod(String method, String route) throws RequestError {
+        String allowed;
+        switch (route) {
+            case "/": case "/login": case "/api/status": case "/api/qr_poll":
+                allowed = "GET";
+                break;
+            case "/api/qr": case "/api/sms_send": case "/api/sms_login":
+            case "/api/mfa_send": case "/api/mfa_verify":
+                allowed = "POST";
+                break;
+            default: throw new RequestError("404 Not Found", "not found");
+        }
+        if (!allowed.equals(method)) throw new RequestError("405 Method Not Allowed", "method not allowed");
+    }
+
+    // Reserve the send slot atomically before invoking the bridge, including when it later fails.
+    private synchronized int admit(Session session, Socket socket, String route) throws IOException {
+        if (!active(session)) throw new IOException("expired");
+        reading.remove(socket);
+        long now = clock.getAsLong();
+        boolean sms = "/api/sms_send".equals(route);
+        if (sms || "/api/mfa_send".equals(route)) {
+            Long last = sms ? lastSms : lastMfa;
+            if (last != null) {
+                long remaining = COOLDOWN - (now - last);
+                if (remaining > 0) return (int) TimeUnit.NANOSECONDS.toSeconds(remaining - 1) + 1;
+            }
+            if (sms) lastSms = now; else lastMfa = now;
+        }
+        session.lastActivityNanos = now;
+        return 0;
+    }
+
+    private void handleClient(Session session, Socket socket) throws IOException {
+        DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+        String[] request = line(in).split(" ", -1);
+        if (request.length != 3 || !("HTTP/1.1".equals(request[2]) || "HTTP/1.0".equals(request[2]))) throw badRequest();
+        String[] target = request[1].split("\\?", 2);
+        String route = authenticatedPath(session, target[0]);
+        int length = readHeaders(in, socket);
+        checkMethod(request[0], route);
+        if (length > 0 && !"POST".equals(request[0])) throw badRequest();
+        byte[] body = new byte[length];
+        in.readFully(body);
+        int retry = admit(session, socket, route);
+        OutputStream out = socket.getOutputStream();
+        if (retry > 0) {
+            writeResponse(out, "429 Too Many Requests", JSON, "{\"ok\":false,\"error\":\"发送过于频繁，请 "
+                    + retry + " 秒后再试\",\"retryAfterSec\":" + retry + "}");
+            return;
+        }
+        if ("/".equals(route) || "/login".equals(route)) {
+            writeResponse(out, "200 OK", "text/html; charset=utf-8", LOGIN_HTML.replace("__SESSION__", session.token));
+            return;
+        }
+        String query = target.length > 1 ? target[1] : "";
+        Map<String, String> form = parseForm("GET".equals(request[0]) ? query : new String(body, StandardCharsets.UTF_8));
+        String mobile = form.getOrDefault("mobile", ""), code = form.getOrDefault("code", "");
+        String json;
+        switch (route) {
+            case "/api/status": json = bridge.getAccountSummaryJson(); break;
+            case "/api/qr": json = awaitBridge(session, bridge::requestQrCodeAsync); break;
+            case "/api/qr_poll":
+                json = awaitBridge(session, cb -> bridge.pollQrStatusAsync(form.getOrDefault("token", ""), "", "", cb));
+                break;
+            case "/api/sms_send": json = awaitBridge(session, cb -> bridge.sendSmsLoginCodeAsync(mobile, cb)); break;
+            case "/api/sms_login": json = awaitBridge(session, cb -> bridge.submitSmsLoginAsync(mobile, code, cb)); break;
+            case "/api/mfa_send": json = awaitBridge(session, bridge::sendPendingMfaCodeAsync); break;
+            case "/api/mfa_verify": json = awaitBridge(session, cb -> bridge.verifyPendingMfaCodeAsync(code, cb)); break;
+            default: throw badRequest();
+        }
+        try {
+            writeResponse(out, "200 OK", JSON, json);
+        } finally {
+            if (!"/api/qr".equals(route) && loggedIn(json)) stop(session);
         }
     }
 
@@ -199,19 +367,41 @@ public final class LoginCompanionServer {
         void invoke(DouyinUnityBridge.JsonCallback cb);
     }
 
-    private static String awaitBridge(AsyncBridgeCall call) {
-        CountDownLatch latch = new CountDownLatch(1);
-        AtomicReference<String> ref = new AtomicReference<>("{\"ok\":false,\"error\":\"timeout\"}");
-        call.invoke(json -> {
-            ref.set(json != null ? json : "{}");
-            latch.countDown();
-        });
-        try {
-            latch.await(15, TimeUnit.SECONDS);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
+    private static boolean loggedIn(String json) {
+        try { return new JSONObject(json).optBoolean("loggedIn", false); }
+        catch (Exception ignored) { return false; }
+    }
+
+    // The HTTP handler owns successful login shutdown until its response has been flushed.
+    final class HttpReply implements DouyinUnityBridge.JsonCallback {
+        final Session session;
+        final CompletableFuture<String> response = new CompletableFuture<>();
+
+        HttpReply(Session session) { this.session = session; }
+
+        public void onResult(String json) {
+            // A late success after an HTTP timeout still revokes the original session.
+            if (!response.complete(json == null ? "{}" : json) && loggedIn(json)) stop(session);
         }
-        return ref.get();
+    }
+
+    private String awaitBridge(Session session, AsyncBridgeCall call) throws IOException {
+        HttpReply reply = new HttpReply(session);
+        synchronized (this) {
+            if (current != session) throw new IOException("expired");
+            call.invoke(reply);
+        }
+        try {
+            return reply.response.get(15, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            reply.response.complete("{\"ok\":false,\"error\":\"timeout\"}");
+            return reply.response.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException(e);
+        } catch (java.util.concurrent.ExecutionException e) {
+            throw new IOException(e);
+        }
     }
 
     private static Map<String, String> parseForm(String raw) {
@@ -230,12 +420,19 @@ public final class LoginCompanionServer {
         return map;
     }
 
+    private static void error(Socket socket, String status, String message) throws IOException {
+        writeResponse(socket.getOutputStream(), status, JSON, "{\"ok\":false,\"error\":\"" + message + "\"}");
+    }
+
     private static void writeResponse(OutputStream out, String status, String contentType, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         String header = "HTTP/1.1 " + status + "\r\n"
                 + "Content-Type: " + contentType + "\r\n"
                 + "Content-Length: " + bytes.length + "\r\n"
                 + "Cache-Control: no-store\r\n"
+                + "Referrer-Policy: no-referrer\r\n"
+                + "X-Content-Type-Options: nosniff\r\n"
+                + "X-Frame-Options: DENY\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(header.getBytes(StandardCharsets.US_ASCII));
         out.write(bytes);
@@ -310,7 +507,7 @@ public final class LoginCompanionServer {
             + "async function sendSms(){"
             + "const m=document.getElementById('mobile').value.trim();if(!m){setMsg('请输入手机号');return;}"
             + "setMsg('正在发送验证码...');"
-            + "const r=await fetch('/api/sms_send',{method:'POST',body:'mobile='+encodeURIComponent(m)}).then(x=>x.json());"
+            + "const r=await fetch('/__SESSION__/api/sms_send',{method:'POST',body:'mobile='+encodeURIComponent(m)}).then(x=>x.json());"
             + "if(r.ok){setMsg('验证码已发送，请查看手机短信');}"
             + "else if(r.riskBlocked){setMsg('抖音对短信接口触发了图形风控，请点击上方「伴侣二维码（最稳）」免摘头显登录');showTab(1);}"
             + "else{setMsg(r.message||r.error||'发送失败');}"
@@ -319,14 +516,14 @@ public final class LoginCompanionServer {
             + "const m=document.getElementById('mobile').value.trim(),c=document.getElementById('code').value.trim();"
             + "if(!m||!c){setMsg('请填写手机号和验证码');return;}"
             + "setMsg('正在登录...');"
-            + "const r=await fetch('/api/sms_login',{method:'POST',body:'mobile='+encodeURIComponent(m)+'&code='+encodeURIComponent(c)}).then(x=>x.json());"
-            + "if(r.loggedIn||r.ok){setMsg('登录成功！头显将自动加载你的个人推荐流');}"
+            + "const r=await fetch('/__SESSION__/api/sms_login',{method:'POST',body:'mobile='+encodeURIComponent(m)+'&code='+encodeURIComponent(c)}).then(x=>x.json());"
+            + "if(r.loggedIn||r.ok){clearInterval(pollTimer);setMsg('登录成功！头显将自动加载你的个人推荐流');}"
             + "else if(r.riskBlocked){setMsg('触发滑块风控，请切到「伴侣二维码（最稳）」登录');showTab(1);}"
             + "else{setMsg(r.message||r.error||'登录失败');}"
             + "}"
             + "async function loadQr(){"
             + "if(pollTimer)clearInterval(pollTimer);setMsg('正在获取二维码...');"
-            + "const r=await fetch('/api/qr').then(x=>x.json());"
+            + "const r=await fetch('/__SESSION__/api/qr',{method:'POST'}).then(x=>x.json());"
             + "if(!r.ok||!r.token){setMsg(r.error||'获取二维码失败');return;}"
             + "qrToken=r.token;"
             + "const b64=r.qrcodeBase64||'';"
@@ -336,13 +533,13 @@ public final class LoginCompanionServer {
             + "}"
             + "async function pollQr(){"
             + "if(!qrToken)return;"
-            + "const r=await fetch('/api/qr_poll?token='+encodeURIComponent(qrToken)).then(x=>x.json());"
-            + "if(r.loggedIn||r.status==='confirmed'){clearInterval(pollTimer);setMsg('登录成功！'+(r.nickname?('欢迎 '+r.nickname):'')+' 头显自动同步中');}"
+            + "const r=await fetch('/__SESSION__/api/qr_poll?token='+encodeURIComponent(qrToken)).then(x=>x.json());"
+            + "if(r.loggedIn){clearInterval(pollTimer);setMsg('登录成功！'+(r.nickname?('欢迎 '+r.nickname):'')+' 头显自动同步中');}"
             + "else if(r.status==='scanned'){setMsg('已扫码，请在手机抖音点击确认登录');}"
             + "else if(r.mfaRequired){document.getElementById('mfaBox').className='';document.getElementById('mfaHint').innerText='二次短信验证 ('+(r.mfaMobile||'')+')：';setMsg('请在下方完成二次短信验证');}"
             + "else if(r.status==='expired'){clearInterval(pollTimer);setMsg('二维码已过期，请点击刷新');}"
             + "}"
-            + "async function sendMfa(){const r=await fetch('/api/mfa_send',{method:'POST'}).then(x=>x.json());setMsg(r.ok?'二次短信已发送':(r.error||'发送失败'));}"
-            + "async function verifyMfa(){const c=document.getElementById('mfaCode').value.trim();const r=await fetch('/api/mfa_verify',{method:'POST',body:'code='+encodeURIComponent(c)}).then(x=>x.json());setMsg(r.loggedIn?'二次验证通过，登录成功！':(r.error||'验证失败'));}"
+            + "async function sendMfa(){const r=await fetch('/__SESSION__/api/mfa_send',{method:'POST'}).then(x=>x.json());setMsg(r.ok?'二次短信已发送':(r.error||'发送失败'));}"
+            + "async function verifyMfa(){const c=document.getElementById('mfaCode').value.trim();const r=await fetch('/__SESSION__/api/mfa_verify',{method:'POST',body:'code='+encodeURIComponent(c)}).then(x=>x.json());if(r.loggedIn)clearInterval(pollTimer);setMsg(r.loggedIn?'二次验证通过，登录成功！':(r.error||'验证失败'));}"
             + "</script></body></html>";
 }

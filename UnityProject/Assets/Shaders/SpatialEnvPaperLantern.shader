@@ -56,6 +56,7 @@ Shader "PhotonVR/EnvPaperLantern"
                 float _RibCount;
                 float _EnvAlpha;
             CBUFFER_END
+            half _PhotonEnvExposure;
 
             Varyings vert(Attributes IN)
             {
@@ -104,7 +105,7 @@ Shader "PhotonVR/EnvPaperLantern"
                 glowCol *= (half)(ribShadow * fiber * lerp(0.52, 1.0, poleCap));
                 // Gentle filmic shoulder keeps luminous creamy-gold core while preserving bamboo ribs (never clipped flat white!)
                 glowCol = glowCol / (1.0h + glowCol * 0.46h);
-                return half4(glowCol * (half)saturate(_EnvAlpha), 1.0h);
+                return half4(glowCol * (half)saturate(_EnvAlpha) * _PhotonEnvExposure, 1.0h);
             }
             ENDHLSL
         }

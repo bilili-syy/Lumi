@@ -34,21 +34,32 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Thread-safe Unity Android bridge for personal-use Douyin playback on Meta Quest & PICO.
  * All network calls execute off Unity's main thread and return sanitized JSON payloads.
  * Never logs cookies, tokens, or raw user comments.
  */
-public final class DouyinUnityBridge {
+public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
 
     public interface JsonCallback {
         void onResult(String jsonPayload);
     }
 
+    public interface BytesCallback {
+        void onBytes(byte[] data);
+    }
+
+    private static final int DEFAULT_IMAGE_MAX_DIM = 384;
+    private static final int IMAGE_JPEG_QUALITY = 85;
     private static final Object INIT_LOCK = new Object();
+    private static final Object IMAGE_EXEC_LOCK = new Object();
+    private static volatile ThreadPoolExecutor imageExecutor;
     private static volatile DouyinUnityBridge instance;
     private static volatile String videoQuality = "auto";
     private final Map<String, String> playbackKeys = new ConcurrentHashMap<>();
@@ -72,6 +83,8 @@ public final class DouyinUnityBridge {
     private final LoginCompanionServer loginCompanion;
     private final ExecutorService executor;
     private final ExecutorService browseExecutor;
+    private final ExecutorService searchExecutor;
+    private final AtomicLong searchGen = new AtomicLong(0);
     private final ExecutorService resolveExecutor;
     private final Set<String> seenFeedIds = Collections.synchronizedSet(new HashSet<String>());
     private final Map<String, Aweme> awemeCache = new ConcurrentHashMap<String, Aweme>();
@@ -102,6 +115,11 @@ public final class DouyinUnityBridge {
             t.setDaemon(true);
             return t;
         });
+        this.searchExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "PhotonVR-DouyinSearch");
+            t.setDaemon(true);
+            return t;
+        });
         this.resolveExecutor = Executors.newFixedThreadPool(2, r -> {
             Thread t = new Thread(r, "PhotonVR-DouyinResolve");
             t.setDaemon(true);
@@ -126,19 +144,61 @@ public final class DouyinUnityBridge {
         return instance;
     }
 
+    private static ExecutorService getImageExecutor() {
+        ThreadPoolExecutor exec = imageExecutor;
+        if (exec == null || exec.isShutdown()) {
+            synchronized (IMAGE_EXEC_LOCK) {
+                exec = imageExecutor;
+                if (exec == null || exec.isShutdown()) {
+                    exec = new ThreadPoolExecutor(
+                            2, 2,
+                            30L, TimeUnit.SECONDS,
+                            new LinkedBlockingQueue<Runnable>(64),
+                            r -> {
+                                Thread t = new Thread(r, "PhotonVR-ImageDecode");
+                                t.setDaemon(true);
+                                return t;
+                            });
+                    exec.allowCoreThreadTimeOut(true);
+                    imageExecutor = exec;
+                }
+            }
+        }
+        return exec;
+    }
+
     /**
-     * Decodes Android-supported image formats (WebP, HEIC, PNG, JPEG, GIF) via native BitmapFactory,
-     * optionally downscales to fit maxDim preserving aspect ratio, and encodes to PNG (if alpha) or JPEG (90).
+     * Decodes Android-supported image formats (WebP, HEIC, PNG, JPEG, GIF) via native BitmapFactory
+     * using inSampleSize pre-downsampling + exact downscale to fit maxDim (default 384) preserving aspect ratio,
+     * and encodes to PNG (if alpha) or JPEG (85).
      * Never throws across JNI; returns null on invalid input, OOM, or decode/encode failure.
      */
     public static byte[] transcodeImageToJpeg(byte[] rawBytes, int maxDim) {
         if (rawBytes == null || rawBytes.length == 0) {
             return null;
         }
+        int limit = maxDim > 0 ? maxDim : DEFAULT_IMAGE_MAX_DIM;
         Bitmap decoded = null;
         Bitmap scaled = null;
         try {
-            decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length);
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, bounds);
+            int srcW = bounds.outWidth;
+            int srcH = bounds.outHeight;
+            if (srcW <= 0 || srcH <= 0) {
+                return null;
+            }
+
+            int inSampleSize = 1;
+            int maxSrcSide = Math.max(srcW, srcH);
+            while ((maxSrcSide / (inSampleSize * 2)) >= limit) {
+                inSampleSize *= 2;
+            }
+
+            BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+            decodeOpts.inSampleSize = inSampleSize;
+            decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, decodeOpts);
             if (decoded == null) {
                 return null;
             }
@@ -150,8 +210,8 @@ public final class DouyinUnityBridge {
 
             Bitmap target = decoded;
             int maxSide = Math.max(w, h);
-            if (maxDim > 0 && maxSide > maxDim) {
-                float scale = (float) maxDim / (float) maxSide;
+            if (maxSide > limit) {
+                float scale = (float) limit / (float) maxSide;
                 int dstW = Math.max(1, Math.round(w * scale));
                 int dstH = Math.max(1, Math.round(h * scale));
                 scaled = Bitmap.createScaledBitmap(decoded, dstW, dstH, true);
@@ -163,7 +223,7 @@ public final class DouyinUnityBridge {
             ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(rawBytes.length, 65536));
             boolean hasAlpha = target.hasAlpha();
             Bitmap.CompressFormat fmt = hasAlpha ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG;
-            int quality = hasAlpha ? 100 : 90;
+            int quality = hasAlpha ? 100 : IMAGE_JPEG_QUALITY;
             if (!target.compress(fmt, quality, out)) {
                 return null;
             }
@@ -177,6 +237,31 @@ public final class DouyinUnityBridge {
             }
             if (decoded != null) {
                 try { decoded.recycle(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /**
+     * Asynchronously decodes and downscales image bytes off Unity's main thread on the bounded
+     * PhotonVR-ImageDecode daemon pool. Never throws across JNI; delivers null on invalid/failed input.
+     */
+    public static void transcodeImageToJpegAsync(final byte[] rawBytes, final int maxDim, final BytesCallback cb) {
+        if (cb == null) {
+            return;
+        }
+        final int targetMaxDim = maxDim > 0 ? maxDim : DEFAULT_IMAGE_MAX_DIM;
+        try {
+            getImageExecutor().execute(() -> {
+                byte[] encoded = transcodeImageToJpeg(rawBytes, targetMaxDim);
+                try {
+                    cb.onBytes(encoded);
+                } catch (Throwable ignored) {
+                }
+            });
+        } catch (Throwable ignored) {
+            try {
+                cb.onBytes(null);
+            } catch (Throwable ignored2) {
             }
         }
     }
@@ -292,7 +377,7 @@ public final class DouyinUnityBridge {
             } catch (Exception e) {
                 putError(out, "登录验证失败，请核对验证码后重试");
             }
-            deliver(callback, out);
+            deliverLogin(callback, out);
         });
     }
 
@@ -332,7 +417,7 @@ public final class DouyinUnityBridge {
             } catch (Exception e) {
                 putError(out, "二次验证失败: " + safeError(e));
             }
-            deliver(callback, out);
+            deliverLogin(callback, out);
         });
     }
 
@@ -364,15 +449,114 @@ public final class DouyinUnityBridge {
             } catch (Exception e) {
                 putError(out, "轮询扫码状态失败: " + safeError(e));
             }
-            deliver(callback, out);
+            deliverLogin(callback, out);
         });
     }
 
+    private void deliverLogin(JsonCallback callback, JSONObject result) {
+        // HTTP requests stop their own session after flush. Direct headset logins stop here.
+        if (result.optBoolean("loggedIn", false) && !(callback instanceof LoginCompanionServer.HttpReply)) {
+            loginCompanion.stop();
+        }
+        deliver(callback, result);
+    }
+
+    public void setSearchSchemaProbeEnabled(boolean enabled) {
+        DouyinApi.setSearchSchemaProbeEnabled(enabled);
+    }
+
+    public void cancelSearch() {
+        searchGen.incrementAndGet();
+    }
+
+    private static JSONObject canceledSearch() {
+        JSONObject out = new JSONObject();
+        try { out.put("ok", false).put("canceled", true).put("errorKind", "canceled"); }
+        catch (Exception ignored) {}
+        return out;
+    }
+
     // No session tokens cross the Unity boundary. Only explicit button presses use the write operation.
+    public void searchVideosAsync(String keyword, String cursor, int sortType, int publishTime, JsonCallback callback) {
+        final String kw = keyword == null ? "" : keyword;
+        final String cur = cursor == null ? "" : cursor;
+        final long myGen = searchGen.incrementAndGet();
+        final int session = api.loginSessionVersion();
+        searchExecutor.execute(() -> {
+            if (searchGen.get() != myGen) {
+                deliver(callback, canceledSearch());
+                return;
+            }
+            JSONObject out = new JSONObject();
+            try {
+                if (session != api.loginSessionVersion()) {
+                    putError(out, "登录状态已变化，请重试");
+                    out.put("authExpired", !api.loggedIn());
+                    deliver(callback, searchGen.get() != myGen ? canceledSearch() : out);
+                    return;
+                }
+                out.put("ok", true);
+                executeSearchVideos(out, kw, cur, sortType, publishTime, myGen);
+                if (session != api.loginSessionVersion()) {
+                    out = new JSONObject();
+                    putError(out, "登录状态已变化，请重试");
+                    out.put("authExpired", !api.loggedIn());
+                }
+            } catch (Exception e) {
+                out = new JSONObject();
+                putError(out, "暂时无法获取，请检查网络、登录状态或访问权限");
+                try {
+                    out.put("errorKind", "network");
+                } catch (Exception ignored) {}
+            }
+            deliver(callback, searchGen.get() != myGen ? canceledSearch() : out);
+        });
+    }
+
+    private void executeSearchVideos(JSONObject out, String keyword, String cursor, int sortType, int publishTime, long myGen) throws Exception {
+        // The outer delivery check replaces any stale result, including exceptions, with canceled JSON.
+        if (searchGen.get() != myGen) return;
+        maybeRefreshBrowserCookiesForSearch();
+        JSONObject page = cursor.isEmpty() ? new JSONObject() : new JSONObject(cursor);
+        int offset = page.optInt("offset", 0);
+        if (searchGen.get() != myGen) return;
+        DouyinApi.SearchPageResult results = api.searchVideos(keyword, offset, page.optString("id", ""),
+                page.optString("trace", ""), sortType, publishTime, () -> searchGen.get() != myGen);
+        if (searchGen.get() != myGen || results.canceled) {
+            out.put("ok", false).put("canceled", true).put("errorKind", "canceled");
+            return;
+        }
+        if (results.loginRequired) {
+            putError(out, "请先登录抖音后再搜索");
+            out.put("authExpired", false).put("loginRequired", true).put("errorKind", "login");
+            return;
+        }
+        if (results.verificationRequired) {
+            long cd = results.cooldownSec;
+            out.put("errorKind", "risk").put("cooldownSec", cd);
+            putError(out, cd > 0
+                    ? ("搜索触发抖音安全验证，请 " + cd + " 秒后再试")
+                    : "搜索触发抖音安全验证，请稍后再试");
+            return;
+        }
+        if (results.httpStatus < 200 || results.httpStatus >= 300 || results.statusCode != 0) {
+            out.put("errorKind", "server");
+            putError(out, "搜索暂不可用");
+            return;
+        }
+        out.put("items", serializeAwemeList(results.items, false));
+        out.put("hasMore", results.hasMore && results.nextOffset > offset);
+        out.put("nextCursor", new JSONObject().put("offset", results.nextOffset).put("id", results.searchId).put("trace", results.backtrace).toString());
+    }
+
     public void browseAsync(String section, String value, String cursor, JsonCallback callback) {
         final String sec = section == null ? "" : section;
         final String val = value == null ? "" : value;
         final String cur = cursor == null ? "" : cursor;
+        if (sec.equals("search")) {
+            searchVideosAsync(val, cur, 0, 0, callback);
+            return;
+        }
         final int session = api.loginSessionVersion();
         browseExecutor.execute(() -> {
             JSONObject out = new JSONObject();
@@ -383,7 +567,7 @@ public final class DouyinUnityBridge {
                     deliver(callback, out);
                     return;
                 }
-                boolean guest = sec.equals("hot") || sec.equals("search") || sec.equals("author") || sec.equals("posts") || sec.equals("detail");
+                boolean guest = sec.equals("hot") || sec.equals("author") || sec.equals("posts") || sec.equals("detail");
                 if (!guest && session == 0) {
                     putError(out, "请先登录抖音");
                     out.put("authExpired", true);
@@ -397,9 +581,12 @@ public final class DouyinUnityBridge {
                 }
             } catch (Exception e) {
                 out = new JSONObject();
-                boolean expired = !api.loggedIn() && !(sec.equals("hot") || sec.equals("search") || sec.equals("author") || sec.equals("posts") || sec.equals("detail"));
+                boolean expired = !api.loggedIn() && !(sec.equals("hot") || sec.equals("author") || sec.equals("posts") || sec.equals("detail"));
                 putError(out, expired ? "登录状态已失效，请重新登录" : "暂时无法获取，请检查网络、登录状态或访问权限");
-                try { if (expired) out.put("authExpired", true); } catch (Exception ignored) {}
+                try {
+                    out.put("errorKind", expired ? "auth" : "network");
+                    if (expired) out.put("authExpired", true);
+                } catch (Exception ignored) {}
             }
             deliver(callback, out);
         });
@@ -417,29 +604,6 @@ public final class DouyinUnityBridge {
             JSONArray words = new JSONArray();
             for (String word : api.hotSearchWords(16)) words.put(word);
             out.put("words", words);
-            return;
-        }
-        if (section.equals("search")) {
-            maybeRefreshBrowserCookiesForSearch();
-            JSONObject page = cursor.isEmpty() ? new JSONObject() : new JSONObject(cursor);
-            int offset = page.optInt("offset", 0);
-            DouyinApi.SearchPageResult results = api.searchVideos(value, offset, page.optString("id", ""), page.optString("trace", ""));
-            if (results.loginRequired) {
-                putError(out, "请先登录抖音后再搜索");
-                out.put("authExpired", false);
-                return;
-            }
-            if (results.verificationRequired) {
-                long cd = api.searchCooldownRemainingSec();
-                putError(out, cd > 0
-                        ? ("搜索触发抖音安全验证，请约 " + cd + " 秒后再试，或切换至「当前队列」")
-                        : "搜索触发抖音安全验证，请稍后再试或切换至「当前队列」");
-                return;
-            }
-            if (results.httpStatus < 200 || results.httpStatus >= 300 || results.statusCode != 0) { putError(out, "搜索暂不可用"); return; }
-            out.put("items", serializeAwemeList(results.items, false));
-            out.put("hasMore", results.hasMore && results.nextOffset > offset);
-            out.put("nextCursor", new JSONObject().put("offset", results.nextOffset).put("id", results.searchId).put("trace", results.backtrace).toString());
             return;
         }
         if (section.equals("self") || section.equals("author")) {
@@ -922,8 +1086,16 @@ public final class DouyinUnityBridge {
         streamProxy.stop();
         videoCache.shutdown();
         resolveExecutor.shutdownNow();
+        cancelSearch();
+        searchExecutor.shutdownNow();
         browseExecutor.shutdownNow();
         executor.shutdownNow();
+        synchronized (IMAGE_EXEC_LOCK) {
+            if (imageExecutor != null) {
+                imageExecutor.shutdownNow();
+                imageExecutor = null;
+            }
+        }
     }
 
     private JSONArray serializeAwemeList(List<Aweme> items, boolean updateSeenSet) throws Exception {
@@ -958,8 +1130,13 @@ public final class DouyinUnityBridge {
             obj.put("authorUid", a.authorUid);
             obj.put("authorSecUid", a.authorSecUid);
             obj.put("streamUrl", playableUri);
-            obj.put("width", a.videoWidth > 0 ? a.videoWidth : 1080);
-            obj.put("height", a.videoHeight > 0 ? a.videoHeight : 1920);
+            obj.put("width", Math.max(0, a.videoWidth));
+            obj.put("height", Math.max(0, a.videoHeight));
+            obj.put("isSpatialVideo", a.isSpatialVideo);
+            JSONArray tags = new JSONArray();
+            for (String tag : a.hashtags) tags.put(tag);
+            obj.put("hashtags", tags);
+            obj.put("createTime", a.createTime);
             obj.put("durationMs", a.durationMs);
             obj.put("diggCount", a.diggCount);
             obj.put("commentCount", a.commentCount);

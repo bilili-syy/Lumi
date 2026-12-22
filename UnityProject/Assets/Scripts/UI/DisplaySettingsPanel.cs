@@ -21,21 +21,25 @@ namespace PhotonVR.UI
         [SerializeField] private SpatialGlassButton btnRateAuto;
         [SerializeField] private SpatialGlassButton btnRate72, btnRate80, btnQuality, btnEye;
 
-        [SerializeField] private SpatialGlassButton projectionEntry, projection, stereo, swap, center, rear, autoFormat, returnDisplay;
+        [SerializeField] private SpatialGlassButton projectionEntry, projection, stereo, swap, center, rear, autoFormat, returnDisplay, notThisFormat;
         [SerializeField] private Text formatStatus;
         [SerializeField] private GameObject[] regularControls, projectionControls;
         private bool _formatPage;
         private static readonly string[] ProjectionNames = { "自动", "2D 平面", "2D 曲面", "180° 全景", "360° 全景" };
-        private static readonly string[] StereoNames = { "自动", "单眼", "左右 SBS", "上下 TB" };
+        private static readonly string[] StereoNames = { "自动", "单眼", "左右 3D", "上下 3D" };
 
         public void ConfigureProjection(SpatialGlassButton entry, Text status, SpatialGlassButton mode, SpatialGlassButton layout,
             SpatialGlassButton eyes, SpatialGlassButton resetView, SpatialGlassButton mr, Text hint, SpatialGlassButton automatic,
-            SpatialGlassButton back, Transform plate, SpatialGlassButton close)
+            SpatialGlassButton back, Transform plate, SpatialGlassButton close, SpatialGlassButton notFormat = null)
         {
             projectionEntry = entry; formatStatus = status; projection = mode; stereo = layout; swap = eyes;
-            center = resetView; rear = mr; autoFormat = automatic; returnDisplay = back;
-            projectionControls = new[] { status.transform.parent.gameObject, mode.gameObject, layout.gameObject, eyes.gameObject,
-                resetView.gameObject, mr.gameObject, hint.transform.parent.gameObject, automatic.gameObject, back.gameObject };
+            center = resetView; rear = mr; autoFormat = automatic; returnDisplay = back; notThisFormat = notFormat;
+            var projList = new System.Collections.Generic.List<GameObject> {
+                status.transform.parent.gameObject, mode.gameObject, layout.gameObject, eyes.gameObject,
+                resetView.gameObject, mr.gameObject, hint.transform.parent.gameObject, automatic.gameObject, back.gameObject
+            };
+            if (notFormat != null) projList.Add(notFormat.gameObject);
+            projectionControls = projList.ToArray();
             var normal = new System.Collections.Generic.List<GameObject>();
             foreach (Transform child in transform)
                 if (child != plate && child != close.transform && child != entry.transform && Array.IndexOf(projectionControls, child.gameObject) < 0)
@@ -62,7 +66,15 @@ namespace PhotonVR.UI
             center.Clicked += () => change(4);
             rear.Clicked += () => change(5);
             autoFormat.Clicked += () => change(6);
+            if (notThisFormat != null) notThisFormat.Clicked += () => change(7);
             returnDisplay.Clicked += () => ShowFormat(false);
+        }
+
+        public bool HandleBack()
+        {
+            if (!_formatPage) return false;
+            ShowFormat(false);
+            return true;
         }
 
         private void OnDisable() { if (_formatPage) ShowFormat(false); }
@@ -71,8 +83,11 @@ namespace PhotonVR.UI
         {
             if (!_formatPage) return;
             bool valid = item != null;
-            formatStatus.text = !valid ? "等待视频" : (item.Projection == VideoProjectionMode.Auto && item.Stereo == VideoStereoLayout.Auto ? "自动识别 · " : "当前 · ")
-                + ProjectionNames[(int)item.ResolvedProjection] + "  " + StereoNames[(int)item.ResolvedStereo];
+            string source = !valid ? "等待视频" : item.HasManualFormat ? "手动指定" :
+                item.ChannelFormatHinted ? "频道识别" :
+                item.FormatConfidence == FormatConfidence.Medium ? "建议切换" + UiStrings.Sep + item.FormatBadge : "自动识别";
+            formatStatus.SetCrispText(!valid ? source : source + UiStrings.Sep + ProjectionNames[(int)item.ResolvedProjection]
+                + UiStrings.Sep + StereoNames[(int)item.ResolvedStereo]);
             projection.SetLabel("投影模式   " + ProjectionNames[valid ? (int)item.Projection : 0] + "   ›");
             stereo.SetLabel("立体格式   " + StereoNames[valid ? (int)item.Stereo : 0] + "   ›");
             swap.SetLabel(valid && item.SwapEyes ? "交换左右眼：开" : "交换左右眼：关");
@@ -81,6 +96,12 @@ namespace PhotonVR.UI
             rear.gameObject.SetActive(valid && item.ResolvedProjection == VideoProjectionMode.Equirect180);
             rear.Interactable = fromMr;
             rear.SetLabel(!fromMr ? "后方透视仅限从 MR 进入" : rearActive ? "后方透视：开" : "后方透视：关");
+            if (notThisFormat != null)
+            {
+                bool showNotThisFormat = valid && (item.ChannelFormatHinted ||
+                    (!item.HasManualFormat && (item.IsPanorama || item.ResolvedStereo != VideoStereoLayout.Mono)));
+                notThisFormat.gameObject.SetActive(showNotThisFormat);
+            }
         }
 
         public void ConfigureQuality(SpatialGlassButton quality, SpatialGlassButton eye, SpatialGlassButton rate80)
@@ -201,10 +222,14 @@ namespace PhotonVR.UI
             VideoCompositionSnapshot videoSnap)
         {
             RefreshRatePreference activePref = refreshSnap != null ? refreshSnap.Preference : RefreshRatePreference.Auto;
-            string refreshSummary = refreshSnap != null
+            bool hasActualHz = refreshSnap != null && refreshSnap.ActualHz.HasValue
+                && !float.IsNaN(refreshSnap.ActualHz.Value)
+                && !float.IsInfinity(refreshSnap.ActualHz.Value)
+                && refreshSnap.ActualHz.Value > 0f;
+            string refreshSummary = hasActualHz
                 ? DisplayRefreshRateStatusFormatter.FormatDisplaySummary(refreshSnap)
-                : "刷新率  自动 · 当前 未知";
-            SetText(refreshSummaryLabel, refreshSummary);
+                : "刷新率 " + DisplayRefreshRateStatusFormatter.FormatPreferenceLabel(activePref, includeExperimentalTag: false);
+            refreshSummaryLabel.SetCrispText(refreshSummary);
 
             ApplyRateButton(btnRateAuto, RefreshRatePreference.Auto, activePref, FindOption(rateOptions, RefreshRatePreference.Auto), alwaysInteractable: true);
             ApplyRateButton(btnRate72, RefreshRatePreference.Hz72, activePref, FindOption(rateOptions, RefreshRatePreference.Hz72), alwaysInteractable: false);
@@ -220,7 +245,7 @@ namespace PhotonVR.UI
             string videoSummary = deferredByMenu
                 ? "视频显示  合成层（实验） · 关闭菜单后生效"
                 : VideoCompositionDisplayFormatter.FormatDisplaySummary(videoSnap);
-            SetText(videoSummaryLabel, videoSummary);
+            videoSummaryLabel.SetCrispText(videoSummary);
 
             if (btnVideoCompatible != null)
             {
@@ -252,7 +277,7 @@ namespace PhotonVR.UI
                 btnLiveDirectSurface.SetLabel(liveDirectEnabled ? "直播直出：开（实验）" : "直播直出：关");
             }
 
-            SetText(statusNoticeLabel, BuildStatusNotice(refreshSnap, videoSnap));
+            statusNoticeLabel.SetCrispText(BuildStatusNotice(refreshSnap, videoSnap));
         }
 
         private static RefreshRateOptionState? FindOption(RefreshRateOptionState[] options, RefreshRatePreference pref)
@@ -277,24 +302,7 @@ namespace PhotonVR.UI
             bool experimental = state.HasValue && state.Value.IsExperimental;
             button.Interactable = supported;
             button.IsActive = activePref == option;
-            button.SetLabel(FormatRateButtonLabel(option, experimental));
-        }
-
-        private static string FormatRateButtonLabel(RefreshRatePreference option, bool experimental)
-        {
-            switch (option)
-            {
-                case RefreshRatePreference.Hz72:
-                    return "72 Hz";
-                case RefreshRatePreference.Hz80:
-                    return "80 Hz";
-                case RefreshRatePreference.Hz90:
-                    return experimental ? "90 Hz(实验)" : "90 Hz";
-                case RefreshRatePreference.Hz120:
-                    return experimental ? "120 Hz(实验)" : "120 Hz";
-                default:
-                    return "自动";
-            }
+            button.SetLabel(DisplayRefreshRateStatusFormatter.FormatPreferenceLabel(option, experimental));
         }
 
         private static string BuildStatusNotice(RefreshRateSnapshot refreshSnap, VideoCompositionSnapshot videoSnap)
@@ -334,7 +342,7 @@ namespace PhotonVR.UI
                 }
                 else if (!string.IsNullOrEmpty(videoSnap.FallbackReason))
                 {
-                    videoMsg = "已回退兼容：" + videoSnap.FallbackReason;
+                    videoMsg = "已回退至兼容模式";
                 }
             }
             else if (videoSnap != null && (videoSnap.CylinderExperimentalEnabled || videoSnap.LiveDirectSurfaceEnabled))
@@ -344,19 +352,11 @@ namespace PhotonVR.UI
 
             if (!string.IsNullOrEmpty(rateMsg) && !string.IsNullOrEmpty(videoMsg))
             {
-                return rateMsg + " · " + videoMsg;
+                return rateMsg + UiStrings.Sep + videoMsg;
             }
             if (!string.IsNullOrEmpty(videoMsg)) return videoMsg;
             if (!string.IsNullOrEmpty(rateMsg)) return rateMsg;
             return "实验功能默认关闭 · 冲突或异常时自动回退兼容渲染";
-        }
-
-        private static void SetText(Text target, string value)
-        {
-            if (target == null) return;
-            if (string.Equals(target.text, value, StringComparison.Ordinal)) return;
-            target.text = value;
-            target.GetComponent<SpatialCrispText>()?.Sync(force: false);
         }
     }
 }

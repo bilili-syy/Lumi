@@ -24,15 +24,17 @@ namespace PhotonVR.UI
         private const float CardDistanceMeters = 1.50f;
         private const float CardWidthMeters = 0.52f;
         private const float CardHeightMeters = 0.74f;
-        private const int CommentTextRenderQueue = 3162;
-        private const float CanvasOversample = 2.0f; // 0.0005 m per canvas unit
+        private const int CommentTextRenderQueue = UiLayer.ModalText;
+        private const float CanvasOversample = UiType.Oversample; // 0.0005 m per canvas unit
         private const float RowHorizontalInset = 34f; // R19: text sits inside a rounded row card
         private const float RowTopPad = 22f;
         private const float RowAuthorBodyGap = 8f;
         private const float RowBottomPad = 34f; // includes the 12px gap between cards
         private const float RowCardGap = 12f;
         private const float RowCardInset = 8f;
-        private const float ExpandButtonHeight = 46f;
+        private const float ExpandButtonWidth = 132f * CanvasOversample;
+        private const float ExpandButtonHeight = 36f * CanvasOversample;
+        private const float ExpandHitHeight = UiHit.MinH * 1000f * CanvasOversample;
         private const float ScrollStepCanvasPx = 180f; // ~90 mm per notch
         private const int CollapseGraphemeLimit = 56;
         private const int CollapseLineLimit = 3;
@@ -138,9 +140,9 @@ namespace PhotonVR.UI
 
         private void Awake()
         {
-            ApplyCommentTextStyle(headerLabel, new Color(0.953f, 0.965f, 0.980f, 1f));
-            ApplyCommentTextStyle(bodyLabel, new Color(0.90f, 0.94f, 0.98f, 0.94f));
-            ApplyCommentTextStyle(footerLabel, new Color(0.72f, 0.78f, 0.85f, 0.92f));
+            ApplyCommentTextStyle(headerLabel, UiColor.TextPrimary);
+            ApplyCommentTextStyle(bodyLabel, UiColor.TextPrimary);
+            ApplyCommentTextStyle(footerLabel, UiColor.TextSecondary);
             if (bodyLabel != null) bodyLabel.supportRichText = false;
             if (headerLabel != null) headerLabel.supportRichText = false;
             if (footerLabel != null) footerLabel.supportRichText = false;
@@ -148,13 +150,13 @@ namespace PhotonVR.UI
             if (btnClose != null)
             {
                 Text t = btnClose.GetComponentInChildren<Text>(true);
-                ApplyCommentTextStyle(t, new Color(0.953f, 0.965f, 0.980f, 1f));
+                ApplyCommentTextStyle(t, UiColor.TextPrimary);
                 btnClose.Clicked += HandleCloseClicked;
             }
             if (btnAction != null)
             {
                 Text t = btnAction.GetComponentInChildren<Text>(true);
-                ApplyCommentTextStyle(t, new Color(0.953f, 0.965f, 0.980f, 1f));
+                ApplyCommentTextStyle(t, UiColor.TextPrimary);
                 btnAction.Clicked += HandleActionClicked;
                 btnAction.gameObject.SetActive(false);
             }
@@ -486,7 +488,7 @@ namespace PhotonVR.UI
             }
 
             _isLoading = true;
-            ShowStatusText("正在加载评论…");
+            ShowStatusText(UiStrings.LoadingComments);
             UpdateHeaderAndFooter();
 
             _loadCts = new CancellationTokenSource();
@@ -503,7 +505,7 @@ namespace PhotonVR.UI
                 _isLoading = false;
                 if (page == null || !page.Ok)
                 {
-                    _errorMessage = page != null && !string.IsNullOrEmpty(page.ErrorMessage) ? page.ErrorMessage : "评论加载失败，请重试";
+                    _errorMessage = page != null && !string.IsNullOrEmpty(page.ErrorMessage) ? page.ErrorMessage : UiStrings.LoadCommentsFailed;
                     ShowStatusText(_errorMessage);
                     UpdateHeaderAndFooter();
                     return;
@@ -534,7 +536,7 @@ namespace PhotonVR.UI
                 if (capturedSeq == _openSeq && _activeMediaId == capturedId && IsOpen)
                 {
                     _isLoading = false;
-                    _errorMessage = "评论加载失败，请重试";
+                    _errorMessage = UiStrings.LoadCommentsFailed;
                     ShowStatusText(_errorMessage);
                     UpdateHeaderAndFooter();
                 }
@@ -567,7 +569,7 @@ namespace PhotonVR.UI
                 _isLoadingMore = false;
                 if (page == null || !page.Ok)
                 {
-                    _errorMessage = page != null && !string.IsNullOrEmpty(page.ErrorMessage) ? page.ErrorMessage : "加载更多失败";
+                    _errorMessage = page != null && !string.IsNullOrEmpty(page.ErrorMessage) ? page.ErrorMessage : UiStrings.LoadMoreFailed;
                     UpdateHeaderAndFooter();
                     return;
                 }
@@ -604,7 +606,7 @@ namespace PhotonVR.UI
                 if (capturedSeq == _openSeq && _activeMediaId == capturedId && IsOpen)
                 {
                     _isLoadingMore = false;
-                    _errorMessage = "加载更多失败";
+                    _errorMessage = UiStrings.LoadMoreFailed;
                     UpdateHeaderAndFooter();
                 }
             }
@@ -723,8 +725,8 @@ namespace PhotonVR.UI
             _rowHeights.Clear();
             float cursorY = 0f;
             float scaleMult = Mathf.Clamp(SpatialCrispText.GlobalScaleMultiplier, 0.85f, 1.35f);
-            int authorSize = Mathf.RoundToInt(21f * CanvasOversample);
-            int bodySize = Mathf.RoundToInt(23f * CanvasOversample);
+            int authorSize = UiType.WorldSize(UiType.Caption);
+            int bodySize = UiType.WorldSize(UiType.Caption);
 
             for (int i = 0; i < _comments.Count; i++)
             {
@@ -736,7 +738,7 @@ namespace PhotonVR.UI
 
                 float authorH = MeasureHeight(measurer.AuthorText, measurer.AuthorCrisp, authorLine, authorSize, innerW, scaleMult);
                 float bodyH = MeasureHeight(measurer.BodyText, measurer.BodyCrisp, displayBody, bodySize, innerW, scaleMult);
-                float expandH = expandable ? (ExpandButtonHeight + 8f) : 0f;
+                float expandH = expandable ? (ExpandHitHeight + 8f) : 0f;
                 float rowH = RowTopPad + authorH + RowAuthorBodyGap + bodyH + expandH + RowBottomPad;
 
                 _rowTops.Add(cursorY);
@@ -761,8 +763,8 @@ namespace PhotonVR.UI
             float viewportH = Mathf.Max(200f, _viewportRect.rect.height);
             float innerW = Mathf.Max(120f, viewportW - RowHorizontalInset * 2f);
             float scaleMult = Mathf.Clamp(SpatialCrispText.GlobalScaleMultiplier, 0.85f, 1.35f);
-            int authorSize = Mathf.RoundToInt(21f * CanvasOversample);
-            int bodySize = Mathf.RoundToInt(23f * CanvasOversample);
+            int authorSize = UiType.WorldSize(UiType.Caption);
+            int bodySize = UiType.WorldSize(UiType.Caption);
 
             _contentRect.anchoredPosition = new Vector2(0f, _scrollPx);
 
@@ -833,9 +835,8 @@ namespace PhotonVR.UI
                 if (expandable)
                 {
                     float btnTop = bodyTop + bodyH + 6f;
-                    row.ExpandRect.anchoredPosition = new Vector2(RowHorizontalInset + 84f, -(btnTop + ExpandButtonHeight * 0.5f));
-                    row.ExpandLabel.text = expanded ? "收起" : "展开全文";
-                    row.ExpandLabel.GetComponent<SpatialCrispText>()?.Sync(force: false);
+                    row.ExpandRect.anchoredPosition = new Vector2(RowHorizontalInset + ExpandButtonWidth * .5f, -(btnTop + ExpandHitHeight * 0.5f));
+                    row.ExpandLabel.SetCrispText(expanded ? "收起" : "展开全文");
                 }
             }
         }
@@ -923,18 +924,19 @@ namespace PhotonVR.UI
             if (cardShader != null)
             {
                 cardMat = new Material(cardShader);
-                cardMat.SetColor("_TintColor", new Color(0.62f, 0.62f, 0.64f, 0.075f));
+                cardMat.SetColor("_TintColor", UiColor.SurfaceCard);
+                cardMat.SetColor("_RimColor", UiColor.Rim);
                 cardMat.SetFloat("_BorderWidth", 0.004f);
                 cardMat.SetFloat("_UseBackdrop", 0f);
-                cardMat.SetFloat("_CornerRadius", 0.16f);
-                cardMat.renderQueue = 3150;
+                cardMat.SetFloat("_CornerRadius", UiRadius.Card);
+                cardMat.renderQueue = UiLayer.Modal + 5;
                 card.GetComponent<MeshRenderer>().sharedMaterial = cardMat;
             }
             else card.SetActive(false);
             card.SetActive(false); // R20: Photon rows are flat, no per-row card
 
-            var author = MakeLabel("Author", 42, new Color(0.67f, 0.68f, 0.71f, 0.96f), out var authorRect, out var authorCrisp);
-            var body = MakeLabel("Body", 46, new Color(0.96f, 0.96f, 0.97f, 0.99f), out var bodyRect, out var bodyCrisp);
+            var author = MakeLabel("Author", UiType.WorldSize(UiType.Caption), UiColor.TextSecondary, out var authorRect, out var authorCrisp);
+            var body = MakeLabel("Body", UiType.WorldSize(UiType.Caption), UiColor.TextPrimary, out var bodyRect, out var bodyCrisp);
 
             // Inline expand/collapse pill for long comments (> 3 lines)
             var expandObj = new GameObject("Btn_ExpandRow_" + index, typeof(RectTransform));
@@ -944,10 +946,10 @@ namespace PhotonVR.UI
             expandRect.anchorMin = new Vector2(0f, 1f);
             expandRect.anchorMax = new Vector2(0f, 1f);
             expandRect.pivot = new Vector2(0.5f, 0.5f);
-            expandRect.sizeDelta = new Vector2(168f, ExpandButtonHeight);
+            expandRect.sizeDelta = new Vector2(ExpandButtonWidth, ExpandButtonHeight);
 
             var col = expandObj.AddComponent<BoxCollider>();
-            col.size = new Vector3(168f, ExpandButtonHeight, 30f);
+            col.size = new Vector3(ExpandButtonWidth, ExpandHitHeight, 30f);
 
             var visual = new GameObject("VisualRoot");
             visual.layer = layer;
@@ -958,7 +960,7 @@ namespace PhotonVR.UI
             bg.layer = layer;
             bg.transform.SetParent(visual.transform, false);
             bg.transform.localPosition = new Vector3(0f, 0f, 2f);
-            bg.transform.localScale = new Vector3(168f, ExpandButtonHeight, 1f);
+            bg.transform.localScale = new Vector3(ExpandButtonWidth, ExpandButtonHeight, 1f);
             Destroy(bg.GetComponent<Collider>());
             EnsureExpandButtonMaterial();
             var bgMr = bg.GetComponent<MeshRenderer>();
@@ -972,25 +974,23 @@ namespace PhotonVR.UI
             lblRect.anchorMax = Vector2.one;
             lblRect.offsetMin = Vector2.zero;
             lblRect.offsetMax = Vector2.zero;
-            lblRect.sizeDelta = new Vector2(168f, ExpandButtonHeight);
+            lblRect.sizeDelta = new Vector2(ExpandButtonWidth, ExpandButtonHeight);
             var expandLabel = lblObj.AddComponent<Text>();
             expandLabel.text = "展开全文";
-            expandLabel.fontSize = 36;
+            expandLabel.fontSize = UiType.WorldSize(UiType.Caption);
             expandLabel.alignment = TextAnchor.MiddleCenter;
             expandLabel.supportRichText = false;
             expandLabel.raycastTarget = false;
-            ApplyCommentTextStyle(expandLabel, new Color(0.72f, 0.92f, 1f, 0.98f));
+            ApplyCommentTextStyle(expandLabel, UiColor.TextPrimary);
             lblObj.AddComponent<SpatialCrispText>();
 
             var btn = expandObj.AddComponent<SpatialGlassButton>();
             btn.Configure(
                 bgMr, expandLabel, "展开全文",
-                accentActiveColor: new Color(0.26f, 0.34f, 0.44f, 0.72f),
-                aspectRatio: 168f / ExpandButtonHeight,
-                cornerRadius: 0.44f,
-                customNormalTint: new Color(0.18f, 0.24f, 0.32f, 0.48f),
-                customHoverTint: new Color(0.28f, 0.36f, 0.46f, 0.74f),
-                renderQueue: 3152,
+                UiButtonStyle.Secondary,
+                aspectRatio: ExpandButtonWidth / ExpandButtonHeight,
+                cornerRadius: UiRadius.Control,
+                renderQueue: UiLayer.ModalControl,
                 borderWidth: 0.01f,
                 visualChild: visual.transform);
 
@@ -1035,7 +1035,7 @@ namespace PhotonVR.UI
                 _expandBtnMat = new Material(sh != null ? sh : Shader.Find("Universal Render Pipeline/Unlit"));
             }
             _expandBtnMat.SetFloat("_UseBackdrop", 0f);
-            _expandBtnMat.renderQueue = 3152;
+            _expandBtnMat.renderQueue = UiLayer.ModalControl;
         }
 
         private void HideAllRows()
@@ -1052,8 +1052,7 @@ namespace PhotonVR.UI
             if (bodyLabel == null) return;
             bodyLabel.gameObject.SetActive(true);
             bodyLabel.alignment = TextAnchor.MiddleCenter;
-            bodyLabel.text = message ?? "";
-            bodyLabel.GetComponent<SpatialCrispText>()?.Sync(force: false);
+            bodyLabel.SetCrispText(message);
         }
 
         private void HideStatusText()
@@ -1065,13 +1064,15 @@ namespace PhotonVR.UI
 
         private void UpdateHeaderAndFooter()
         {
+            // Keep the single-line footer clear of the load-more button at caption size.
+            const string compactHints = UiStrings.ScrollHint + UiStrings.Sep + "B 关闭";
             if (_isLiveChatMode)
             {
                 if (headerLabel != null)
                 {
-                    headerLabel.text = _liveViewerCount > 0
-                        ? $"直播聊天 · {CompactLikes(_liveViewerCount)}人"
-                        : "直播聊天";
+                    headerLabel.SetCrispText(_liveViewerCount > 0
+                        ? "直播聊天" + UiStrings.Sep + UiFormat.Count(_liveViewerCount) + "人"
+                        : "直播聊天");
                 }
 
                 bool scrolledUp = _comments.Count > 0 && (_maxScrollPx - _scrollPx) > LiveAutoScrollThresholdPx;
@@ -1089,12 +1090,12 @@ namespace PhotonVR.UI
                 {
                     if (_comments.Count > 0)
                     {
-                        string status = scrolledUp ? "已暂停自动滚动" : "实时滚动中";
-                        footerLabel.text = $"{status}  ·  共 {_comments.Count} 条  ·  右摇杆滚动";
+                        string status = scrolledUp ? "暂停滚动" : "实时滚动";
+                        footerLabel.SetCrispText($"{status}{UiStrings.Sep}{_comments.Count} 条{UiStrings.Sep}{compactHints}");
                     }
                     else
                     {
-                        footerLabel.text = "实时聊天已连接  ·  点击空白或 × 关闭";
+                        footerLabel.SetCrispText("实时聊天已连接" + UiStrings.Sep + UiStrings.CloseHint);
                     }
                 }
                 return;
@@ -1104,15 +1105,15 @@ namespace PhotonVR.UI
             {
                 if (_totalCommentCount > 0 && _totalCommentCount > _comments.Count)
                 {
-                    headerLabel.text = $"评论 ({_comments.Count} / {_totalCommentCount})";
+                    headerLabel.SetCrispText($"评论（{_comments.Count} / {_totalCommentCount}）");
                 }
                 else if (_comments.Count > 0)
                 {
-                    headerLabel.text = $"评论 ({_comments.Count})";
+                    headerLabel.SetCrispText($"评论（{_comments.Count}）");
                 }
                 else
                 {
-                    headerLabel.text = "评论";
+                    headerLabel.SetCrispText("评论");
                 }
             }
 
@@ -1123,12 +1124,12 @@ namespace PhotonVR.UI
                 btnAction.gameObject.SetActive(showRetry || showMore);
                 if (showRetry)
                 {
-                    btnAction.SetLabel(_comments.Count > 0 ? "重试加载更多" : "重试加载");
+                    btnAction.SetLabel(_comments.Count > 0 ? "重试加载更多" : UiStrings.Retry);
                     btnAction.Interactable = true;
                 }
                 else if (showMore)
                 {
-                    btnAction.SetLabel(_isLoadingMore ? "加载中…" : "加载更多评论");
+                    btnAction.SetLabel(_isLoadingMore ? UiStrings.Loading : "加载更多评论");
                     btnAction.Interactable = !_isLoadingMore;
                 }
             }
@@ -1153,18 +1154,12 @@ namespace PhotonVR.UI
                     }
                     if (last >= first)
                     {
-                        string range = _maxScrollPx > 1f ? $"第 {first}–{last} / {_comments.Count} 条" : $"共 {_comments.Count} 条";
-                        footerLabel.text = $"右摇杆滚动  ·  {range}  ·  × 关闭";
-                    }
-                    else
-                    {
-                        footerLabel.text = "右摇杆滚动  ·  点击空白或 × 关闭";
+                        string range = _maxScrollPx > 1f ? $"{first}–{last}/{_comments.Count} 条" : $"共 {_comments.Count} 条";
+                        footerLabel.SetCrispText(range + UiStrings.Sep + compactHints);
+                        return;
                     }
                 }
-                else
-                {
-                    footerLabel.text = "右摇杆滚动  ·  点击空白或 × 关闭";
-                }
+                footerLabel.SetCrispText(UiStrings.ScrollHint + UiStrings.Sep + UiStrings.CloseHint);
             }
         }
 
@@ -1194,12 +1189,8 @@ namespace PhotonVR.UI
         {
             string author = TruncateGraphemes((c.Author ?? "匿名用户").Replace('\r', ' ').Replace('\n', ' ').Trim(), 16);
             if (string.IsNullOrEmpty(author)) author = "匿名用户";
-            return c.LikeCount > 0 ? $"{author}  ·  {CompactLikes(c.LikeCount)}" : author;
+            return c.LikeCount > 0 ? author + UiStrings.Sep + UiFormat.Count(c.LikeCount) : author;
         }
-
-        private static string CompactLikes(long n) =>
-            n >= 100000000 ? (n / 100000000d).ToString("0.#") + "亿" :
-            n >= 10000 ? (n / 10000d).ToString("0.#") + "万" : n.ToString();
 
         private static string SanitizePlainBody(string raw)
         {
@@ -1251,38 +1242,9 @@ namespace PhotonVR.UI
             Vector3 eyePos = _mainCamera.transform.position;
             if (TryRestoreUserPlacement()) return;
             if (TryDockBesideScreen(eyePos, out chosenYawDeg, out relAngleDeg, out bothEyesInMargin, out closeBtnVisible)) return;
-            Vector3 gazeForward = _mainCamera.transform.forward;
-            if (gazeForward.sqrMagnitude < 0.0001f) gazeForward = Vector3.forward;
-            gazeForward.Normalize();
-
-            Vector3 flatForward = Vector3.ProjectOnPlane(gazeForward, Vector3.up);
-            if (flatForward.sqrMagnitude < 0.001f) flatForward = Vector3.forward;
-            flatForward.Normalize();
-
-            float gazePitchDeg = Mathf.Asin(Mathf.Clamp(gazeForward.y, -0.82f, 0.82f)) * Mathf.Rad2Deg;
-            float clampedPitchDeg = Mathf.Clamp(gazePitchDeg, -38f, 38f);
-            Quaternion baseEyeNoRoll = Quaternion.LookRotation(flatForward, Vector3.up) * Quaternion.Euler(-clampedPitchDeg, 0f, 0f);
-
-            for (int i = 0; i < CandidateYawOffsetsDeg.Length; i++)
-            {
-                float yaw = CandidateYawOffsetsDeg[i];
-                Quaternion dirRot = baseEyeNoRoll * Quaternion.Euler(0f, yaw, 0f);
-                Vector3 dir = (dirRot * Vector3.forward).normalized;
-                Vector3 pos = eyePos + dir * CardDistanceMeters;
-                Quaternion rot = Quaternion.LookRotation(dir, Vector3.up);
-
-                drawerRoot.transform.position = pos;
-                drawerRoot.transform.rotation = rot;
-                drawerRoot.transform.localScale = Vector3.one;
-
-                bool allOk = CheckBothEyesViewportMargin(drawerRoot.transform, out bool closeOk);
-                chosenYawDeg = yaw;
-                relAngleDeg = Vector3.Angle(gazeForward, (pos - eyePos).normalized);
-                bothEyesInMargin = allOk;
-                closeBtnVisible = closeOk;
-
-                if (allOk && closeOk) break;
-            }
+            ModalPlacement.PlaceInFov(_mainCamera, drawerRoot.transform, btnClose != null ? btnClose.transform : null,
+                CardDistanceMeters, CardWidthMeters, CardHeightMeters, CandidateYawOffsetsDeg,
+                out chosenYawDeg, out relAngleDeg, out bothEyesInMargin, out closeBtnVisible);
         }
 
         // R20: like Photon, the comment card belongs to the player: it always stands upright beside the
@@ -1315,89 +1277,6 @@ namespace PhotonVR.UI
             if (_mainCamera == null || drawerRoot == null) return;
             if (TryRestoreUserPlacement()) return;
             TryDockBesideScreen(_mainCamera.transform.position, out _, out _, out _, out _);
-        }
-
-        private bool CheckBothEyesViewportMargin(Transform cardRoot, out bool closeBtnOk)
-        {
-            closeBtnOk = true;
-            if (_mainCamera == null) return true;
-
-            float hw = CardWidthMeters * 0.5f;
-            float hh = CardHeightMeters * 0.5f;
-            Vector3[] cardCorners =
-            {
-                cardRoot.TransformPoint(new Vector3(-hw, -hh, 0f)),
-                cardRoot.TransformPoint(new Vector3( hw, -hh, 0f)),
-                cardRoot.TransformPoint(new Vector3(-hw,  hh, 0f)),
-                cardRoot.TransformPoint(new Vector3( hw,  hh, 0f))
-            };
-
-            Vector3[] closeCorners = null;
-            if (btnClose != null)
-            {
-                Transform ct = btnClose.transform;
-                float cw = 0.042f;
-                closeCorners = new[]
-                {
-                    ct.TransformPoint(new Vector3(-cw, -cw, 0f)),
-                    ct.TransformPoint(new Vector3( cw, -cw, 0f)),
-                    ct.TransformPoint(new Vector3(-cw,  cw, 0f)),
-                    ct.TransformPoint(new Vector3( cw,  cw, 0f))
-                };
-            }
-
-            if (_mainCamera.stereoEnabled)
-            {
-                bool leftOk = CheckEyePoints(
-                    _mainCamera.GetStereoViewMatrix(Camera.StereoscopicEye.Left),
-                    _mainCamera.GetStereoProjectionMatrix(Camera.StereoscopicEye.Left),
-                    cardCorners, closeCorners, out bool leftCloseOk);
-                bool rightOk = CheckEyePoints(
-                    _mainCamera.GetStereoViewMatrix(Camera.StereoscopicEye.Right),
-                    _mainCamera.GetStereoProjectionMatrix(Camera.StereoscopicEye.Right),
-                    cardCorners, closeCorners, out bool rightCloseOk);
-                closeBtnOk = leftCloseOk && rightCloseOk;
-                return leftOk && rightOk;
-            }
-            return CheckEyePoints(
-                _mainCamera.worldToCameraMatrix,
-                _mainCamera.projectionMatrix,
-                cardCorners, closeCorners, out closeBtnOk);
-        }
-
-        private static bool CheckEyePoints(Matrix4x4 view, Matrix4x4 proj, Vector3[] cardPts, Vector3[] closePts, out bool closeOk)
-        {
-            closeOk = true;
-            Matrix4x4 vp = proj * view;
-            const float maxNdc = 0.90f;
-
-            for (int i = 0; i < cardPts.Length; i++)
-            {
-                if (!PointInNdcMargin(view, vp, cardPts[i], maxNdc)) return false;
-            }
-            if (closePts != null)
-            {
-                for (int i = 0; i < closePts.Length; i++)
-                {
-                    if (!PointInNdcMargin(view, vp, closePts[i], maxNdc))
-                    {
-                        closeOk = false;
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-
-        private static bool PointInNdcMargin(Matrix4x4 view, Matrix4x4 vp, Vector3 worldPt, float maxNdc)
-        {
-            Vector3 viewPt = view.MultiplyPoint(worldPt);
-            if (viewPt.z >= -0.05f) return false;
-            Vector4 clip = vp * new Vector4(worldPt.x, worldPt.y, worldPt.z, 1f);
-            if (clip.w <= 0.0001f) return false;
-            float ndcX = clip.x / clip.w;
-            float ndcY = clip.y / clip.w;
-            return Mathf.Abs(ndcX) <= maxNdc && Mathf.Abs(ndcY) <= maxNdc;
         }
 
         private void HandleCloseClicked()

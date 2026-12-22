@@ -59,6 +59,7 @@ Shader "PhotonVR/EnvLakeWater"
                 half4 _LanternColor;
                 float _EnvAlpha;
             CBUFFER_END
+            half _PhotonEnvExposure;
 
             Varyings vert(Attributes IN)
             {
@@ -124,7 +125,7 @@ Shader "PhotonVR/EnvLakeWater"
                 // Smoothly blend distant water edge into horizon sky so zero hard circular boundary ever shows
                 float horizonFade = smoothstep(26.0, 50.0, dist);
                 col = lerp(col, skyRefl * 0.72h, (half)horizonFade);
-                return half4(col * (half)saturate(_EnvAlpha), 1.0h);
+                return half4(col * (half)saturate(_EnvAlpha) * _PhotonEnvExposure, 1.0h);
             }
             ENDHLSL
         }

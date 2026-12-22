@@ -5,6 +5,18 @@ using UnityEngine.UI;
 
 namespace PhotonVR.UI
 {
+    public static class SpatialTextExtensions
+    {
+        public static void SetCrispText(this Text label, string value, bool forceSync = false)
+        {
+            if (label == null) return;
+            value = value ?? string.Empty;
+            if (!string.Equals(label.text, value, StringComparison.Ordinal)) label.text = value;
+            else if (!forceSync) return;
+            label.GetComponent<SpatialCrispText>()?.Sync(forceSync);
+        }
+    }
+
     /// <summary>
     /// R14 Crisp SDF Text Renderer bridging existing UnityEngine.UI.Text slots to DynamicOS TextMeshPro SDF.
     /// - Keeps UnityEngine.UI.Text as the authoritative data model (text, color, fontSize, alignment, layout) so zero
@@ -271,12 +283,12 @@ namespace PhotonVR.UI
 
         private int ResolveTargetRenderQueue()
         {
-            if (useOutline && gameObject.layer == 0) return 3000;
+            if (useOutline && gameObject.layer == 0) return UiLayer.Screen;
             if (_source != null && _source.material != null && _source.material != Canvas.GetDefaultCanvasMaterial())
             {
                 return _source.material.renderQueue;
             }
-            return gameObject.layer == 5 ? 3135 : 3000;
+            return gameObject.layer == 5 ? UiLayer.HudText : UiLayer.Screen;
         }
 
         private static TextAlignmentOptions ConvertAlignment(TextAnchor anchor)

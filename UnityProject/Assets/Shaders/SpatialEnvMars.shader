@@ -5,6 +5,7 @@ Shader "PhotonVR/SpatialEnvMars"
         _MainTex ("Jezero ridge", 2D) = "white" {}
         _Dust ("Regolith", 2D) = "white" {}
         _EnvAlpha ("Visibility", Float) = 1
+        _Exposure ("Exposure", Range(0.2, 1.2)) = 0.68
         _Mode ("Surface", Float) = 0
         _Cull ("Cull", Float) = 2
     }
@@ -22,8 +23,10 @@ Shader "PhotonVR/SpatialEnvMars"
             TEXTURE2D(_MainTex); SAMPLER(sampler_MainTex);
             TEXTURE2D(_Dust); SAMPLER(sampler_Dust);
             CBUFFER_START(UnityPerMaterial)
-                half _EnvAlpha, _Mode, _Cull;
+                half _EnvAlpha, _Mode, _Cull, _Exposure;
             CBUFFER_END
+            half _PhotonEnvExposure;
+            float3 MarsSunDirection() { return normalize(float3(-.85, .37, -.38)); }
             struct Attributes { float4 vertex:POSITION; float3 normal:NORMAL; half4 color:COLOR; float2 uv:TEXCOORD0; UNITY_VERTEX_INPUT_INSTANCE_ID };
             struct Varyings { float4 pos:SV_POSITION; float3 p:TEXCOORD0; half3 color:TEXCOORD1; float2 uv:TEXCOORD2; UNITY_VERTEX_OUTPUT_STEREO };
             Varyings vert(Attributes v)
@@ -34,7 +37,7 @@ Shader "PhotonVR/SpatialEnvMars"
                 o.pos = TransformObjectToHClip(v.vertex.xyz);
                 o.p = v.vertex.xyz;
                 o.uv = v.uv;
-                half sun = saturate(dot(v.normal, half3(-.69h,.46h,.55h)));
+                half sun = saturate(dot(v.normal, MarsSunDirection()));
                 o.color = v.color.rgb * (half3(.29h,.27h,.32h) + sun * half3(1.15h,1.05h,.87h));
                 if (_Mode < 1.5h) o.color = v.color.rrr;
                 return o;
@@ -62,16 +65,16 @@ Shader "PhotonVR/SpatialEnvMars"
                     if (_Mode < .5h)
                     {
                         half3 haze = lerp(half3(.395h,.196h,.082h),half3(.066h,.052h,.069h), smoothstep(.24,.95,lat));
-                        c = lerp(c,haze,smoothstep(.24,.47,lat));
-                        float r = length(d - normalize(float3(-.69,.46,.55)));
-                        c += half3(.44h,.52h,.73h) * (rcp(1+52*r*r)+.39*rcp(1+475*r*r));
+                        c = lerp(c,haze,smoothstep(.10,.38,lat));
+                        float r = length(d - MarsSunDirection());
+                        c += .45h * half3(.44h,.52h,.73h) * (rcp(1+52*r*r)+.39*rcp(1+475*r*r));
                         c += 1-smoothstep(.010,.013,r);
                     }
                     else
                     {
                         half3 dust = SAMPLE_TEXTURE2D(_Dust, sampler_Dust, i.p.xz * .19).rgb;
                         half3 grit = SAMPLE_TEXTURE2D(_Dust, sampler_Dust, i.p.zx * .82).rgb;
-                        half3 ground = dust * (.65h + .92h*grit.r) * i.color.r;
+                        half3 ground = dust * (.80h + .40h * grit.r) * i.color.r;
                         c = lerp(ground,c,smoothstep(-.62,-.29,lat));
                         c *= lerp(1,i.color.r,smoothstep(-.62,-.34,lat));
                     }
@@ -79,10 +82,14 @@ Shader "PhotonVR/SpatialEnvMars"
                 else if (_Mode < 2.5h)
                 {
                     half rock = SAMPLE_TEXTURE2D(_Dust,sampler_Dust,i.uv).r;
-                    c = i.color * (.21h + 2.0h * rock);
+                    c = i.color * (.30h + 1.1h * rock);
                 }
                 else c = i.color;
-                return half4(c * _EnvAlpha * .89h,1);
+                // Unit slope at 0.5, approaching 0.9 smoothly even for the solar disc.
+                c *= _Exposure;
+                half3 excess = max(c - .5h, 0.0h);
+                c = min(c, .5h) + excess / (1.0h + 2.5h * excess);
+                return half4(c * _EnvAlpha * _PhotonEnvExposure, 1);
             }
             ENDHLSL
         }

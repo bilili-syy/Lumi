@@ -57,6 +57,7 @@ Shader "PhotonVR/TheaterFloorReflection"
                 float _ReflectionStrength;
                 float _FadeRadius;
             CBUFFER_END
+            half _PhotonEnvExposure;
 
             Varyings vert(Attributes IN)
             {
@@ -82,7 +83,7 @@ Shader "PhotonVR/TheaterFloorReflection"
                 float pool = pow(saturate(1.0 - dist * 2.2), 1.8) * _ReflectionStrength;
 
                 half3 finalCol = _BaseColor.rgb + bounce * (half)pool;
-                return half4(finalCol, (half)vignette);
+                return half4(finalCol * _PhotonEnvExposure, (half)vignette);
             }
             ENDHLSL
         }

@@ -7,6 +7,26 @@ namespace PhotonVR.UI
     public sealed partial class MinimalPlayerController
     {
         [SerializeField] private SpatialPanoramaDomeController panorama;
+        private const string FormatOverridesKey = "photonvr.format.overrides.v1";
+        private readonly FormatOverrideStore _formatOverrides = new FormatOverrideStore();
+        private readonly System.Collections.Generic.HashSet<string> _formatHints = new System.Collections.Generic.HashSet<string>();
+
+        private void RestoreFormat(MediaItem item)
+        {
+            if (item == null || item.IsLive) return;
+            if (_formatOverrides.TryGet(item.Id, out var format))
+            {
+                item.ApplyFormatOverride(format);
+                item.ChannelFormatHinted = false;
+            }
+            else if (item.FormatSource == FormatSource.Manual)
+            {
+                // A cached queue can still hold the old override after a reset on another copy.
+                item.ResetProjection();
+                MediaFormatClassifier.UpgradeWithGeometry(item);
+            }
+        }
+
         private bool _rearMr;
         private bool InPanorama => panorama != null && panorama.Active;
         public void WirePanorama(SpatialPanoramaDomeController dome) => panorama = dome;
@@ -33,9 +53,28 @@ namespace PhotonVR.UI
                 case 3: item.SwapEyes = !item.SwapEyes; break;
                 case 4: RecenterScreen(); return;
                 case 5: ToggleRearMr(); return;
-                case 6: item.ResetProjection(); break;
+                case 6:
+                    _formatOverrides.Remove(item.Id);
+                    item.ResetProjection();
+                    MediaFormatClassifier.UpgradeWithGeometry(item);
+                    break;
+                case 7:
+                    item.Projection = VideoProjectionMode.Flat2D;
+                    item.Stereo = VideoStereoLayout.Mono;
+                    item.SwapEyes = false;
+                    item.ChannelFormatHinted = false;
+                    break;
+                default: return;
             }
+            if (action != 6 && !item.IsLive)
+            {
+                _formatOverrides.Set(item.Id, item.Projection, item.Stereo, item.SwapEyes);
+                RestoreFormat(item);
+            }
+            PlayerPrefs.SetString(FormatOverridesKey, _formatOverrides.ToJson());
+            PlayerPrefs.Save();
             ApplyProjection(item);
+            if (action == 7) ShowToast("已切回 2D 平面并记住设置");
         }
 
         private void ToggleRearMr()

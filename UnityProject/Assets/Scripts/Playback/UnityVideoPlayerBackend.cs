@@ -56,6 +56,7 @@ namespace PhotonVR.Playback
         private long _boundPreparedRequestId = -1;
         private long _pendingRenderCommitRequestId = -1;
         private string _boundTargetUrl = "";
+        private string _resolvedPlayUri = "";
         private MediaItem _activeItem;
         private CancellationTokenSource _deferredResolveCts;
         private CancellationTokenSource _liveResolveCts;
@@ -142,6 +143,7 @@ namespace PhotonVR.Playback
         public PlaybackTelemetry Telemetry { get; set; }
         public long LastAttemptRequestId { get { return _activeRequestId; } }
         public long LastRenderedFrameIndex { get { return _lastFrameIndex; } }
+        public string ResolvedPlayUri { get { return _resolvedPlayUri; } }
         public int VideoWidth { get; private set; }
         public int VideoHeight { get; private set; }
         public bool IsMuted { get { return _muted; } }
@@ -247,6 +249,12 @@ namespace PhotonVR.Playback
         public event Action<long, PlaybackErrorKind, string> PlaybackFailed;
         public event Action<long> PlaybackCompleted;
         public event Action<RenderTexture> RenderTextureChanged;
+
+        [System.Diagnostics.Conditional("DEVELOPMENT_BUILD"), System.Diagnostics.Conditional("UNITY_EDITOR")]
+        private static void LogDev(string msg)
+        {
+            Debug.Log(msg);
+        }
 
         private void Awake()
         {
@@ -479,7 +487,7 @@ namespace PhotonVR.Playback
                 if (commitReq == _activeRequestId && commitReq == _boundPreparedRequestId && !_firstFrameReported)
                 {
                     _firstFrameReported = true;
-                    Debug.Log("[PhotonR18] load firstFrame ms=" + Mathf.RoundToInt((Time.realtimeSinceStartup - _bindAt) * 1000f));
+                    LogDev("[PhotonR18] load firstFrame ms=" + Mathf.RoundToInt((Time.realtimeSinceStartup - _bindAt) * 1000f));
                     _awaitingFirstFrame = false;
                     _audioFadeElapsed = 0f;
                     if (Telemetry != null)
@@ -519,7 +527,7 @@ namespace PhotonVR.Playback
                     CancelActivePrepareInternal();
                     if (PlaybackFailed != null)
                     {
-                        PlaybackFailed(timedOutReq, PlaybackErrorKind.PrepareTimeout, "视频准备超时 (" + timeoutSec + "s)");
+                        PlaybackFailed(timedOutReq, PlaybackErrorKind.PrepareTimeout, "视频准备超时（" + timeoutSec + " 秒）");
                     }
                 }
             }
@@ -585,6 +593,7 @@ namespace PhotonVR.Playback
             _boundPreparedRequestId = -1;
             _pendingRenderCommitRequestId = -1;
             _boundTargetUrl = "";
+            _resolvedPlayUri = "";
             _activeItem = item;
             _preparing = true;
             _awaitingFirstFrame = false;
@@ -616,13 +625,19 @@ namespace PhotonVR.Playback
                 return;
             }
 
-            // Q2.1: If a previously resolved local cache file was evicted since metadata arrived, re-resolve by media ID!
+            // Q2.1 + B13: If a previously resolved local cache file was evicted since metadata arrived,
+            // re-resolve by media ID without mutating item.Uri on shared queue/search snapshot items.
             // Live streams bypass local cache resolution completely.
             bool needsCacheResolve = false;
+            string cacheResolveAwemeId = null;
             if (!item.IsLive)
             {
-                needsCacheResolve = item.Uri.StartsWith("douyincache://", StringComparison.OrdinalIgnoreCase);
-                if (!needsCacheResolve && !string.IsNullOrEmpty(item.Id) &&
+                if (item.Uri.StartsWith("douyincache://", StringComparison.OrdinalIgnoreCase))
+                {
+                    needsCacheResolve = true;
+                    cacheResolveAwemeId = item.Uri.Substring("douyincache://".Length);
+                }
+                else if (!string.IsNullOrEmpty(item.Id) &&
                     !item.Uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
                     !item.Uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
                     !item.Uri.StartsWith("content://", StringComparison.OrdinalIgnoreCase) &&
@@ -634,14 +649,14 @@ namespace PhotonVR.Playback
                     if (!File.Exists(probePath) && (CacheUriResolverWithCancel != null || CacheUriResolver != null))
                     {
                         needsCacheResolve = true;
-                        item.Uri = "douyincache://" + item.Id;
+                        cacheResolveAwemeId = item.Id;
                     }
                 }
             }
 
             if (needsCacheResolve)
             {
-                PrepareDeferredCacheAsync(item, requestId);
+                PrepareDeferredCacheAsync(item, cacheResolveAwemeId, requestId);
                 return;
             }
 
@@ -649,7 +664,8 @@ namespace PhotonVR.Playback
             {
                 Telemetry.Record(TelemetryStage.CacheHit, requestId, requestId);
             }
-            BeginNativePrepare(item.Uri, requestId);
+            _resolvedPlayUri = item.Uri;
+            BeginNativePrepare(_resolvedPlayUri, requestId);
         }
 
         private void BeginNativePrepare(string uri, long requestId)
@@ -690,7 +706,7 @@ namespace PhotonVR.Playback
 
             _nativePlayerBound = true;
             _boundTargetUrl = formatted;
-            if (PromoteStandby(formatted)) { Debug.Log("[PhotonR18] load standby-hit"); return; }
+            if (PromoteStandby(formatted)) { LogDev("[PhotonR18] load standby-hit"); return; }
             CancelLocalPreload();
             _videoPlayerActive = true;
             _videoPlayer.url = formatted;
@@ -1120,7 +1136,7 @@ namespace PhotonVR.Playback
                 CancelActivePrepareInternal();
                 if (PlaybackFailed != null)
                 {
-                    PlaybackFailed(requestId, PlaybackErrorKind.NetworkError, "直播播放器初始化失败: " + ex.Message);
+                    PlaybackFailed(requestId, PlaybackErrorKind.NetworkError, UiStrings.LivePlaybackFailed);
                 }
             }
         }
@@ -1236,7 +1252,7 @@ namespace PhotonVR.Playback
                     _firstFrameElapsed = 0f;
                     ApplyNativeLiveVolume();
 
-                    Debug.Log("[PhotonR18] load prepared(nativeLive) ms=" + Mathf.RoundToInt((Time.realtimeSinceStartup - _bindAt) * 1000f));
+                    LogDev("[PhotonR18] load prepared(nativeLive) ms=" + Mathf.RoundToInt((Time.realtimeSinceStartup - _bindAt) * 1000f));
                     if (Telemetry != null)
                     {
                         Telemetry.Record(TelemetryStage.PrepareCompleted, req, req);
@@ -1416,7 +1432,7 @@ namespace PhotonVR.Playback
                 CancelActivePrepareInternal();
                 if (PlaybackFailed != null)
                 {
-                    PlaybackFailed(req, PlaybackErrorKind.NetworkError, "直播渲染异常: " + ex.Message);
+                    PlaybackFailed(req, PlaybackErrorKind.NetworkError, UiStrings.LivePlaybackFailed);
                 }
             }
         }
@@ -1437,7 +1453,7 @@ namespace PhotonVR.Playback
         }
 #endif
 
-        private async void PrepareDeferredCacheAsync(MediaItem item, long requestId)
+        private async void PrepareDeferredCacheAsync(MediaItem item, string awemeIdOverride, long requestId)
         {
             if (CacheUriResolverWithCancel == null && CacheUriResolver == null)
             {
@@ -1451,9 +1467,11 @@ namespace PhotonVR.Playback
 
             var cts = new CancellationTokenSource();
             _deferredResolveCts = cts;
-            string awemeId = item.Uri.StartsWith("douyincache://", StringComparison.OrdinalIgnoreCase)
-                ? item.Uri.Substring("douyincache://".Length)
-                : item.Id;
+            string awemeId = !string.IsNullOrEmpty(awemeIdOverride)
+                ? awemeIdOverride
+                : (item.Uri.StartsWith("douyincache://", StringComparison.OrdinalIgnoreCase)
+                    ? item.Uri.Substring("douyincache://".Length)
+                    : item.Id);
 
             if (Telemetry != null)
             {
@@ -1501,8 +1519,9 @@ namespace PhotonVR.Playback
             {
                 Telemetry.Record(TelemetryStage.CacheFileReady, requestId, requestId);
             }
-            item.Uri = localPath;
-            BeginNativePrepare(localPath, requestId);
+            // B13: Keep shared MediaItem.Uri stable; store the resolved local cache path on the backend only.
+            _resolvedPlayUri = localPath;
+            BeginNativePrepare(_resolvedPlayUri, requestId);
         }
 
         private async void PrepareDeferredLiveRoomAsync(MediaItem item, long requestId)
@@ -1581,7 +1600,8 @@ namespace PhotonVR.Playback
             if (resolved.Width > 0) item.Width = resolved.Width;
             if (resolved.Height > 0) item.Height = resolved.Height;
 
-            BeginNativePrepare(item.Uri, requestId);
+            _resolvedPlayUri = item.Uri;
+            BeginNativePrepare(_resolvedPlayUri, requestId);
         }
 
         private void CancelLiveResolve()
@@ -1670,6 +1690,7 @@ namespace PhotonVR.Playback
         {
             _activeRequestId = _boundPreparedRequestId = _pendingRenderCommitRequestId = -1;
             _boundTargetUrl = "";
+            _resolvedPlayUri = "";
             _queuedUrl = null;
             _preparing = _awaitingFirstFrame = _firstFrameReported = _isSeeking = false;
             _audioFadeElapsed = -1f;
@@ -1833,7 +1854,7 @@ namespace PhotonVR.Playback
             }
 
             long req = _activeRequestId;
-            Debug.Log("[PhotonR18] load prepared ms=" + Mathf.RoundToInt((Time.realtimeSinceStartup - _bindAt) * 1000f));
+            LogDev("[PhotonR18] load prepared ms=" + Mathf.RoundToInt((Time.realtimeSinceStartup - _bindAt) * 1000f));
             _preparing = false;
             _boundPreparedRequestId = req;
             _awaitingFirstFrame = true;
@@ -1920,7 +1941,7 @@ namespace PhotonVR.Playback
             CancelActivePrepareInternal();
             if (PlaybackFailed != null)
             {
-                PlaybackFailed(failedReq, PlaybackErrorKind.FileCorrupted, message);
+                PlaybackFailed(failedReq, PlaybackErrorKind.FileCorrupted, UiStrings.PlaybackFailed);
             }
         }
 

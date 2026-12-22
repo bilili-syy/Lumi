@@ -381,7 +381,7 @@ public class PlayerSmokeTests
                 if(scale==1) Capture("home",47);
             }
             screen.SetUserScale(original,false);
-            Click("Section6"); CheckRay("Keyword0"); CheckRay("Keyword5");
+            Click("Section6"); CheckRay("Keyword0"); CheckRay("Keyword3");
             Capture("topics",47);
             Click("Section1");
             Assert.IsNull(GameObject.Find("Btn_QueueItem0"));

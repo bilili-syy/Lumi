@@ -115,9 +115,70 @@ namespace PhotonVR.Editor
             }
         }
 
+        [Serializable]
+        private sealed class BuildManifest
+        {
+            public string platform, packageId, define, graphicsApi, architecture, apk, sha256;
+            public string versionName, channel, timestampUtc;
+            public int versionCode;
+        }
+
+        private sealed class SigningSettings
+        {
+            public bool custom;
+            public string path, password, alias, aliasPassword;
+
+            private static string Required(string name)
+            {
+                string value = Environment.GetEnvironmentVariable(name);
+                if (string.IsNullOrWhiteSpace(value)) throw new BuildFailedException("Missing signing variable " + name);
+                return value;
+            }
+
+            public static SigningSettings FromEnvironment()
+            {
+                string path = Environment.GetEnvironmentVariable("PHOTONVR_KEYSTORE_PATH");
+                if (string.IsNullOrEmpty(path)) return null;
+                if (!File.Exists(path)) throw new BuildFailedException("PHOTONVR_KEYSTORE_PATH does not identify a file.");
+                return new SigningSettings { custom = true, path = Path.GetFullPath(path),
+                    password = Required("PHOTONVR_KEYSTORE_PASS"), alias = Required("PHOTONVR_KEYALIAS_NAME"),
+                    aliasPassword = Required("PHOTONVR_KEYALIAS_PASS") };
+            }
+
+            public static SigningSettings Capture()
+            {
+                return new SigningSettings { custom = PlayerSettings.Android.useCustomKeystore,
+                    path = PlayerSettings.Android.keystoreName, password = PlayerSettings.Android.keystorePass,
+                    alias = PlayerSettings.Android.keyaliasName, aliasPassword = PlayerSettings.Android.keyaliasPass };
+            }
+
+            public void Apply()
+            {
+                PlayerSettings.Android.useCustomKeystore = true;
+                PlayerSettings.Android.keystoreName = path;
+                PlayerSettings.Android.keystorePass = password;
+                PlayerSettings.Android.keyaliasName = alias;
+                PlayerSettings.Android.keyaliasPass = aliasPassword;
+                PlayerSettings.Android.useCustomKeystore = custom;
+            }
+        }
+
+        private static void CheckVersion(string manifestPath, int code)
+        {
+            if (!File.Exists(manifestPath)) return;
+            try
+            {
+                var previous = JsonUtility.FromJson<BuildManifest>(File.ReadAllText(manifestPath));
+                if (previous != null && previous.versionCode > 0 && code <= previous.versionCode)
+                    Debug.LogWarning($"[XRBuildTool] AndroidBundleVersionCode={code} 未高于上次的 {previous.versionCode}，请递增后再发布更新。");
+            }
+            catch (Exception) { Debug.LogWarning("[XRBuildTool] 无法读取上次 build-manifest.json，请手动核对版本号。"); }
+        }
+
         public static void BuildForPlatform(XRTargetPlatform platform, bool enablePersonalDouyin = false,
             bool useHybridPanelEntry = true, bool development = false)
         {
+            var signing = SigningSettings.FromEnvironment();
             ValidateSettings(platform);
             XRProjectConfigurator.ConfigureAndroidOpenXR(platform);
 
@@ -145,6 +206,7 @@ namespace PhotonVR.Editor
             GraphicsDeviceType[] prevApis = PlayerSettings.GetGraphicsAPIs(BuildTarget.Android);
             bool prevAutoApi = PlayerSettings.GetUseDefaultGraphicsAPIs(BuildTarget.Android);
             AndroidSdkVersions prevMinSdk = PlayerSettings.Android.minSdkVersion;
+            var prevEntry = PlayerSettings.Android.applicationEntry;
 
             string manifestDir = Path.GetFullPath("Assets/Plugins/Android");
             string activeManifest = Path.Combine(manifestDir, "AndroidManifest.xml");
@@ -212,22 +274,30 @@ namespace PhotonVR.Editor
                     options = development ? BuildOptions.Development : BuildOptions.None
                 };
 
-                BuildReport report = BuildPipeline.BuildPlayer(options);
+                string auditPath = Path.Combine(outDir, "build-manifest.json");
+                int code = PlayerSettings.Android.bundleVersionCode;
+                CheckVersion(auditPath, code);
+                BuildReport report;
+                var original = signing == null ? null : SigningSettings.Capture();
+                try
+                {
+                    signing?.Apply();
+                    report = BuildPipeline.BuildPlayer(options);
+                }
+                finally { original?.Apply(); }
                 if (report.summary.result != BuildResult.Succeeded)
                 {
                     throw new BuildFailedException("Build failed for " + platform + ": " + report.summary.result);
                 }
 
                 string sha256 = ComputeSha256(apkPath);
-                string auditJson = string.Format(
-                    "{{\n  \"platform\": \"{0}\",\n  \"packageId\": \"{1}\",\n  \"define\": \"{2}\",\n  \"graphicsApi\": \"Vulkan\",\n  \"architecture\": \"ARM64\",\n  \"apk\": \"{3}\",\n  \"sha256\": \"{4}\",\n  \"timestampUtc\": \"{5:O}\"\n}}\n",
-                    platform,
-                    PlayerSettings.GetApplicationIdentifier(androidTarget),
-                    targetDefine,
-                    apkName,
-                    sha256,
-                    DateTime.UtcNow);
-                File.WriteAllText(Path.Combine(outDir, "build-manifest.json"), auditJson);
+                var audit = new BuildManifest {
+                    platform = platform.ToString(), packageId = PlayerSettings.GetApplicationIdentifier(androidTarget),
+                    define = targetDefine, graphicsApi = "Vulkan", architecture = "ARM64", apk = apkName,
+                    sha256 = sha256, versionName = PlayerSettings.bundleVersion, versionCode = code,
+                    channel = enablePersonalDouyin ? "personal" : "stable", timestampUtc = DateTime.UtcNow.ToString("O")
+                };
+                File.WriteAllText(auditPath, JsonUtility.ToJson(audit, true) + "\n");
                 Debug.Log("[XRBuildTool] Build succeeded: " + apkPath + " SHA256=" + sha256);
             }
             finally
@@ -238,6 +308,7 @@ namespace PhotonVR.Editor
                 PlayerSettings.SetScriptingBackend(androidTarget, prevBackend);
                 PlayerSettings.Android.targetArchitectures = prevArch;
                 PlayerSettings.Android.minSdkVersion = prevMinSdk;
+                PlayerSettings.Android.applicationEntry = prevEntry;
                 PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, prevAutoApi);
                 if (!prevAutoApi)
                 {

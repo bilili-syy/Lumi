@@ -11,7 +11,7 @@ namespace PhotonVR.Editor
             var shader = Shader.Find("PhotonVR/SpatialEnvMars");
             const string ridge = EnvTexDir + "/Mars_Jezero.jpg", grit = EnvTexDir + "/Mars_Dust.jpg";
             ConfigureTexImporter(ridge, false, true, 8192, 2, true);
-            ConfigureTexImporter(grit, false, true, 1024, 4, false);
+            ConfigureTexImporter(grit, false, true, 1024, 8, false);
             void Batch(string name, Mesh mesh, int mode)
             {
                 var mat = CreateEnvMat("Mat_Mars_" + name + ".mat", shader, 2000);
@@ -20,6 +20,7 @@ namespace PhotonVR.Editor
                 mat.SetFloat("_Mode", mode);
                 mat.SetFloat("_Cull", mode == 0 ? 1 : 2);
                 mat.SetFloat("_EnvAlpha", 1);
+                mat.SetFloat("_Exposure", 0.68f);
                 EditorUtility.SetDirty(mat);
                 CreateMeshChild(name, root.transform, mode == 0 ? Vector3.up*1.35f : Vector3.zero, Quaternion.identity,
                     SaveOrUpdateMesh("Mesh_Mars_" + name + ".asset", mesh), mat);
@@ -104,7 +105,7 @@ namespace PhotonVR.Editor
             Stone(new Vector3(1.83f,0,2.5f),.52f);
             Stone(new Vector3(-1.31f,0,1.97f),.42f);
             // A small original field instrument gives the eye a fixed scale at the edge of the view.
-            var white=new Color(.82f,.78f,.67f); var dark=new Color(.042f,.053f,.066f); var copper=new Color(.85f,.28f,.045f);
+            var white=new Color(.52f,.50f,.44f); var dark=new Color(.042f,.053f,.066f); var copper=new Color(.85f,.28f,.045f);
             var site = new Vector3(3.62f,0,3.83f);
             void Part(Vector3 center, Vector3 size, Quaternion rotation, Color tint)
             {

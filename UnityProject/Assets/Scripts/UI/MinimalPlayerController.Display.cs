@@ -136,6 +136,7 @@ namespace PhotonVR.UI
         private void InitializeDisplaySystems()
         {
             _displaySettingsStore = new DisplaySettingsStore();
+            environmentController?.SetEnvBrightness(_displaySettingsStore.LoadEnvBrightness());
 
             RefreshRatePreference savedRate = _displaySettingsStore.LoadRefreshRatePreference();
             VideoDisplayMode savedVideoMode = _displaySettingsStore.LoadVideoDisplayMode();
@@ -317,6 +318,8 @@ namespace PhotonVR.UI
             WakeHud("display_reset");
             _displaySettingsStore ??= new DisplaySettingsStore();
             _displaySettingsStore.ResetToDefaults();
+            environmentController?.ResetEnvBrightness();
+            RefreshLightPanel();
             ChangeProjection(6);
             LoadQualitySettings();
 

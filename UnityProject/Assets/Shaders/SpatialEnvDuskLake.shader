@@ -64,6 +64,7 @@ Shader "PhotonVR/SpatialEnvDuskLake"
                 float _EnvAlpha;
                 float _BounceStrength;
             CBUFFER_END
+            half _PhotonEnvExposure;
 
             float Hash11(float p)
             {
@@ -135,7 +136,7 @@ Shader "PhotonVR/SpatialEnvDuskLake"
 
                     float below = smoothstep(0.02, -0.09, elev);
                     sky = lerp(sky, float3(0.008, 0.012, 0.024), below);
-                    return half4((half3)sky, (half)_EnvAlpha);
+                    return half4((half3)sky * _PhotonEnvExposure, (half)_EnvAlpha);
                 }
                 else if (_SurfaceRole < 1.5)
                 {
@@ -158,7 +159,7 @@ Shader "PhotonVR/SpatialEnvDuskLake"
                     col += (float3)amb * (_PhotonAmbientStrength * 0.055 * lakeScreenMask);
 
                     float edgeFade = 1.0 - smoothstep(26.0, 36.0, dist);
-                    return half4((half3)col, (half)(_EnvAlpha * edgeFade));
+                    return half4((half3)col * _PhotonEnvExposure, (half)(_EnvAlpha * edgeFade));
                 }
                 else if (_SurfaceRole < 2.5)
                 {
@@ -181,7 +182,7 @@ Shader "PhotonVR/SpatialEnvDuskLake"
                     float baseMist = smoothstep(0.38, 0.0, IN.uv.y);
                     float3 mistCol = lerp(_SkyMid.rgb * 0.52, _SkyHorizon.rgb * 0.45, 0.35);
                     mtnCol = lerp(mtnCol, mistCol, baseMist * (0.48 + 0.32 * _LayerDepth));
-                    return half4((half3)mtnCol, (half)(_EnvAlpha * edgeAA));
+                    return half4((half3)mtnCol * _PhotonEnvExposure, (half)(_EnvAlpha * edgeAA));
                 }
                 else
                 {
@@ -200,7 +201,7 @@ Shader "PhotonVR/SpatialEnvDuskLake"
                     float pool = exp(-poolDist * poolDist * 1.6);
                     half3 amb = SAMPLE_TEXTURE2D(_PhotonAmbientTex, sampler_PhotonAmbientTex, float2(saturate(wp.x * 0.25 + 0.5), 0.18)).rgb;
                     wood += (float3)amb * (_PhotonAmbientStrength * _BounceStrength * pool);
-                    return half4((half3)wood, (half)_EnvAlpha);
+                    return half4((half3)wood * _PhotonEnvExposure, (half)_EnvAlpha);
                 }
             }
             ENDHLSL

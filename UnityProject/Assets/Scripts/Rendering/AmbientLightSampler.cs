@@ -25,6 +25,7 @@ namespace PhotonVR.Rendering
         private static readonly int PropTexelOffset = Shader.PropertyToID("_TexelOffset");
         private static readonly int PropBlendAlpha = Shader.PropertyToID("_BlendAlpha");
         private static readonly int PropMaxPeak = Shader.PropertyToID("_MaxPeak");
+        private static readonly int PropMaxLumaDelta = Shader.PropertyToID("_MaxLumaDelta");
         private static readonly int PropAspectRatio = Shader.PropertyToID("_AspectRatio");
         private static readonly int PropRotationDeg = Shader.PropertyToID("_RotationDeg");
         private static readonly int PropFlipY = Shader.PropertyToID("_FlipY");
@@ -219,12 +220,12 @@ namespace PhotonVR.Rendering
 
         public string GetModeDisplayName()
         {
-            if (_intensity <= 0f) return "流光:关";
+            if (_intensity <= 0f) return UiStrings.GlowOff;
             switch (glowMode)
             {
-                case AmbientGlowMode.Off: return "流光:关";
-                case AmbientGlowMode.Soft: return "流光:柔和";
-                default: return "流光:标准";
+                case AmbientGlowMode.Off: return UiStrings.GlowOff;
+                case AmbientGlowMode.Soft: return UiStrings.GlowSoft;
+                default: return UiStrings.GlowStandard;
             }
         }
 
@@ -364,6 +365,8 @@ namespace PhotonVR.Rendering
             RenderTexture glassNext = _glassLatestIsA ? _rtGlassB : _rtGlassA;
             _blurMaterial.SetTexture(PropPrevTex, SmoothedGlassAmbientTexture);
             _blurMaterial.SetFloat(PropBlendAlpha, glassAlpha);
+            // Glass shares the temporal pass, but always keeps its original response and no rate limit.
+            _blurMaterial.SetFloat(PropMaxLumaDelta, 0f);
             _blurMaterial.SetFloat(PropMaxPeak, 0.78f);
             Graphics.Blit(_rtGlassTempB, glassNext, _blurMaterial, 1);
             _glassLatestIsA = !_glassLatestIsA;
@@ -390,9 +393,13 @@ namespace PhotonVR.Rendering
             _blurMaterial.SetFloat(PropTexelOffset, 11.5f);
             Graphics.Blit(_rtEdgeFarTemp, _rtEdgeFarBlur, _blurMaterial, 3);
 
-            // 4. Dual-speed temporal EMA smoothing
-            float nearAlpha = forceImmediate ? 0.85f : (_historyCleared ? 0.55f : AmbientColorSmoother.ComputeAlpha(_isMrMode ? Mathf.Max(nearSpeedK, 16f) : nearSpeedK, realDt));
-            float farAlpha = forceImmediate ? 0.75f : (_historyCleared ? 0.45f : AmbientColorSmoother.ComputeAlpha(FarResponse, realDt));
+            // Virtual edge timing is independent of the legacy speeds serialized in existing scenes.
+            float nearK = _isMrMode ? Mathf.Max(nearSpeedK, 16f) : AmbientColorSmoother.VirtualNearSpeed;
+            float farK = _isMrMode ? FarResponse : AmbientColorSmoother.VirtualFarSpeed;
+            float nearAlpha = forceImmediate ? 0.85f : (_historyCleared ? 0.55f : AmbientColorSmoother.ComputeAlpha(nearK, realDt));
+            float farAlpha = forceImmediate ? 0.75f : (_historyCleared ? 0.45f : AmbientColorSmoother.ComputeAlpha(farK, realDt));
+            float maxDelta = _isMrMode || forceImmediate || _historyCleared ? 0f : AmbientColorSmoother.VirtualMaxLumaRate * realDt;
+            _blurMaterial.SetFloat(PropMaxLumaDelta, maxDelta);
 
             RenderTexture nearPrev = SmoothedNearBandTexture;
             RenderTexture nearNext = _nearLatestIsA ? _rtNearB : _rtNearA;
@@ -444,6 +451,24 @@ namespace PhotonVR.Rendering
             return new Vector3(profile.NearIntensity * strength, profile.FarIntensity * strength, strength);
         }
 
+        private float _environmentExposure = 1f;
+
+        public void SetEnvironmentExposure(float exposure)
+        {
+            if (_environmentExposure == exposure) return;
+            _environmentExposure = exposure;
+            ApplyEdgeIntensity(ResolveIntensities(_activeEdgeProfile, glowMode, _intensity));
+        }
+
+        private void ApplyEdgeIntensity(Vector3 light)
+        {
+            if (ambientGlowMaterial == null) return;
+            // Scene shaders already scale their own bounce. Keep the MR wash and UI inputs untouched.
+            float gain = _isMrMode || _panorama ? 1f : _environmentExposure;
+            ambientGlowMaterial.SetFloat(PropNearIntensity, light.x * gain);
+            ambientGlowMaterial.SetFloat(PropFarIntensity, light.y * gain);
+        }
+
         private bool _panorama;
         public void SetPanorama(bool active)
         {
@@ -459,8 +484,7 @@ namespace PhotonVR.Rendering
             if (ambientGlowRenderer != null) ambientGlowRenderer.enabled = !_panorama && EdgeHaloEnabled && light.z > 0f;
             if (ambientGlowMaterial != null)
             {
-                ambientGlowMaterial.SetFloat(PropNearIntensity, light.x);
-                ambientGlowMaterial.SetFloat(PropFarIntensity, light.y);
+                ApplyEdgeIntensity(light);
                 float widthScale = _isMrMode ? .88f + .8f * light.z : 1f;
                 ambientGlowMaterial.SetFloat(PropNearHalfWidth, p.NearHalfWidth * widthScale);
                 ambientGlowMaterial.SetFloat(PropFarHalfWidth, p.FarHalfWidth * widthScale);

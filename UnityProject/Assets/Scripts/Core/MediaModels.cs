@@ -5,6 +5,8 @@ namespace PhotonVR.Core
 {
     public enum VideoProjectionMode { Auto, Flat2D, Curved2D, Equirect180, Equirect360 }
     public enum VideoStereoLayout { Auto, Mono, SideBySide, TopBottom }
+    public enum FormatConfidence { None, Low, Medium, High }
+    public enum FormatSource { None, Title, Hashtag, SpatialMeta, Geometry, Mp4Box, Manual }
 
     public enum PlaybackOutputType
     {
@@ -91,14 +93,45 @@ namespace PhotonVR.Core
         public VideoStereoLayout Stereo;
         public bool SwapEyes;
         public VideoProjectionInfo DetectedFormat;
-        public VideoProjectionMode ResolvedProjection => Projection != VideoProjectionMode.Auto ? Projection :
-            DetectedFormat.Projection != VideoProjectionMode.Auto ? DetectedFormat.Projection : VideoProjectionMode.Flat2D;
-        public VideoStereoLayout ResolvedStereo => Stereo != VideoStereoLayout.Auto ? Stereo :
-            DetectedFormat.Stereo != VideoStereoLayout.Auto ? DetectedFormat.Stereo : VideoStereoLayout.Mono;
-        public bool IsPanorama => ResolvedProjection == VideoProjectionMode.Equirect180 || ResolvedProjection == VideoProjectionMode.Equirect360;
+        public bool SizeKnown;
+        public bool IsSpatialVideo;
+        public bool ChannelFormatHinted;
+        public string[] Hashtags = new string[0];
+        public FormatConfidence FormatConfidence;
+        public FormatSource FormatSource;
+        public string FormatBadge = "";
+        public bool HasManualFormat
+        {
+            get { return FormatSource == FormatSource.Manual || Projection != VideoProjectionMode.Auto ||
+                Stereo != VideoStereoLayout.Auto || SwapEyes != DetectedFormat.SwapEyes; }
+        }
+        public void ApplyFormatOverride(VideoProjectionInfo format)
+        {
+            if (FormatSource != FormatSource.Manual) _automaticSource = FormatSource;
+            Projection = format.Projection;
+            Stereo = format.Stereo;
+            SwapEyes = format.SwapEyes;
+            FormatSource = FormatSource.Manual;
+        }
+        private FormatSource _automaticSource;
+        public VideoProjectionMode ResolvedProjection
+        {
+            get { return Projection != VideoProjectionMode.Auto ? Projection :
+                DetectedFormat.Projection != VideoProjectionMode.Auto ? DetectedFormat.Projection : VideoProjectionMode.Flat2D; }
+        }
+        public VideoStereoLayout ResolvedStereo
+        {
+            get { return Stereo != VideoStereoLayout.Auto ? Stereo :
+                DetectedFormat.Stereo != VideoStereoLayout.Auto ? DetectedFormat.Stereo : VideoStereoLayout.Mono; }
+        }
+        public bool IsPanorama
+        {
+            get { return ResolvedProjection == VideoProjectionMode.Equirect180 || ResolvedProjection == VideoProjectionMode.Equirect360; }
+        }
 
         public void ResetProjection()
         {
+            if (FormatSource == FormatSource.Manual) FormatSource = _automaticSource;
             Projection = VideoProjectionMode.Auto;
             Stereo = VideoStereoLayout.Auto;
             SwapEyes = DetectedFormat.SwapEyes;
@@ -116,10 +149,58 @@ namespace PhotonVR.Core
         public string CoverUrl = "";
         public string AuthorAvatarUrl = "";
         public long ViewerCount = 0;
+        public long LikeCount = 0;
+        public long CreateTimeUtcSeconds = 0;
         public bool NeedsStreamResolve = false;
         public string ActiveQualityKey = "";
         public List<LiveQualityOption> QualityOptions = new List<LiveQualityOption>();
         public MediaSourceCapabilities Capabilities = new MediaSourceCapabilities();
+
+        /// <summary>
+        /// Creates a safe copy of this media item (cloning Capabilities, QualityOptions list, and Hashtags array)
+        /// so playback resolution or format overrides never mutate shared queue or search snapshot items.
+        /// </summary>
+        public MediaItem Clone()
+        {
+            var copy = new MediaItem
+            {
+                Id = Id,
+                Title = Title,
+                Author = Author,
+                Uri = Uri,
+                Projection = Projection,
+                Stereo = Stereo,
+                SwapEyes = SwapEyes,
+                DetectedFormat = DetectedFormat,
+                SizeKnown = SizeKnown,
+                IsSpatialVideo = IsSpatialVideo,
+                ChannelFormatHinted = ChannelFormatHinted,
+                Hashtags = Hashtags != null ? (string[])Hashtags.Clone() : new string[0],
+                FormatConfidence = FormatConfidence,
+                FormatSource = FormatSource,
+                FormatBadge = FormatBadge,
+                Width = Width,
+                Height = Height,
+                RotationDegrees = RotationDegrees,
+                PixelAspectRatio = PixelAspectRatio,
+                DurationSeconds = DurationSeconds,
+                IsDemo = IsDemo,
+                IsLive = IsLive,
+                LiveRoomId = LiveRoomId,
+                LiveWebRid = LiveWebRid,
+                CoverUrl = CoverUrl,
+                AuthorAvatarUrl = AuthorAvatarUrl,
+                ViewerCount = ViewerCount,
+                LikeCount = LikeCount,
+                CreateTimeUtcSeconds = CreateTimeUtcSeconds,
+                NeedsStreamResolve = NeedsStreamResolve,
+                ActiveQualityKey = ActiveQualityKey,
+                QualityOptions = QualityOptions != null ? new List<LiveQualityOption>(QualityOptions) : new List<LiveQualityOption>(),
+                Capabilities = Capabilities != null ? Capabilities.Clone() : new MediaSourceCapabilities()
+            };
+            copy._automaticSource = _automaticSource;
+            return copy;
+        }
 
         /// <summary>
         /// Computes display aspect ratio respecting MP4 rotation metadata and pixel aspect ratio.

@@ -105,6 +105,7 @@ Shader "PhotonVR/EnvPbrSurface"
                 float _SnowCap;
                 float _EnvAlpha;
             CBUFFER_END
+            half _PhotonEnvExposure;
 
             Varyings vert(Attributes IN)
             {
@@ -214,7 +215,7 @@ Shader "PhotonVR/EnvPbrSurface"
                 }
 
                 half3 finalCol = amb + keyDiff + keySpec + ptA + ptB + coveWash + bounce + _EmissiveColor.rgb;
-                return half4(finalCol * (half)saturate(_EnvAlpha), 1.0h);
+                return half4(finalCol * (half)saturate(_EnvAlpha) * _PhotonEnvExposure, 1.0h);
             }
             ENDHLSL
         }

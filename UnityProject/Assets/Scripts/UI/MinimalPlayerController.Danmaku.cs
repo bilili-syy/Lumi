@@ -137,7 +137,7 @@ namespace PhotonVR.UI
         {
             if (danmakuPanel == null || !danmakuPanel.isActiveAndEnabled) return;
             string status = !_danmakuWanted ? "已关闭" : _timeline == null ? "等待视频" : !_timeline.Online ? "本机模式" :
-                _timeline.Failed ? "加载失败，稍后重试" : _timeline.Loading ? "正在加载" :
+                _timeline.Failed ? "弹幕加载失败，请稍后重试" : _timeline.Loading ? UiStrings.Loading :
                 _timeline.Items.Count == _timeline.Personal.Count ? "当前时段暂无弹幕" : "同步播放中";
             danmakuPanel.Refresh(_danmakuWanted, _styles, status, _timeline != null, _timeline?.Personal.Count ?? 0);
         }

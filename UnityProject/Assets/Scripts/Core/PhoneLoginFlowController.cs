@@ -57,6 +57,16 @@ namespace PhotonVR.Core
         public int ResendCooldownSeconds;
         public bool CanResend;
         public string AccountNickname;
+
+        public bool RequiresCloseConfirmation(LoginFlowState companionState)
+        {
+            if (Step == PhoneLoginStep.Closed || Step == PhoneLoginStep.AccountSummary || Step == PhoneLoginStep.LoggedIn)
+                return false;
+            if (Step == PhoneLoginStep.CompanionMode)
+                return companionState != LoginFlowState.Failed && companionState != LoginFlowState.LoggedIn;
+            return PhoneLength > 0 || CodeLength > 0 || ResendCooldownSeconds > 0 ||
+                Step == PhoneLoginStep.SendingCode || Step == PhoneLoginStep.Submitting;
+        }
     }
 
     /// <summary>
@@ -501,7 +511,7 @@ namespace PhotonVR.Core
             _statusIsError = true;
             _riskBlocked = res.RiskBlocked;
             _statusMessage = res.RiskBlocked
-                ? "触发安全校验，请点击「其他方式」使用手机/扫码登录"
+                ? "请点「其他方式」用手机或扫码登录"
                 : (!string.IsNullOrEmpty(res.SafeMessage) ? res.SafeMessage : "发送验证码失败，请稍后重试");
             EmitSnapshot();
         }
@@ -529,7 +539,7 @@ namespace PhotonVR.Core
             _statusIsError = true;
             _riskBlocked = res.RiskBlocked;
             _statusMessage = res.RiskBlocked
-                ? "需要额外安全验证，请点击「其他方式」完成登录"
+                ? "请点「其他方式」用手机或扫码登录"
                 : (!string.IsNullOrEmpty(res.SafeMessage) ? res.SafeMessage : "验证码有误或已过期，请重新输入");
             EmitSnapshot();
         }

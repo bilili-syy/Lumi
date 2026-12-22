@@ -21,10 +21,104 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class DouyinApi {
+    private static volatile boolean searchSchemaProbeEnabled = false;
+
+    public static void setSearchSchemaProbeEnabled(boolean enabled) {
+        searchSchemaProbeEnabled = enabled;
+    }
+
+    // Keep all extra traversal and parsing behind one flag per search response.
+    static void probeSearchSchema(JSONObject response) {
+        if (!searchSchemaProbeEnabled) return;
+        try {
+            int count = 0;
+            for (String key : new String[]{"data", "search_item_list", "aweme_list"}) {
+                JSONArray rows = response.optJSONArray(key);
+                if (rows == null) continue;
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONObject row = rows.optJSONObject(i);
+                    if (row == null) continue;
+                    JSONObject info = row.optJSONObject("aweme_info");
+                    if (info == null && row.has("aweme_id")) info = row;
+                    if (info != null) {
+                        logSchema(info, ++count);
+                        if (count == 3) return;
+                    }
+                    JSONArray nested = row.optJSONArray("aweme_list");
+                    if (nested == null) continue;
+                    for (int j = 0; j < nested.length(); j++) {
+                        JSONObject item = nested.optJSONObject(j);
+                        if (item == null) continue;
+                        JSONObject inner = item.optJSONObject("aweme_info");
+                        logSchema(inner != null ? inner : item, ++count);
+                        if (count == 3) return;
+                    }
+                }
+            }
+        } catch (Exception ignored) { /* Diagnostics must not interfere with search or log parser input. */ }
+    }
+
+    private static String schemaKeys(JSONObject object) {
+        if (object == null) return "absent";
+        List<String> names = new ArrayList<>();
+        for (java.util.Iterator<String> keys = object.keys(); keys.hasNext();) {
+            String key = keys.next();
+            if (key.matches("[A-Za-z_][A-Za-z_0-9]{0,79}") && !key.matches(".*[0-9]{8,}.*")) names.add(key);
+        }
+        Collections.sort(names);
+        return names.toString();
+    }
+
+    private static String schemaValue(JSONObject object, String key) {
+        if (object == null || !object.has(key)) return "absent";
+        if (object.isNull(key)) return "null";
+        Object value = object.opt(key);
+        if (!(value instanceof Number || value instanceof String || value instanceof Boolean)) return "non_scalar";
+        String text = value.toString();
+        // Never log arbitrary strings from the wire, even under a recognized field name.
+        return text.matches("(?i)true|false|-?[0-9]{1,6}([.][0-9]{1,6})?|[0-9]{1,5}([pk]|[:/][0-9]{1,5})|vr(180|360)?|180vr|360vr|sbs|tb|mono|stereo")
+                ? text : "redacted";
+    }
+
+    private static String schemaMeta(JSONObject video) {
+        if (video == null || !video.has("meta")) return "absent";
+        Object value = video.opt("meta");
+        String text = video.isNull("meta") ? "" : String.valueOf(value);
+        if (value instanceof String && text.length() <= 65536 && text.trim().startsWith("{")) {
+            try { return "keys=" + schemaKeys(new JSONObject(text)); } catch (Exception ignored) {}
+        }
+        return "length=" + text.length();
+    }
+
+    private static String schemaTags(JSONObject info, String key, String name) {
+        JSONArray tags = info.optJSONArray(key);
+        if (tags == null) return key + (info.has(key) ? "=non_array" : "=absent");
+        JSONObject first = tags.optJSONObject(0);
+        return key + "=" + tags.length() + " first=" + schemaKeys(first) + " has_" + name + "=" + (first != null && first.has(name));
+    }
+
+    private static void logSchema(JSONObject info, int index) {
+        JSONObject video = info.optJSONObject("video");
+        StringBuilder line = new StringBuilder();
+        for (String key : new String[]{"is_vr", "vr_type", "horizontal_type", "aweme_type"})
+            line.append(key).append('=').append(schemaValue(info, key)).append(' ');
+        for (String key : new String[]{"ratio", "width", "height"})
+            line.append("video.").append(key).append('=').append(schemaValue(video, key)).append(' ');
+        line.append("video.meta=").append(schemaMeta(video)).append(' ')
+                .append(schemaTags(info, "text_extra", "hashtag_name")).append(' ')
+                .append(schemaTags(info, "cha_list", "cha_name")).append(' ')
+                .append(schemaTags(info, "video_tag", "tag_name"))
+                .append(" aweme_info=").append(schemaKeys(info)).append(" video=").append(schemaKeys(video));
+        for (int start = 0; start < line.length(); start += 3500)
+            Diag.i("search-schema", "#" + index + " part=" + (start / 3500 + 1) + " "
+                    + line.substring(start, Math.min(start + 3500, line.length())));
+    }
+
     private static final String HOST = "https://www.douyin.com";
     /** Passport calls must use the same origin as the web client, or the phone flow will not bind the QR token. */
     private static final String LOGIN_HOST = HOST;
@@ -306,6 +400,8 @@ public final class DouyinApi {
         public boolean hasMore;
         public String searchId = "";
         public String backtrace = "";
+        public boolean canceled;
+        public long cooldownSec;
         public boolean loginRequired;
         public boolean verificationRequired;
         public int httpStatus;
@@ -322,6 +418,22 @@ public final class DouyinApi {
         public int httpStatus;
         public int statusCode;
         public String debugNote = "";
+    }
+
+    public static int sanitizeSearchSortType(int sortType) {
+        return (sortType == 1 || sortType == 2) ? sortType : 0;
+    }
+
+    public static int sanitizeSearchPublishTime(int publishTime) {
+        return (publishTime == 1 || publishTime == 7 || publishTime == 182) ? publishTime : 0;
+    }
+
+    static String buildSearchCacheKey(int sessionVersion, String keyword, int offset, String searchId,
+                                      int sortType, int publishTime) {
+        int safeSort = sanitizeSearchSortType(sortType);
+        int safePublish = sanitizeSearchPublishTime(publishTime);
+        return sessionVersion + ":" + keyword + "|" + offset + "|" + (searchId == null ? "" : searchId)
+                + "|" + safeSort + "|" + safePublish;
     }
 
     public SearchPageResult searchVideos(String keyword, int offset, String searchId) throws IOException {
@@ -362,43 +474,88 @@ public final class DouyinApi {
             };
 
     public SearchPageResult searchVideos(String keyword, int offset, String searchId, String backtrace) throws IOException {
+        return searchVideos(keyword, offset, searchId, backtrace, 0, 0, () -> false);
+    }
+
+    // Video and live share the interval. Recheck after every wait in case the other source took the slot.
+    // A null result reserves the slot. All early returns leave searchLastAt unchanged.
+    private SearchPageResult awaitSearchSlot(String cacheKey, SearchPageResult res, BooleanSupplier isCanceled) throws IOException {
+        long gap = SEARCH_MIN_GAP_MS + (long) (Math.random() * SEARCH_JITTER_MS);
+        boolean needsBootstrap = cacheKey != null; // Live already bootstrapped before its login check.
+        while (true) {
+            long waitMs;
+            synchronized (SEARCH_LOCK) {
+                long now = System.currentTimeMillis();
+                CachedSearch cached = cacheKey == null ? null : SEARCH_CACHE.get(cacheKey);
+                if (cached != null && now - cached.at < SEARCH_CACHE_MS) return cached.result;
+                if (now < searchBlockedUntil) {
+                    res.verificationRequired = true;
+                    res.cooldownSec = (searchBlockedUntil - now + 999L) / 1000L;
+                    res.debugNote = "风控冷却中，剩余 " + res.cooldownSec + " 秒";
+                    return res;
+                }
+                if (isCanceled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                    res.canceled = true;
+                    return res;
+                }
+                waitMs = searchLastAt + gap - now;
+                if (waitMs <= 0 && !needsBootstrap) {
+                    searchLastAt = now;
+                    return null;
+                }
+            }
+            if (waitMs > 0) {
+                try { Thread.sleep(Math.min(100L, waitMs)); }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    res.canceled = true;
+                    return res;
+                }
+            } else {
+                bootstrap();
+                needsBootstrap = false;
+            }
+            if (isCanceled.getAsBoolean()) {
+                res.canceled = true;
+                return res;
+            }
+        }
+    }
+
+    public SearchPageResult searchVideos(String keyword, int offset, String searchId, String backtrace,
+                                         BooleanSupplier isCanceled) throws IOException {
+        return searchVideos(keyword, offset, searchId, backtrace, 0, 0, isCanceled);
+    }
+
+    public SearchPageResult searchVideos(String keyword, int offset, String searchId, String backtrace,
+                                         int sortType, int publishTime) throws IOException {
+        return searchVideos(keyword, offset, searchId, backtrace, sortType, publishTime, () -> false);
+    }
+
+    public SearchPageResult searchVideos(String keyword, int offset, String searchId, String backtrace,
+                                         int sortType, int publishTime, BooleanSupplier isCanceled) throws IOException {
         SearchPageResult res = new SearchPageResult();
         res.nextOffset = offset;
         if (keyword == null) return res;
         String kw = keyword.trim();
         if (kw.isEmpty()) return res;
-        bootstrap();
-
-        final String cacheKey = loginSessionVersion() + ":" + kw + "|" + offset + "|" + (searchId == null ? "" : searchId);
-        synchronized (SEARCH_LOCK) {
-            long now = System.currentTimeMillis();
-            CachedSearch cached = SEARCH_CACHE.get(cacheKey);
-            if (cached != null && now - cached.at < SEARCH_CACHE_MS) return cached.result;
-            if (now < searchBlockedUntil) {
-                res.verificationRequired = true;
-                res.debugNote = "风控冷却中，剩余 " + Math.max(1L, (searchBlockedUntil - now + 999L) / 1000L) + " 秒";
-                return res;
-            }
-            long jitter = (long) (Math.random() * SEARCH_JITTER_MS);
-            long wait = searchLastAt + SEARCH_MIN_GAP_MS + jitter - now;
-            if (wait > 0) {
-                try {
-                    Thread.sleep(wait);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-            searchLastAt = System.currentTimeMillis();
-        }
+        BooleanSupplier cancelCheck = isCanceled != null ? isCanceled : () -> false;
+        int safeSort = sanitizeSearchSortType(sortType);
+        int safePublish = sanitizeSearchPublishTime(publishTime);
+        final String cacheKey = buildSearchCacheKey(loginSessionVersion(), kw, offset, searchId, safeSort, safePublish);
+        SearchPageResult early = awaitSearchSlot(cacheKey, res, cancelCheck);
+        if (early != null) return early;
 
         String encodedKw = Http.enc(kw);
 
         // 实测确认：登录态携带 bd-ticket-guard + dTrait 走 general/search/single 最稳；
         // search/item 垂类接口极易直接触发 X-Vc-Bdturing-Parameters 滑块，不再混打。
         querySearchEndpoint("/aweme/v1/web/general/search/single/", "aweme_general", "normal_search",
-                kw, offset, searchId, backtrace,
-                HOST + "/search/" + encodedKw + "?type=general", true, res);
-        rememberSearchResult(cacheKey, res);
+                kw, offset, searchId, backtrace, safeSort, safePublish,
+                HOST + "/search/" + encodedKw + "?type=general", true, res, cancelCheck);
+        if (cancelCheck.getAsBoolean()) res.canceled = true;
+        // Honor a real server cooldown even if the user changed searches during the HTTP call.
+        if (!res.canceled || res.verificationRequired) rememberSearchResult(cacheKey, res);
         return res;
     }
 
@@ -451,6 +608,7 @@ public final class DouyinApi {
                 searchBlockStreak = Math.min(searchBlockStreak + 1, 3);
                 long cooldown = searchBlockStreak * 60_000L; // 60s -> 120s -> 180s
                 searchBlockedUntil = now + cooldown;
+                res.cooldownSec = cooldown / 1000L;
                 // 登录态保持 s_v_web_id 指纹稳定，避免与 sessionid / ticket-guard 失配；仅游客态轮换
                 if (!loggedIn()) rotateVerifyFp();
                 Diag.w("search", "risk-control triggered, cooldown " + (cooldown / 1000L) + "s (" + res.debugNote + ")");
@@ -490,19 +648,12 @@ public final class DouyinApi {
             return res;
         }
 
-        synchronized (SEARCH_LOCK) {
-            long now = System.currentTimeMillis();
-            if (now < searchBlockedUntil) {
-                res.verificationRequired = true;
-                res.debugNote = "风控冷却中，剩余 " + Math.max(1L, (searchBlockedUntil - now + 999L) / 1000L) + " 秒";
-                return res;
-            }
-            long jitter = (long) (Math.random() * SEARCH_JITTER_MS);
-            long wait = searchLastAt + SEARCH_MIN_GAP_MS + jitter - now;
-            if (wait > 0) {
-                sleepQuietly(wait);
-            }
-            searchLastAt = System.currentTimeMillis();
+        SearchPageResult early = awaitSearchSlot(null, new SearchPageResult(), () -> false);
+        if (early != null) {
+            if (early.canceled) throw new java.io.InterruptedIOException("Live search interrupted");
+            res.verificationRequired = early.verificationRequired;
+            res.debugNote = early.debugNote;
+            return res;
         }
 
         int safeCount = Math.max(6, Math.min(count <= 0 ? 12 : count, 20));
@@ -655,24 +806,26 @@ public final class DouyinApi {
         return null;
     }
 
-    private boolean querySearchEndpoint(String path, String channel, String source,
-                                        String keyword, int offset, String searchId, String backtrace,
-                                        String referer, boolean argus, SearchPageResult out) throws IOException {
+    Map<String, String> buildSearchQueryParams(String channel, String source,
+                                               String keyword, int offset, String searchId, String backtrace,
+                                               int sortType, int publishTime) {
+        int safeSort = sanitizeSearchSortType(sortType);
+        int safePublish = sanitizeSearchPublishTime(publishTime);
         Map<String, String> p = base();
         p.put("search_channel", channel);
         p.put("enable_history", "1");
         p.put("keyword", keyword);
         p.put("search_source", source);
         p.put("query_correct_type", "1");
-        p.put("is_filter_search", "0");
+        p.put("is_filter_search", (safeSort != 0 || safePublish != 0) ? "1" : "0");
         p.put("from_group_id", "");
         p.put("offset", String.valueOf(Math.max(0, offset)));
         p.put("count", "12");
         p.put("need_filter_settings", offset == 0 ? "1" : "0");
         p.put("list_type", "single");
         p.put("disable_rs", "0");
-        p.put("sort_type", "0");
-        p.put("publish_time", "0");
+        p.put("sort_type", String.valueOf(safeSort));
+        p.put("publish_time", String.valueOf(safePublish));
         if ("aweme_general".equals(channel)) {
             p.put("pc_search_top_1_params", "{\"enable_ai_search_top_1\":1}");
         }
@@ -687,7 +840,19 @@ public final class DouyinApi {
         if (backtrace != null && !backtrace.isEmpty()) p.put("backtrace", backtrace);
         String ms = cookies.get("msToken");
         if (ms != null && !ms.isEmpty()) p.put("msToken", ms);
+        return p;
+    }
 
+    private boolean querySearchEndpoint(String path, String channel, String source,
+                                        String keyword, int offset, String searchId, String backtrace,
+                                        int sortType, int publishTime,
+                                        String referer, boolean argus, SearchPageResult out, BooleanSupplier isCanceled) throws IOException {
+        Map<String, String> p = buildSearchQueryParams(channel, source, keyword, offset, searchId, backtrace, sortType, publishTime);
+
+        if (isCanceled.getAsBoolean()) {
+            out.canceled = true;
+            return false;
+        }
         Http.Resp r = loggedIn()
                 ? getAuthedJson(HOST, path, p, referer)
                 : getJson(HOST, path, p, referer, argus);
@@ -700,6 +865,7 @@ public final class DouyinApi {
                 Diag.w("search", out.debugNote);
                 return false;
             }
+            if (r.status < 200 || r.status >= 300) return false;
             if (r.text == null || r.text.trim().isEmpty()) {
                 // 抖音 Web 搜索静默风控常见返回 HTTP 200 + 空响应体，立刻熔断避免连打触发更长封禁
                 out.verificationRequired = true;
@@ -758,6 +924,7 @@ public final class DouyinApi {
 
         java.util.Set<String> seen = new java.util.HashSet<>();
         for (Aweme existing : out.items) seen.add(existing.id);
+        probeSearchSchema(o);
         int rawCount = 0;
         for (String arrKey : new String[]{"data", "search_item_list", "aweme_list"}) {
             JSONArray data = o.optJSONArray(arrKey);
@@ -2762,6 +2929,27 @@ public final class DouyinApi {
 
     // ---------- Direct SMS Login (convenience for VR headsets; may require CAPTCHA on some networks) ----------
 
+    private static final String SMS_RISK_HINT = "请点击「其他方式」使用手机或扫码登录";
+
+    private static int smsErrorCode(JSONObject root, JSONObject data) {
+        if (root == null) return -1;
+        int outer = root.optInt("error_code", data == null ? -1 : 0);
+        return data == null ? outer : data.optInt("error_code", outer);
+    }
+
+    private static String smsDescription(JSONObject root, JSONObject data) {
+        String desc = data == null ? "" : data.optString("description", "");
+        return desc.isEmpty() && root != null ? root.optString("description", "") : desc;
+    }
+
+    private static boolean smsRiskBlocked(int status, int err, String desc, JSONObject data) {
+        boolean blocked = status == 429 || err == 1019 || err == 1023 || err == 1024 || err == 1104
+                || err == 1105 || err == 4031 || desc.contains("频繁")
+                || (data != null && data.has("verify_center_decision_conf"));
+        android.util.Log.d("dytvlogin", "HTTP " + status + ", code=" + err + ", riskBlocked=" + blocked);
+        return blocked;
+    }
+
     /**
      * Sends a Douyin web passport SMS login code to a China mobile number (+86).
      * Returns JSONObject with ok / riskBlocked / error fields. Does NOT attempt to bypass CAPTCHA.
@@ -2793,14 +2981,15 @@ public final class DouyinApi {
         captureResponseMeta(r);
         JSONObject o = json(r);
         JSONObject data = o != null ? o.optJSONObject("data") : null;
-        int err = data != null ? data.optInt("error_code", 0) : (o != null ? o.optInt("error_code", -1) : -1);
-        String desc = data != null ? data.optString("description", "") : (o != null ? o.optString("description", "") : "");
-
+        int err = smsErrorCode(o, data);
+        String desc = smsDescription(o, data);
+        boolean blocked = smsRiskBlocked(r.status, err, desc, data);
+        boolean ok = !blocked && err == 0 && r.status / 100 == 2;
         JSONObject res = new JSONObject();
-        res.put("ok", err == 0);
+        res.put("ok", ok);
         res.put("errorCode", err);
-        res.put("riskBlocked", err == 1105 || err == 1104 || err == 4031 || (data != null && data.has("verify_center_decision_conf")));
-        res.put("message", err == 0 ? "验证码已发送，请查收短信" : (desc.isEmpty() ? "发送失败 (" + err + ")" : desc));
+        res.put("riskBlocked", blocked);
+        res.put("message", blocked ? SMS_RISK_HINT : ok ? "验证码已发送，请查收短信" : (desc.isEmpty() ? "发送失败 (" + err + ")" : desc));
         return res;
     }
 
@@ -2832,10 +3021,10 @@ public final class DouyinApi {
         captureResponseMeta(r);
         JSONObject o = json(r);
         JSONObject data = o != null ? o.optJSONObject("data") : null;
-        int err = data != null ? data.optInt("error_code", 0) : (o != null ? o.optInt("error_code", -1) : -1);
-        String desc = data != null ? data.optString("description", "") : (o != null ? o.optString("description", "") : "");
-
-        boolean ok = err == 0 && (loggedIn() || (data != null && !data.optString("user_id_str", "").isEmpty()));
+        int err = smsErrorCode(o, data);
+        String desc = smsDescription(o, data);
+        boolean blocked = smsRiskBlocked(r.status, err, desc, data);
+        boolean ok = !blocked && err == 0 && r.status / 100 == 2 && (loggedIn() || (data != null && !data.optString("user_id_str", "").isEmpty()));
         if (ok) {
             cookies.saveInvalidSession(null);
             cachedSelfUser = null;
@@ -2843,11 +3032,11 @@ public final class DouyinApi {
         }
         JSONObject res = new JSONObject();
         res.put("ok", ok);
-        res.put("loggedIn", ok || loggedIn());
+        res.put("loggedIn", !blocked && (ok || loggedIn()));
         res.put("errorCode", err);
-        res.put("riskBlocked", err == 1105 || err == 1104 || err == 4031 || (data != null && data.has("verify_center_decision_conf")));
+        res.put("riskBlocked", blocked);
         res.put("nickname", ok ? selfName() : "");
-        res.put("message", ok ? "短信登录成功" : (desc.isEmpty() ? "登录失败 (" + err + ")" : desc));
+        res.put("message", blocked ? SMS_RISK_HINT : ok ? "短信登录成功" : (desc.isEmpty() ? "登录失败 (" + err + ")" : desc));
         return res;
     }
 

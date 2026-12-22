@@ -949,8 +949,8 @@ namespace PhotonVR.Editor
             Material matWater = CreateEnvMat("Mat_Pier_LakeWater.mat", waterSh, 2005);
             matWater.SetTexture("_SkyTex", tex.SkyLake);
             matWater.SetColor("_DeepColor", new Color(0.014f, 0.024f, 0.044f, 1f));
-            matWater.SetVector("_BollardLightA", new Vector4(-2.42f, 0.84f, 3.25f, 0.70f));
-            matWater.SetVector("_BollardLightB", new Vector4( 2.42f, 0.84f, 3.25f, 0.70f));
+            matWater.SetVector("_BollardLightA", new Vector4(-2.42f, 0.84f, 3.25f, 0.40f));
+            matWater.SetVector("_BollardLightB", new Vector4( 2.42f, 0.84f, 3.25f, 0.40f));
             matWater.SetColor("_LanternColor", new Color(1.0f, 0.72f, 0.38f, 1f));
             matWater.SetFloat("_EnvAlpha", 1f);
 
@@ -965,7 +965,7 @@ namespace PhotonVR.Editor
             Material matBollardWood = ConfigurePbrMat("Mat_Pier_BollardWood.mat", pbrSh, tex.WoodBase, tex.WoodNormal, tex.WoodRough,
                 new Color(1.15f, 1.06f, 0.96f, 1f), 1.05f, 0.52f, 0.05f, new Vector2(1.2f, 1.2f),
                 new Color(0.62f, 0.66f, 0.78f, 1f), new Color(0.48f, 0.44f, 0.42f, 1f),
-                keyDir, keyCol, bollardA, bollardColA * 1.55f, bollardB, bollardColB * 1.55f, videoBounce: 0.0f);
+                keyDir, keyCol, bollardA, bollardColA * 1.15f, bollardB, bollardColB * 1.15f, videoBounce: 0.0f);
 
             Material matIron = ConfigurePbrMat("Mat_Pier_IronCaps.mat", pbrSh, tex.WhiteTex, tex.FlatNormalTex, tex.WhiteTex,
                 new Color(0.14f, 0.15f, 0.17f, 1f), 0.1f, 0.38f, 0.72f, Vector2.one,
@@ -974,7 +974,7 @@ namespace PhotonVR.Editor
             Material matCollar = ConfigurePbrMat("Mat_Pier_LanternCollar.mat", pbrSh, tex.WhiteTex, tex.FlatNormalTex, tex.WhiteTex,
                 new Color(0.35f, 0.24f, 0.12f, 1f), 0.0f, 0.45f, 0.0f, Vector2.one,
                 ambSky, ambGnd, keyDir, keyCol, bollardA, bollardColA, bollardB, bollardColB, videoBounce: 0.0f);
-            matCollar.SetColor("_EmissiveColor", new Color(1.05f, 0.74f, 0.36f, 1f));
+            matCollar.SetColor("_EmissiveColor", new Color(0.62f, 0.44f, 0.22f, 1f));
 
             Material matRope = ConfigurePbrMat("Mat_Pier_HempRope.mat", pbrSh, tex.FabricBase, tex.FabricNormal, tex.WhiteTex,
                 new Color(0.76f, 0.68f, 0.56f, 1f), 1.15f, 0.92f, 0.0f, new Vector2(3.0f, 3.0f),
@@ -985,7 +985,7 @@ namespace PhotonVR.Editor
                 ambSky * 1.15f, ambGnd * 1.25f, keyDir, keyCol, bollardA, bollardColA * 0.2f, bollardB, bollardColB * 0.2f, videoBounce: 0.0f);
 
             Material matBollardHalo = CreateEnvMat("Mat_Pier_BollardHalo.mat", haloSh, 2900);
-            matBollardHalo.SetColor("_GlowColor", new Color(1.00f, 0.68f, 0.32f, 0.26f));
+            matBollardHalo.SetColor("_GlowColor", new Color(1.00f, 0.68f, 0.32f, 0.14f));
             matBollardHalo.SetFloat("_EnvAlpha", 1f);
 
             // 4. Real 3D Beveled Timber Pier Planks + Rim Fascia + Sub-Joists + Wet Pilings + Dedicated Bollards
@@ -1708,7 +1708,17 @@ namespace PhotonVR.Editor
             var rt = RenderTexture.GetTemporary(desc);
             RenderTexture prevRt = RenderTexture.active;
             cam.targetTexture = rt;
-            cam.Render();
+            // Thumbnail capture runs outside the player lifecycle, before global exposure is initialized.
+            float previousExposure = Shader.GetGlobalFloat("_PhotonEnvExposure");
+            try
+            {
+                Shader.SetGlobalFloat("_PhotonEnvExposure", 1f);
+                cam.Render();
+            }
+            finally
+            {
+                Shader.SetGlobalFloat("_PhotonEnvExposure", previousExposure);
+            }
 
             RenderTexture.active = rt;
             var tex = new Texture2D(w, h, TextureFormat.RGBA32, false);

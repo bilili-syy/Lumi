@@ -16,7 +16,7 @@ namespace PhotonVR.UI
         private const float PickerDistanceMeters = 1.45f;
         public const float PickerWidthMeters = 1.25f;
         public static float PickerHeightMeters { get { return SpatialEnvironmentCatalog.ShowLegacyScenes ? 0.842f : 0.56f; } }
-        private const int PickerTextRenderQueue = 3162;
+        private const int PickerTextRenderQueue = UiLayer.ModalText;
 
         [SerializeField] private GameObject modalRoot;
         [SerializeField] private SpatialGlassButton btnClose;
@@ -155,49 +155,8 @@ namespace PhotonVR.UI
 
         private void PositionInFrontOfEye(out bool bothEyesInMargin)
         {
-            bothEyesInMargin = true;
-            if (_mainCamera == null || modalRoot == null) return;
-
-            Vector3 eyePos = _mainCamera.transform.position;
-            Vector3 fwd = _mainCamera.transform.forward;
-            if (fwd.sqrMagnitude < 0.0001f) fwd = Vector3.forward;
-            fwd.Normalize();
-
-            float fx, fy, fz, _;
-            SpatialWindowLayoutMemory.ComputePostureAwareForward(fwd.x, fwd.y, fwd.z, out fx, out fy, out fz, out _);
-            Vector3 targetDir = new Vector3(fx, fy, fz).normalized;
-            Quaternion rot = Quaternion.LookRotation(targetDir, Vector3.up) * Quaternion.Euler(3f, 0f, 0f);
-            Vector3 finalDir = (rot * Vector3.forward).normalized;
-
-            modalRoot.transform.position = eyePos + finalDir * PickerDistanceMeters;
-            modalRoot.transform.rotation = Quaternion.LookRotation(finalDir, Vector3.up);
-            modalRoot.transform.localScale = Vector3.one;
-
-            if (_mainCamera.stereoEnabled)
-            {
-                float hw = PickerWidthMeters * 0.5f;
-                float hh = PickerHeightMeters * 0.5f;
-                Vector3[] corners =
-                {
-                    new Vector3(-hw, -hh, 0f), new Vector3(hw, -hh, 0f),
-                    new Vector3(-hw,  hh, 0f), new Vector3(hw,  hh, 0f)
-                };
-                Camera.StereoscopicEye[] eyes = { Camera.StereoscopicEye.Left, Camera.StereoscopicEye.Right };
-                for (int e = 0; e < eyes.Length; e++)
-                {
-                    Matrix4x4 vp = _mainCamera.GetStereoProjectionMatrix(eyes[e]) * _mainCamera.GetStereoViewMatrix(eyes[e]);
-                    for (int c = 0; c < corners.Length; c++)
-                    {
-                        Vector3 wp = modalRoot.transform.TransformPoint(corners[c]);
-                        Vector4 clip = vp * new Vector4(wp.x, wp.y, wp.z, 1f);
-                        if (clip.w <= 0.01f || Mathf.Abs(clip.x / clip.w) > 0.92f || Mathf.Abs(clip.y / clip.w) > 0.92f)
-                        {
-                            bothEyesInMargin = false;
-                            return;
-                        }
-                    }
-                }
-            }
+            ModalPlacement.PlaceInFrontOfEye(_mainCamera, modalRoot, ModalPlacement.Facing.ScenePicker,
+                PickerDistanceMeters, PickerWidthMeters, PickerHeightMeters, 3f, out _, out bothEyesInMargin);
         }
 
         private void EnsureTextMaterial()

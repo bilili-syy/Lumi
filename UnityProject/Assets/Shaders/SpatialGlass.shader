@@ -174,7 +174,7 @@ Shader "PhotonVR/SpatialGlass"
                 {
                     half3 childCol = saturate(_TintColor.rgb + (half3)(sheen * 0.65 + diagGrad));
                     half3 finalChild = childCol + _RimColor.rgb * (half)(borderBand * _RimColor.a * rimDirectional);
-                    finalChild = lerp(finalChild, half3(.66h,.96h,.93h), contact * .38h);
+                    finalChild = lerp(finalChild, _RimColor.rgb, contact * .38h);
                     finalChild *= 1.0h - press * .22h;
                     half childAlpha = saturate(_TintColor.a + (half)(borderBand * 0.14) + glint) * (half)bodyMask * hudVis;
                     return half4(finalChild, childAlpha);
@@ -188,7 +188,7 @@ Shader "PhotonVR/SpatialGlass"
                 half3 ambBoost = (_AmbientTint.rgb + liveAmbient) * (half)_AmbientInfluence;
                 half inset = lower * (half)(1.0 - smoothstep(.0, .095, -dist));
                 half3 edgeLight = _RimColor.rgb * (half)(borderBand * _RimColor.a * rimDirectional + fresnel);
-                edgeLight += half3(.031h,.048h,.065h) * lower * lip;
+                edgeLight += _RimColor.rgb * .05h * lower * lip;
 
                 // Main Frosted Glass Panel: True local per-eye blurred backdrop in virtual scenes!
                 bool useRealBlur = (_PhotonGlassBackdropAvailable > 0.5) && (_PhotonGlassDebugMode < 0.5);
@@ -211,7 +211,7 @@ Shader "PhotonVR/SpatialGlass"
 
                     // Replace high-frequency interior cleanly with frosted RGB (no unblurred background bleed-through!)
                     half3 glassRGB = lerp(blurred, _TintColor.rgb, (half)tintWeight);
-                    glassRGB += (half3)(sheen + diagGrad) + ambBoost + glint * half3(.55h,.80h,1.0h);
+                    glassRGB += (half3)(sheen + diagGrad) + ambBoost + glint * _RimColor.rgb * .8h;
                     glassRGB = glassRGB * (1.0h - inset * .24h) + edgeLight;
 
                     return half4(saturate(glassRGB), (half)bodyMask * hudVis);
@@ -223,7 +223,7 @@ Shader "PhotonVR/SpatialGlass"
                     : ((_PhotonGlassDebugMode > 0.5) ? saturate(_TintColor.a * 1.15) : saturate(0.58 + _TintColor.a * 0.42));
                 float topShadeMr = _TopDarken * smoothstep(0.42, 0.92, IN.uv.y);
                 half3 mrCol = saturate(_TintColor.rgb * (half)(1.0 - topShadeMr * 0.45) + (half3)(sheen + diagGrad) + ambBoost);
-                mrCol += glint * half3(.55h,.80h,1.0h);
+                mrCol += glint * _RimColor.rgb * .8h;
                 mrCol = mrCol * (1.0h - inset * .24h) + edgeLight;
                 return half4(mrCol, saturate((half)(fallbackAlpha + topShadeMr * 0.25 + borderBand * 0.15)) * (half)bodyMask * hudVis);
             }

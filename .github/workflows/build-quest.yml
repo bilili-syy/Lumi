@@ -28,10 +28,26 @@ jobs:
           tool-cache: false
 
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Verify signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEYALIAS_NAME: ${{ secrets.ANDROID_KEYALIAS_NAME }}
+          ANDROID_KEYALIAS_PASS: ${{ secrets.ANDROID_KEYALIAS_PASS }}
+        run: |
+          for v in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASS ANDROID_KEYALIAS_NAME ANDROID_KEYALIAS_PASS; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Missing required signing secret: $v"
+              exit 1
+            fi
+          done
 
       - name: Select Quest profile and enable online bridge
         run: |
@@ -57,20 +73,106 @@ jobs:
           customImage: unityci/editor:ubuntu-6000.3.30f1-android-4
           targetPlatform: Android
           buildMethod: PhotonVR.Editor.XRBuildTool.BuildQuestPersonalDouyinPureXrCLI
+          androidKeystoreName: release.keystore
+          androidKeystoreBase64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          androidKeystorePass: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          androidKeyaliasName: ${{ secrets.ANDROID_KEYALIAS_NAME }}
+          androidKeyaliasPass: ${{ secrets.ANDROID_KEYALIAS_PASS }}
           allowDirtyBuild: true
 
-      - name: Collect APK
+      - name: Clean temporary keystore
+        if: always()
+        run: sudo rm -f UnityProject/release.keystore
+
+      - name: Collect APK and verify signing certificate
         id: apk
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           [ "${GITHUB_REF_TYPE}" = "tag" ] || VERSION="dev-${GITHUB_SHA::7}"
-          mkdir -p dist
-          SRC=$(sudo find artifacts/builds/quest-personal -name '*.apk' | head -n1)
+          mkdir -p dist release-work
+          SRC=$(sudo find artifacts/builds/quest-personal -maxdepth 1 -name '*.apk' | head -n1)
           test -n "$SRC"
-          sudo cp "$SRC" "dist/Lumi-${VERSION}.apk"
-          sudo chown -R "$(id -u)":"$(id -g)" dist
-          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          MANIFEST_SRC="artifacts/builds/quest-personal/build-manifest.json"
+          test -f "$MANIFEST_SRC"
+          APK_NAME=$(basename "$SRC")
+          sudo cp "$SRC" "dist/${APK_NAME}"
+          sudo cp "$MANIFEST_SRC" "release-work/build-manifest.json"
+          sudo chown -R "$(id -u)":"$(id -g)" dist release-work
+
+          python - "dist/${APK_NAME}" <<'PY'
+          import hashlib, struct, sys
+
+          EXPECTED = "a118930b4bc293bfe22a8edfb899a0c188850fe166a15ffc3e3418a14cc30c00"
+          path = sys.argv[1]
+          with open(path, "rb") as f:
+              data = f.read()
+          eocd = data.rfind(b"PK\x05\x06")
+          if eocd == -1:
+              raise SystemExit("ERROR: Missing ZIP EOCD in APK")
+          cd_offset = struct.unpack_from("<I", data, eocd + 16)[0]
+          if data[cd_offset - 16:cd_offset] != b"APK Sig Block 42":
+              raise SystemExit("ERROR: Missing APK Signature Scheme v2/v3 block")
+          block_size = struct.unpack_from("<Q", data, cd_offset - 24)[0]
+          pos = cd_offset - block_size
+          end = cd_offset - 24
+          certs = []
+          while pos < end:
+              pair_len = struct.unpack_from("<Q", data, pos)[0]
+              pair_id = struct.unpack_from("<I", data, pos + 8)[0]
+              val = data[pos + 12:pos + 8 + pair_len]
+              pos += 8 + pair_len
+              if pair_id in (0x7109871A, 0xF05368C0):
+                  signers_len = struct.unpack_from("<I", val, 0)[0]
+                  sp = 4
+                  while sp < 4 + signers_len:
+                      s_len = struct.unpack_from("<I", val, sp)[0]
+                      signer = val[sp + 4:sp + 4 + s_len]
+                      sp += 4 + s_len
+                      sd_len = struct.unpack_from("<I", signer, 0)[0]
+                      sd = signer[4:4 + sd_len]
+                      digests_len = struct.unpack_from("<I", sd, 0)[0]
+                      cp = 4 + digests_len
+                      certs_len = struct.unpack_from("<I", sd, cp)[0]
+                      cp += 4
+                      cend = cp + certs_len
+                      while cp < cend:
+                          c_len = struct.unpack_from("<I", sd, cp)[0]
+                          cert_der = sd[cp + 4:cp + 4 + c_len]
+                          certs.append(hashlib.sha256(cert_der).hexdigest())
+                          cp += 4 + c_len
+          certs = sorted(set(certs))
+          print("Verified APK signer SHA-256:", certs)
+          if EXPECTED not in certs:
+              raise SystemExit(f"ERROR: Signing cert mismatch! expected={EXPECTED}, got={certs}")
+          PY
+
+          (cd dist && sha256sum "${APK_NAME}" > SHA256SUMS.txt)
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate releases.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          EXISTING_ARG=""
+          if gh release download --repo "${GITHUB_REPOSITORY}" --pattern releases.json --output release-work/previous.json 2>/dev/null; then
+            EXISTING_ARG="--existing release-work/previous.json"
+          fi
+          NOTES=$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" | sed '/^[[:space:]]*$/d')
+          if [ -z "$NOTES" ]; then
+            NOTES=$(git log -1 --pretty=%s)
+          fi
+          printf '%s\n' "$NOTES" > release-work/notes.txt
+          python tools/publish_release.py \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "${GITHUB_REF_NAME}" \
+            --apk "dist/${{ steps.apk.outputs.apk_name }}" \
+            --manifest "release-work/build-manifest.json" \
+            ${EXISTING_ARG} \
+            --notes-file release-work/notes.txt \
+            --out dist/releases.json
+          cat dist/releases.json
 
       - uses: actions/upload-artifact@v4
         with:
@@ -93,12 +195,13 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') && steps.relcheck.outputs.exists != 'true'
         uses: softprops/action-gh-release@v2
         with:
+          make_latest: true
           files: dist/*
           generate_release_notes: true
           body: |
             流光 Lumi ${{ github.ref_name }} · Meta Quest 3 / 3S
 
-            安装：`adb install -r Lumi-${{ steps.apk.outputs.version }}.apk`，或用 SideQuest 拖入。
+            安装：在应用内点击「更多 → 高级 → 检查更新」原地升级（保留全部登录态与数据），或执行 `adb install -r ${{ steps.apk.outputs.apk_name }}` / 使用 SideQuest 拖入。
             演示视频：https://www.bilibili.com/video/BV1CEUiz2E7b/
 
             个人学习项目，非抖音官方客户端，详见 README 免责声明。

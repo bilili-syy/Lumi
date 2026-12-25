@@ -138,11 +138,25 @@ namespace PhotonVR.Editor
             public static SigningSettings FromEnvironment()
             {
                 string path = Environment.GetEnvironmentVariable("PHOTONVR_KEYSTORE_PATH");
-                if (string.IsNullOrEmpty(path)) return null;
-                if (!File.Exists(path)) throw new BuildFailedException("PHOTONVR_KEYSTORE_PATH does not identify a file.");
-                return new SigningSettings { custom = true, path = Path.GetFullPath(path),
-                    password = Required("PHOTONVR_KEYSTORE_PASS"), alias = Required("PHOTONVR_KEYALIAS_NAME"),
-                    aliasPassword = Required("PHOTONVR_KEYALIAS_PASS") };
+                if (!string.IsNullOrEmpty(path))
+                {
+                    if (!File.Exists(path)) throw new BuildFailedException("PHOTONVR_KEYSTORE_PATH does not identify a file.");
+                    return new SigningSettings { custom = true, path = Path.GetFullPath(path),
+                        password = Required("PHOTONVR_KEYSTORE_PASS"), alias = Required("PHOTONVR_KEYALIAS_NAME"),
+                        aliasPassword = Required("PHOTONVR_KEYALIAS_PASS") };
+                }
+
+                // GameCI unity-builder@v4 decodes androidKeystoreBase64 into $PROJECT_PATH/$ANDROID_KEYSTORE_NAME
+                // and forwards ANDROID_KEYSTORE_NAME / PASS / KEYALIAS_NAME / KEYALIAS_PASS into the container.
+                string ciName = Environment.GetEnvironmentVariable("ANDROID_KEYSTORE_NAME");
+                if (string.IsNullOrWhiteSpace(ciName)) return null;
+                string projectRoot = Path.GetDirectoryName(Application.dataPath);
+                string resolved = Path.IsPathRooted(ciName) ? ciName : Path.Combine(projectRoot, ciName);
+                if (!File.Exists(resolved) && File.Exists(ciName)) resolved = Path.GetFullPath(ciName);
+                if (!File.Exists(resolved)) throw new BuildFailedException("ANDROID_KEYSTORE_NAME does not identify a file: " + resolved);
+                return new SigningSettings { custom = true, path = Path.GetFullPath(resolved),
+                    password = Required("ANDROID_KEYSTORE_PASS"), alias = Required("ANDROID_KEYALIAS_NAME"),
+                    aliasPassword = Required("ANDROID_KEYALIAS_PASS") };
             }
 
             public static SigningSettings Capture()

@@ -354,24 +354,25 @@ namespace PhotonVR.Editor
             var btnAdvanced = settings.Button("Advanced", "高级", -.081f, -.12f, .152f, .06f);
             var btnMoreBack = settings.Button("MoreBack", UiStrings.Back, .081f, -.12f, .152f, .06f);
 
-            // R16+: Advanced popover holds display settings, immersive, curvature, danmaku, reset and (dev builds only) the diagnostic lab.
+            // R16+: Advanced popover holds display settings, immersive, curvature, danmaku, hand gesture, reset and (dev builds only) the diagnostic lab.
             var advancedMenuRoot = new GameObject("AdvancedMenuGlassPanel");
             advancedMenuRoot.transform.SetParent(bottomDockChrome.transform, false);
             advancedMenuRoot.transform.localPosition = new Vector3(0f, 0f, -.004f);
-            var advPlate = CreateCleanQuad("AdvancedPlate", advancedMenuRoot.transform, new Vector3(0, 0, .008f), new Vector3(.36f, .64f, 1),
-                Ui.Panel("Mat_AdvancedPlate.mat", .36f / .64f, UiPanelStyle.Panel, UiRadius.Card, 0, true, UiLayer.Hud));
+            var advPlate = CreateCleanQuad("AdvancedPlate", advancedMenuRoot.transform, new Vector3(0, 0, .008f), new Vector3(.36f, .80f, 1),
+                Ui.Panel("Mat_AdvancedPlate.mat", .36f / .80f, UiPanelStyle.Panel, UiRadius.Card, 0, true, UiLayer.Hud));
             Object.DestroyImmediate(advPlate.GetComponent<Collider>());
             var advGuard = new GameObject("AdvancedGuardCollider");
             advGuard.transform.SetParent(advancedMenuRoot.transform, false);
             advGuard.transform.localPosition = new Vector3(0f, 0f, 0.004f);
-            advGuard.AddComponent<BoxCollider>().size = new Vector3(.36f, .64f, .025f);
+            advGuard.AddComponent<BoxCollider>().size = new Vector3(.36f, .80f, .025f);
             advGuard.AddComponent<SpatialHudPlate>().IsMorePopover = true;
             var advanced = new Ui.Form(advancedMenuRoot.transform, moreBtnMat, -.006f, new Vector2(.005f, .016f), stationary: false);
             // Runtime packs active children in this order before showing the popover.
-            var btnDisplaySettings = advanced.Button("DisplaySettings", "显示", 0, .24f, .315f, .06f);
-            var btnImmersive = advanced.Button("Immersive", "沉浸观看", 0, .16f, .315f, .06f);
-            var btnCurved = advanced.Button("Curved", "曲面屏", 0, .08f, .315f, .06f);
-            var btnDanmakuSettings = advanced.Button("DanmakuSettings", "弹幕设置", 0, 0, .315f, .06f);
+            var btnDisplaySettings = advanced.Button("DisplaySettings", "显示", 0, .32f, .315f, .06f);
+            var btnImmersive = advanced.Button("Immersive", "沉浸观看", 0, .24f, .315f, .06f);
+            var btnCurved = advanced.Button("Curved", "曲面屏", 0, .16f, .315f, .06f);
+            var btnDanmakuSettings = advanced.Button("DanmakuSettings", "弹幕设置", 0, .08f, .315f, .06f);
+            var btnHandGesture = advanced.Button("HandGesture", "手势控制：开", 0, 0f, .315f, .06f);
             var btnResetLayout = advanced.Button("ResetLayout", "恢复默认", 0, -.08f, .315f, .06f);
             var btnVisualDiag = advanced.Button("VisualDiag", "清晰度诊断", 0, -.16f, .315f, .06f);
             var btnCheckUpdate = advanced.Button("CheckUpdate", "检查更新", 0, -.24f, .315f, .062f);
@@ -726,6 +727,7 @@ namespace PhotonVR.Editor
             scenePickerModal.Configure(scenePickerRoot, btnPickerClose, sceneCardButtons, sceneRings, sceneBadges);
 
             var rayInteractor = sysObj.AddComponent<SpatialRayInteractor>();
+            var handGestureInput = sysObj.AddComponent<XRHandGestureInputSource>();
             var hudVisibility = sysObj.AddComponent<SpatialHudVisibilityController>();
             hudVisibility.Configure(new[] { chrome.Header, chrome.Rail, bottomDockChrome, grabObj }, rayInteractor);
 
@@ -778,6 +780,7 @@ namespace PhotonVR.Editor
                 btnPrev, chrome.Play, btnNext, btnMute, btnScaleDown, btnScaleUp, btnRecenter);
             playerCtrl.WireDanmaku(danmakuPanel, btnDanmakuSettings);
             playerCtrl.WireDisplaySettings(displaySettingsPanel, btnDisplaySettings, videoCompCtrl);
+            playerCtrl.WireHandGesture(handGestureInput, btnHandGesture);
             playerCtrl.WireVisualDiagnostic(visualDiagPanel, btnVisualDiag, advancedMenuRoot, btnAdvanced, btnAdvancedBack);
             playerCtrl.WireUpdate(btnCheckUpdate, BuildUpdateModal(sysObj, hudLayer, modalTextMat, modalBtnBaseMat));
             playerCtrl.WirePlayerBars(chrome.Home, chrome.Search, chrome.Profile, chrome.Brightness, chrome.Creator,

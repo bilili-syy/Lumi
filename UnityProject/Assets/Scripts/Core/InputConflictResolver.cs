@@ -23,6 +23,26 @@ namespace PhotonVR.Core
         public bool IsGrabActive { get; private set; }
         public bool IsWaitingForReleaseAfterModal { get; private set; }
 
+        /// <summary>
+        /// Priority guard: Modal/CommentScroll > SeekBar/WindowDrag/ActiveGrab/PostModalRelease > AirHandGesture.
+        /// </summary>
+        public bool IsHandGestureBlocked
+        {
+            get
+            {
+                return IsModalOrCommentsFocused
+                    || IsDraggingSeekOrWindow
+                    || IsGrabActive
+                    || IsWaitingForReleaseAfterModal
+                    || _suppressUntilHandRelease;
+            }
+        }
+
+        public bool CanAcceptAirGesture(bool pointerHoveringUi, bool activeRayOrStickInteraction)
+        {
+            return !IsHandGestureBlocked && !pointerHoveringUi && !activeRayOrStickInteraction;
+        }
+
         private bool _stickArmed = true;
         private bool _suppressUntilHandRelease = false;
 

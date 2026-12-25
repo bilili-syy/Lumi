@@ -522,6 +522,7 @@ namespace PhotonVR.UI
                 }
 
                 BindGlassButtonEvents();
+                InitializeHandGesture();
 
                 _session = new PlaybackSession(videoBackend);
                 InitializeUpdates();
@@ -656,9 +657,9 @@ namespace PhotonVR.UI
             if (btnEnvironment != null) btnEnvironment.Clicked += ToggleScenePickerModal;
             if (btnAmbilight != null) btnAmbilight.Clicked += CycleAmbilightMode;
             if (btnCurved != null) btnCurved.Clicked += ToggleCurvedScreen;
-            if (btnPrev != null) btnPrev.Clicked += TriggerPreviousVideo;
+            if (btnPrev != null) btnPrev.Clicked += () => TriggerPreviousVideo();
             if (btnPlayPause != null) btnPlayPause.Clicked += () => { if (_session != null) _session.TogglePlayPause(); };
-            if (btnNext != null) btnNext.Clicked += TriggerNextVideo;
+            if (btnNext != null) btnNext.Clicked += () => TriggerNextVideo();
             if (btnMute != null) btnMute.Clicked += ToggleMute;
             if (btnScaleDown != null) btnScaleDown.Clicked += () => { WakeHud(); if (screenController != null) screenController.AdjustUserScale(-0.14f); };
             if (btnScaleUp != null) btnScaleUp.Clicked += () => { WakeHud(); if (screenController != null) screenController.AdjustUserScale(0.14f); };
@@ -779,6 +780,7 @@ namespace PhotonVR.UI
             PollHeadsetPresence();
             PollKeyboardInput();
             PollXRControllerInput();
+            TickHandGesture();
             UpdateHudAutoHide();
             UpdateToastTimer();
             FlushDirtyResumeStoreIfNeeded(force: false);
@@ -1140,11 +1142,12 @@ namespace PhotonVR.UI
                 _prevRightPrimary = primary;
                 _prevRightSecondary = secondary;
 
-                if (secondaryPressed) HandlePanelBack();
+                if (secondaryPressed) { NotifyExternalGestureSuppression(); HandlePanelBack(); }
                 else if (browsing)
                 {
                     if (Mathf.Abs(rightStickY) > UiInput.StickThreshold && _commentScrollCooldown <= 0f)
                     {
+                        NotifyExternalGestureSuppression();
                         queuePanel.Turn(rightStickY < 0 ? 1 : -1);
                         _commentScrollCooldown = UiInput.StickRepeat;
                     }
@@ -1154,6 +1157,7 @@ namespace PhotonVR.UI
                     // Right stick scrolls comments without swiping the background video.
                     if (Mathf.Abs(rightStickY) > UiInput.StickThreshold && _commentScrollCooldown <= 0f)
                     {
+                        NotifyExternalGestureSuppression();
                         commentDrawer.Scroll(rightStickY < 0f ? 2 : -2);
                         _commentScrollCooldown = UiInput.StickRepeat;
                     }
@@ -1161,12 +1165,15 @@ namespace PhotonVR.UI
                 else if (!anyModalOpen && !_inputResolver.IsWaitingForReleaseAfterModal)
                 {
                     if (InPanorama && _openTools == null && !rayInteractor.IsDraggingActive && stick.sqrMagnitude > .04f)
+                    {
+                        NotifyExternalGestureSuppression();
                         panorama.Rotate(stick * (32f * Time.unscaledDeltaTime));
+                    }
                     InputSwipeCommand cmd = _inputResolver.EvaluateVerticalStick(InPanorama ? 0f : rightStickY);
-                    if (cmd == InputSwipeCommand.NextVideo) { TriggerNextVideo(); }
-                    else if (cmd == InputSwipeCommand.PreviousVideo) { TriggerPreviousVideo(); }
+                    if (cmd == InputSwipeCommand.NextVideo) { NotifyExternalGestureSuppression(); TriggerNextVideo(); }
+                    else if (cmd == InputSwipeCommand.PreviousVideo) { NotifyExternalGestureSuppression(); TriggerPreviousVideo(); }
 
-                    if (primaryPressed) ToggleEnvironment();
+                    if (primaryPressed) { NotifyExternalGestureSuppression(); ToggleEnvironment(); }
                 }
             }
 
@@ -1193,10 +1200,12 @@ namespace PhotonVR.UI
                 // X always toggles Login modal (closes comments mutually exclusively)
                 if (xPressed)
                 {
+                    NotifyExternalGestureSuppression();
                     ToggleQrLoginPanel();
                 }
                 else if (!anyModalOpen && !_inputResolver.IsWaitingForReleaseAfterModal && yPressed)
                 {
+                    NotifyExternalGestureSuppression();
                     WakeHud();
                     CycleSource();
                 }
@@ -1209,6 +1218,7 @@ namespace PhotonVR.UI
                     if (!_leftStickHoldTriggered)
                     {
                         _leftStickHoldTriggered = true;
+                        NotifyExternalGestureSuppression();
                         if (UpdateOpen) updateModal.Show(mainCamera, _updates.Snapshot);
                         else if (loginModalOpen) qrLoginController.RecenterModal();
                         else if (pickerOpen) scenePickerModal.RecenterPanel();
@@ -1386,6 +1396,7 @@ namespace PhotonVR.UI
 
         private void OnVideoTap()
         {
+            NotifyExternalGestureSuppression();
             if (hudVisibility != null && (hudVisibility.IsHiddenOrFadingOut || hudVisibility.IsSwallowingWakeTrigger)) return;
             if (_session == null || IsModalOpen || _openTools != null || screenController == null || !screenController.CanAcceptVideoSwipe) return;
             PlaybackState state = _session.State;
@@ -1404,13 +1415,14 @@ namespace PhotonVR.UI
 
         private void OnVideoSwipe(int direction)
         {
+            NotifyExternalGestureSuppression();
             if (direction > 0) TriggerNextVideo();
             else TriggerPreviousVideo();
         }
 
-        private void TriggerNextVideo()
+        private bool TriggerNextVideo()
         {
-            if (_session == null) return;
+            if (_session == null) return false;
             long approxSeq = _session.CurrentSwitchSeq + 1;
             if (_telemetry != null) _telemetry.Record(TelemetryStage.InputAccepted, approxSeq);
             if (screenController != null)
@@ -1420,12 +1432,12 @@ namespace PhotonVR.UI
             }
             // Q1.4: Do NOT eagerly capture snapshot or freeze Ambilight here — OnBeforeSwitchHandover runs
             // ONLY if a concrete next item is actually ready to hand over (never on page-tail wait!).
-            _session.Next();
+            return _session.Next();
         }
 
-        private void TriggerPreviousVideo()
+        private bool TriggerPreviousVideo()
         {
-            if (_session == null) return;
+            if (_session == null) return false;
             long approxSeq = _session.CurrentSwitchSeq + 1;
             if (_telemetry != null) _telemetry.Record(TelemetryStage.InputAccepted, approxSeq);
             if (screenController != null)
@@ -1433,7 +1445,7 @@ namespace PhotonVR.UI
                 screenController.TriggerImmediateDirectionKick(-1);
                 if (_telemetry != null) _telemetry.Record(TelemetryStage.FeedbackVisible, approxSeq);
             }
-            _session.Previous();
+            return _session.Previous();
         }
 
         private void OnBeforeSwitchHandover(MediaItem targetItem, int direction)
@@ -2693,6 +2705,7 @@ namespace PhotonVR.UI
                 btnImmersive.IsActive = _manualImmersiveActive;
                 btnImmersive.SetLabel(_manualImmersiveActive ? "退出沉浸" : "沉浸观看");
             }
+            RefreshHandGestureButton();
 
             if (btnLogin != null && DouyinMediaSource.IsNativeBridgeAvailable)
             {
@@ -2794,6 +2807,7 @@ namespace PhotonVR.UI
             PhotonFrostedGlassFeature.IsHudLayerVisible = true;
             if (videoCompositionController != null) videoCompositionController.StateChanged -= OnVideoSamplingPathChanged;
             if (videoBackend != null) videoBackend.RenderTextureChanged -= OnRenderTextureChanged;
+            DisposeHandGesture();
             DisposeDisplaySystems();
             if (_session != null)
             {

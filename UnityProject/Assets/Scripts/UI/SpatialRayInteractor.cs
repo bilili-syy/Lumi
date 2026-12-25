@@ -16,6 +16,7 @@ namespace PhotonVR.UI
     /// - Plane-projected SeekBar scrub drag (preview during drag, single Seek() commit on release).
     /// - Preserves Round 1 wake-before-raycast, exclusive modal focus, and zero white borders at rest!
     /// </summary>
+    [DefaultExecutionOrder(-20)]
     [RequireComponent(typeof(LineRenderer))]
     public sealed class SpatialRayInteractor : MonoBehaviour
     {
@@ -160,12 +161,32 @@ namespace PhotonVR.UI
         private bool _prevLeftGrip;
         private readonly List<InputDevice> _rightDevices = new List<InputDevice>();
         private readonly List<InputDevice> _leftDevices = new List<InputDevice>();
+        private float _lastControllerActivityTime = -10f;
 
         public bool IsAnyTriggerHeld { get; private set; }
         public bool IsAnyGripHeld { get; private set; }
         public bool IsSeekDragging { get { return _mode == InteractionMode.SeekScrub; } }
         public bool IsDraggingActive { get { return _mode != InteractionMode.None; } }
+        public bool IsInteracting { get { return _mode != InteractionMode.None || IsActiveComponent(_modalDragBar) || IsAnyTriggerHeld || IsAnyGripHeld; } }
+        public bool IsHoveringInteractiveUi
+        {
+            get
+            {
+                return IsActiveComponent(_hoveredButton)
+                    || IsActiveComponent(_hoveredGrabBar)
+                    || IsActiveComponent(_hoveredCorner)
+                    || IsActiveComponent(_hoveredSeek);
+            }
+        }
+        public bool IsControllerActivelyDriving { get { return Time.unscaledTime - _lastControllerActivityTime <= 0.65f; } }
         public string LastHitObjectName { get; private set; }
+
+        private static bool IsActiveComponent(Component c)
+        {
+            if (c == null || !c.gameObject.activeInHierarchy) return false;
+            if (c is Behaviour b && !b.enabled) return false;
+            return true;
+        }
 
         public void Configure(
             Camera cam,
@@ -187,6 +208,13 @@ namespace PhotonVR.UI
         {
             _exclusiveModalRoot = modalRoot;
             _onModalOutsideClick = onOutsideClick;
+            if (_modalDragBar != null)
+            {
+                _modalDragBar.EndDrag();
+                _modalDragBar = null;
+                _modalDragByGrip = false;
+            }
+            HoverSeek(null);
             UpdateHoveredButton(null);
             UpdateHoveredGrabBar(null);
             _hoveredCorner = null;
@@ -211,6 +239,7 @@ namespace PhotonVR.UI
 
         public void OnHudFullyHidden()
         {
+            HoverSeek(null);
             UpdateHoveredButton(null);
             UpdateHoveredGrabBar(null);
             if (_mode != InteractionMode.CornerResize && _mode != InteractionMode.TwoHandScale)
@@ -251,6 +280,12 @@ namespace PhotonVR.UI
                 _activeSeekBar.CancelScrubDrag();
                 _activeSeekBar = null;
             }
+            if (_modalDragBar != null)
+            {
+                _modalDragBar.EndDrag();
+                _modalDragBar = null;
+                _modalDragByGrip = false;
+            }
             _activeCorner = null;
             _mode = InteractionMode.None;
             _startedByGrip = false;
@@ -260,6 +295,7 @@ namespace PhotonVR.UI
                 _conflictResolver.EndGrab();
                 _conflictResolver.IsDraggingSeekOrWindow = false;
             }
+            HoverSeek(null);
             UpdateHoveredButton(null);
             UpdateHoveredGrabBar(null);
             _hoveredCorner = null;
@@ -357,11 +393,20 @@ namespace PhotonVR.UI
                 if (Application.platform == RuntimePlatform.Android)
                 {
                     _waitReleaseAfterTrackingLoss = true;
+                    IsAnyTriggerHeld = false;
+                    IsAnyGripHeld = false;
                     if (IsDraggingActive)
                     {
                         if (_conflictResolver != null) _conflictResolver.OnHandTrackingLost();
+                    }
+                    if (IsDraggingActive || _modalDragBar != null)
+                    {
                         ForceCancelActiveInteraction();
                     }
+                    HoverSeek(null);
+                    UpdateHoveredButton(null);
+                    UpdateHoveredGrabBar(null);
+                    _hoveredCorner = null;
                     HidePointerVisuals();
                     UpdateCornerHints(false);
                     return;
@@ -369,6 +414,16 @@ namespace PhotonVR.UI
 
                 if (mainCamera == null)
                 {
+                    IsAnyTriggerHeld = false;
+                    IsAnyGripHeld = false;
+                    if (IsDraggingActive || _modalDragBar != null)
+                    {
+                        ForceCancelActiveInteraction();
+                    }
+                    HoverSeek(null);
+                    UpdateHoveredButton(null);
+                    UpdateHoveredGrabBar(null);
+                    _hoveredCorner = null;
                     HidePointerVisuals();
                     UpdateCornerHints(false);
                     return;
@@ -396,6 +451,11 @@ namespace PhotonVR.UI
 
             IsAnyTriggerHeld = anyTrigHeld;
             IsAnyGripHeld = anyGripHeld;
+            if (hasXr && (anyTrigHeld || anyGripHeld || _mode != InteractionMode.None || _modalDragBar != null ||
+                (left.Valid && Mathf.Abs(left.StickY) > 0.20f) || (right.Valid && Mathf.Abs(right.StickY) > 0.20f)))
+            {
+                _lastControllerActivityTime = Time.unscaledTime;
+            }
 
             bool modalActive = IsModalOpen();
             if (modalActive || IsDraggingActive) HoverSeek(null);
@@ -505,6 +565,7 @@ namespace PhotonVR.UI
                 if (_hudVisibility.IsHidden && !anyGripDown)
                 {
                     LastHitObjectName = "";
+                    HoverSeek(null);
                     UpdateHoveredButton(null);
                     UpdateHoveredGrabBar(null);
                     _hoveredCorner = null;

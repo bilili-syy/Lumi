@@ -10,6 +10,7 @@
     "Unity.XR.ARFoundation",
     "Unity.XR.CompositionLayers",
     "Unity.XR.CoreUtils",
+    "Unity.XR.Hands",
     "Unity.XR.Interaction.Toolkit",
     "Unity.XR.Management",
     "Unity.XR.OpenXR"

@@ -19,6 +19,8 @@
         android:usesCleartextTraffic="true"
         tools:replace="android:allowBackup">
 
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+
         <meta-data android:name="com.oculus.ossplash" android:value="true" />
         <meta-data android:name="com.oculus.handtracking.frequency" android:value="HIGH" />
 

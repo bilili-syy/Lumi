@@ -48,6 +48,7 @@ public final class Http {
         int maxHops = manualFollow ? 5 : 0;
 
         for (int hop = 0; ; hop++) {
+            if (!isHttpOrHttps(currentUrl)) throw new IOException("Unsupported HTTP URL");
             HttpURLConnection c = (HttpURLConnection) new URL(currentUrl).openConnection();
             c.setRequestMethod(currentMethod);
             c.setConnectTimeout(7000);
@@ -137,13 +138,25 @@ public final class Http {
         }
     }
 
-    private static boolean isDouyinHost(String u) {
+    public static boolean isHttpOrHttps(String url) {
+        try {
+            URL parsed = new URL(url);
+            String protocol = parsed.getProtocol();
+            return ("http".equalsIgnoreCase(protocol) || "https".equalsIgnoreCase(protocol))
+                    && !parsed.getHost().isEmpty();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static boolean isDouyinHost(String u) {
         if (u == null) return false;
         try {
             String host = new URL(u).getHost();
             if (host == null) return false;
             String h = host.toLowerCase(java.util.Locale.ROOT);
-            return h.endsWith("douyin.com") || h.endsWith("iesdouyin.com");
+            return h.equals("douyin.com") || h.endsWith(".douyin.com")
+                    || h.equals("iesdouyin.com") || h.endsWith(".iesdouyin.com");
         } catch (Exception ignored) {
             return false;
         }

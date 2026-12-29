@@ -27,6 +27,9 @@ namespace PhotonVR.Core
 
         private string _nextCursor = "";
         private bool _hasMore = true;
+        private const int MaxConsecutiveEmptyPages = 3;
+        private int _consecutiveEmptyPages;
+        private readonly HashSet<string> _emptyPageCursors = new HashSet<string>(StringComparer.Ordinal);
         private bool _isLoadingPage = false;
         private int _requestedNextPageIndex = -1;
 
@@ -149,6 +152,7 @@ namespace PhotonVR.Core
             _pendingItem = null;
             _nextCursor = "";
             _hasMore = true;
+            ResetEmptyPages();
             _consecutiveRetries = 0;
             _userIntendedPlay = !startPaused;
             LastError = null;
@@ -235,7 +239,8 @@ namespace PhotonVR.Core
             _committedItem = null;
             _pendingItem = null;
             _nextCursor = firstPage.NextCursor ?? "";
-            _hasMore = firstPage.HasMore && deduped.Count > 0;
+            _hasMore = firstPage.HasMore;
+            ResetEmptyPages();
             _consecutiveRetries = 0;
             LastError = null;
 
@@ -342,25 +347,6 @@ namespace PhotonVR.Core
 
             _requestedNextPageIndex = -1;
             MediaItem targetItem = _queue[index];
-
-            // Q2.2: Returning to the already-committed item while a candidate was still pending -> cancel candidate cleanly without restarting!
-            if (_committedItem != null && targetItem != null &&
-                string.Equals(_committedItem.Id, targetItem.Id, StringComparison.Ordinal) &&
-                _pendingItem != null && !string.Equals(_pendingItem.Id, _committedItem.Id, StringComparison.Ordinal) &&
-                State == PlaybackState.Preparing)
-            {
-                // Note: single backend already stopped old audio on previous SelectIndex, so only skip restart if backend is still actively playing committed item.
-                if (_backend.IsPlaying)
-                {
-                    _currentIndex = index;
-                    _pendingItem = _committedItem;
-                    ++_requestSeq;
-                    _switchSeq = _requestSeq;
-                    _hasPendingGeometry = false;
-                    SetState(PlaybackState.Playing);
-                    return true;
-                }
-            }
 
             if (fireBeforeHandover && BeforeSwitchHandover != null)
             {
@@ -535,9 +521,9 @@ namespace PhotonVR.Core
         {
             if (!CanCurrentlyPlay())
             {
-                if (State == PlaybackState.Playing)
+                if (State == PlaybackState.Playing || State == PlaybackState.Prepared || State == PlaybackState.FirstFrameSubmitted)
                 {
-                    _wasPlayingBeforeInterruption = true;
+                    _wasPlayingBeforeInterruption = _userIntendedPlay;
                     _backend.Pause();
                     SetState(PlaybackState.Paused);
                 }
@@ -552,6 +538,12 @@ namespace PhotonVR.Core
                     SetState(PlaybackState.Playing);
                 }
             }
+        }
+
+        private void ResetEmptyPages()
+        {
+            _consecutiveEmptyPages = 0;
+            _emptyPageCursors.Clear();
         }
 
         private async Task<bool> LoadMoreInternalAsync(int count, long expectedSourceEpoch)
@@ -573,37 +565,52 @@ namespace PhotonVR.Core
 
             try
             {
-                MediaPageResult page = await capturedSource.LoadPageAsync(_nextCursor, count, ct);
-                // R2: Validate ownership by sourceEpoch & pageLoadSeq (NEVER compare against _requestSeq, which increments on SelectIndex!)
-                if (ct.IsCancellationRequested || expectedSourceEpoch != _sourceEpoch || myLoadSeq != _pageLoadSeq || capturedSource != _activeSource)
+                do
                 {
-                    return false;
-                }
-
-                if (page == null)
-                {
-                    return false;
-                }
-
-                if (page.Error != PlaybackErrorKind.None)
-                {
-                    if (_queue.Count == 0 && expectedSourceEpoch == _sourceEpoch && myLoadSeq == _pageLoadSeq)
+                    string cursor = _nextCursor;
+                    MediaPageResult page = await capturedSource.LoadPageAsync(cursor, count, ct);
+                    // R2: Validate ownership by sourceEpoch & pageLoadSeq (NEVER compare against _requestSeq, which increments on SelectIndex!)
+                    if (ct.IsCancellationRequested || expectedSourceEpoch != _sourceEpoch || myLoadSeq != _pageLoadSeq || capturedSource != _activeSource)
                     {
-                        RaiseError(new PlaybackErrorInfo(
-                            page.Error,
-                            string.IsNullOrEmpty(page.ErrorMessage) ? UiStrings.LoadListFailed : page.ErrorMessage,
-                            canRetry: true,
-                            canSkip: false,
-                            canFallbackToLocal: _localFallbackSource != null && _localFallbackSource != _activeSource));
+                        return false;
                     }
-                    return false;
-                }
 
-                List<MediaItem> deduped = MediaSourceHelpers.Deduplicate(page.Items, _seenIds);
-                _queue.AddRange(deduped);
-                _nextCursor = page.NextCursor ?? "";
-                _hasMore = page.HasMore && deduped.Count > 0;
-                return deduped.Count > 0;
+                    if (page == null)
+                    {
+                        return false;
+                    }
+
+                    if (page.Error != PlaybackErrorKind.None)
+                    {
+                        if (_queue.Count == 0 && expectedSourceEpoch == _sourceEpoch && myLoadSeq == _pageLoadSeq)
+                        {
+                            RaiseError(new PlaybackErrorInfo(
+                                page.Error,
+                                string.IsNullOrEmpty(page.ErrorMessage) ? UiStrings.LoadListFailed : page.ErrorMessage,
+                                canRetry: true,
+                                canSkip: false,
+                                canFallbackToLocal: _localFallbackSource != null && _localFallbackSource != _activeSource));
+                        }
+                        return false;
+                    }
+
+                    List<MediaItem> deduped = MediaSourceHelpers.Deduplicate(page.Items, _seenIds);
+                    _nextCursor = page.NextCursor ?? "";
+                    if (deduped.Count > 0)
+                    {
+                        ResetEmptyPages();
+                        _queue.AddRange(deduped);
+                        _hasMore = page.HasMore;
+                        return true;
+                    }
+
+                    _emptyPageCursors.Add(cursor);
+                    _consecutiveEmptyPages++;
+                    _hasMore = page.HasMore && !capturedSource.IsDemoSource && _nextCursor.Length > 0 &&
+                        !_emptyPageCursors.Contains(_nextCursor) && _consecutiveEmptyPages < MaxConsecutiveEmptyPages;
+                    // Keep the original load owner while startup or a pending Next needs a playable item.
+                } while (_hasMore && (_queue.Count == 0 || _requestedNextPageIndex >= 0));
+                return false;
             }
             catch (OperationCanceledException)
             {
@@ -648,13 +655,15 @@ namespace PhotonVR.Core
             }
 
             SetState(PlaybackState.Prepared);
+            if (reqId != _requestSeq) return;
             if (_userIntendedPlay && CanCurrentlyPlay())
             {
                 _backend.Play();
             }
-            else if (_userIntendedPlay && !CanCurrentlyPlay())
+            else
             {
-                _wasPlayingBeforeInterruption = true;
+                _wasPlayingBeforeInterruption = _userIntendedPlay && !CanCurrentlyPlay();
+                _backend.Pause();
                 SetState(PlaybackState.Paused);
             }
         }
@@ -710,6 +719,8 @@ namespace PhotonVR.Core
             }
             else
             {
+                _wasPlayingBeforeInterruption = _userIntendedPlay && !CanCurrentlyPlay();
+                _backend.Pause();
                 SetState(PlaybackState.Paused);
             }
 

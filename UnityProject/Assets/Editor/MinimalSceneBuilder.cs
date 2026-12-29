@@ -91,6 +91,7 @@ namespace PhotonVR.Editor
             screenMat.SetFloat("_CornerRadius", 0.042f);
             screenMat.SetFloat("_EdgeSoftness", 0.0018f);
             screenMat.SetFloat("_FeatherWidth", 0.042f); // R16 Photon feather (picture-height units)
+            screenMat.SetFloat("_DepthConvergence", Depth3DSettingsStore.DefaultConvergence);
             EditorUtility.SetDirty(screenMat);
 
             Material glowMat = CreateOrLoadMaterial("Mat_AmbientEdgeGlow.mat", "PhotonVR/AmbientEdgeGlow");
@@ -153,6 +154,8 @@ namespace PhotonVR.Editor
             // Stage D: Outgoing GPU snapshot layer rendered cleanly behind incoming video (zero stretch, zero flash)
             Material snapshotMat = CreateOrLoadMaterial("Mat_VideoTransitionSnapshot.mat", "PhotonVR/SpatialVideoScreen");
             snapshotMat.renderQueue = UiLayer.Screen + 4;
+            snapshotMat.SetFloat("_DepthConvergence", Depth3DSettingsStore.DefaultConvergence);
+            EditorUtility.SetDirty(snapshotMat);
             var snapshotQuad = new GameObject("TransitionSnapshotQuad");
             snapshotQuad.transform.SetParent(screenRoot.transform, false);
             snapshotQuad.transform.localPosition = new Vector3(0f, 0f, 0.002f);
@@ -372,7 +375,15 @@ namespace PhotonVR.Editor
             var btnImmersive = advanced.Button("Immersive", "沉浸观看", 0, .24f, .315f, .06f);
             var btnCurved = advanced.Button("Curved", "曲面屏", 0, .16f, .315f, .06f);
             var btnDanmakuSettings = advanced.Button("DanmakuSettings", "弹幕设置", 0, .08f, .315f, .06f);
+            var btnPlaybackSpeed = advanced.Button("PlaybackSpeed", "倍速：1.0×", 0, .04f, .315f, .06f);
             var btnHandGesture = advanced.Button("HandGesture", "手势控制：开", 0, 0f, .315f, .06f);
+            var btnDepth2D3D = advanced.Button("Depth2D3D", "2D转3D：关", 0, -.04f, .315f, .06f);
+            var btnDepth3DStrength = advanced.Button("Depth3DStrength", "3D强度：适中", 0, 0, .315f, .06f);
+            btnDepth3DStrength.gameObject.SetActive(false);
+            var btnDepth3DConvergence = advanced.Button("Depth3DPosition", "3D位置：均衡", 0, 0, .315f, .06f);
+            btnDepth3DConvergence.gameObject.SetActive(false);
+            var btnMatting = advanced.Button("Matting", "AI人物透视：关（实验）", 0, 0, .315f, .06f);
+            btnMatting.gameObject.SetActive(MinimalPlayerController.PortraitMattingFeatureEnabled);
             var btnResetLayout = advanced.Button("ResetLayout", "恢复默认", 0, -.08f, .315f, .06f);
             var btnVisualDiag = advanced.Button("VisualDiag", "清晰度诊断", 0, -.16f, .315f, .06f);
             var btnCheckUpdate = advanced.Button("CheckUpdate", "检查更新", 0, -.24f, .315f, .062f);
@@ -401,7 +412,7 @@ namespace PhotonVR.Editor
                 var cObj = new GameObject("CornerHandle_" + kind);
                 cObj.transform.SetParent(screenRoot.transform, false);
                 var cCol = cObj.AddComponent<BoxCollider>();
-                cCol.size = new Vector3(0.115f, 0.115f, 0.045f); // ~3.0 deg comfortable hit zone
+                cCol.size = new Vector3(0.074f, 0.074f, 0.024f);
 
                 var arc = CreateCleanQuad("CornerArc", cObj.transform, new Vector3(-sx*.043f,-sy*.043f,0),
                     new Vector3(.095f,.095f,1), cornerBracketMat);
@@ -728,8 +739,22 @@ namespace PhotonVR.Editor
 
             var rayInteractor = sysObj.AddComponent<SpatialRayInteractor>();
             var handGestureInput = sysObj.AddComponent<XRHandGestureInputSource>();
+            var handShader = Shader.Find("PhotonVR/SpatialHandVisual");
+            if (handShader == null) throw new System.InvalidOperationException("Missing SpatialHandVisual shader");
+            var handVisuals = camOffset.AddComponent<SpatialHandVisualController>();
+            handVisuals.Configure(cam, rayInteractor, handShader);
+            const string handDir = "Assets/Models/XR/Hands/";
+            var leftHand = AssetDatabase.LoadAssetAtPath<GameObject>(handDir + "LeftHand.fbx");
+            var rightHand = AssetDatabase.LoadAssetAtPath<GameObject>(handDir + "RightHand.fbx");
+            if (leftHand == null || rightHand == null) throw new System.InvalidOperationException("Missing XR Hands FBX");
+            handVisuals.SetHandModels(leftHand, rightHand);
             var hudVisibility = sysObj.AddComponent<SpatialHudVisibilityController>();
-            hudVisibility.Configure(new[] { chrome.Header, chrome.Rail, bottomDockChrome, grabObj }, rayInteractor);
+            hudVisibility.Configure(new[]
+            {
+                chrome.Header, chrome.Rail, bottomDockChrome, grabObj,
+                cornerHandles[0].gameObject, cornerHandles[1].gameObject,
+                cornerHandles[2].gameObject, cornerHandles[3].gameObject
+            }, rayInteractor);
 
             var screenCtrl = screenRoot.AddComponent<SpatialScreenController>();
             var dome = new GameObject("MrPassthroughDimmerDome");
@@ -765,6 +790,13 @@ namespace PhotonVR.Editor
             var videoCompCtrl = screenRoot.AddComponent<VideoCompositionLayerController>();
             videoCompCtrl.Configure(screenCtrl, compBlitShader, punchThroughShader);
 
+            Shader depthPreprocessShader = Shader.Find("PhotonVR/SpatialDepthPreprocess");
+            var depth3DCtrl = screenRoot.AddComponent<PhotonVR.Rendering.Depth3D.VideoDepth3DController>();
+            depth3DCtrl.Configure(screenCtrl, backend, depthPreprocessShader);
+            var mattingCtrl = screenRoot.AddComponent<PhotonVR.Rendering.Depth3D.VideoMattingController>();
+            mattingCtrl.Configure(screenCtrl, backend, depthPreprocessShader);
+            mattingCtrl.BindDepthController(depth3DCtrl);
+
             var envCtrl = sysObj.AddComponent<EnvironmentModeController>();
             var playerCtrl = sysObj.AddComponent<MinimalPlayerController>();
             var panorama = new GameObject("SpatialPanoramaDome").AddComponent<SpatialPanoramaDomeController>();
@@ -781,6 +813,9 @@ namespace PhotonVR.Editor
             playerCtrl.WireDanmaku(danmakuPanel, btnDanmakuSettings);
             playerCtrl.WireDisplaySettings(displaySettingsPanel, btnDisplaySettings, videoCompCtrl);
             playerCtrl.WireHandGesture(handGestureInput, btnHandGesture);
+            playerCtrl.WirePlaybackSpeed(btnPlaybackSpeed);
+            playerCtrl.WireMatting(mattingCtrl, btnMatting);
+            playerCtrl.WireDepth3D(depth3DCtrl, btnDepth2D3D, btnDepth3DStrength, btnDepth3DConvergence);
             playerCtrl.WireVisualDiagnostic(visualDiagPanel, btnVisualDiag, advancedMenuRoot, btnAdvanced, btnAdvancedBack);
             playerCtrl.WireUpdate(btnCheckUpdate, BuildUpdateModal(sysObj, hudLayer, modalTextMat, modalBtnBaseMat));
             playerCtrl.WirePlayerBars(chrome.Home, chrome.Search, chrome.Profile, chrome.Brightness, chrome.Creator,

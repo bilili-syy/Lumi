@@ -24,7 +24,8 @@ namespace PhotonVR.UI
         private RecentCatalog _catalog = new RecentCatalog();
         private string _catalogKey;
         private string _identityPartition = "guest";
-        private long _identityEpoch;
+        private int _identityEpoch;
+        private string _legacyIdentityPartition = "";
         private DouyinMediaSource _boundDouyinSource;
         private bool _catalogDirty;
         private bool _localSelection;
@@ -76,14 +77,45 @@ namespace PhotonVR.UI
             return string.IsNullOrEmpty(key) ? "unconfirmed" : key;
         }
 
+        private static void DeleteAccountPartition(string partition)
+        {
+            if (string.IsNullOrEmpty(partition) || partition == "guest" || partition == "unconfirmed") return;
+            PlayerPrefs.DeleteKey("photonvr.discovery." + partition);
+            PlayerPrefs.DeleteKey(PrefKeyResumePrefix + partition);
+        }
+
+        private static bool MigratePartitionKey(string prefix, string legacy, string current)
+        {
+            if (string.IsNullOrEmpty(legacy) || legacy == current || !PlayerPrefs.HasKey(prefix + legacy)) return false;
+            if (!PlayerPrefs.HasKey(prefix + current))
+                PlayerPrefs.SetString(prefix + current, PlayerPrefs.GetString(prefix + legacy));
+            PlayerPrefs.DeleteKey(prefix + legacy);
+            return true;
+        }
+
         internal void SyncIdentityContext(bool forceReload = false, bool isExplicitLogout = false)
         {
             EnsureDouyinSourceEventsBound();
-            string nextPartition = ResolveCurrentIdentityPartition();
-            bool changed = forceReload || !string.Equals(_identityPartition, nextPartition, StringComparison.Ordinal);
-            if (!changed) return;
-
+            string nextPartition = isExplicitLogout ? "guest" : ResolveCurrentIdentityPartition();
+            string legacy = nextPartition.StartsWith("u_", StringComparison.Ordinal) ? Online.LegacyIdentityKey : "";
             bool identitySwitched = !string.Equals(_identityPartition, nextPartition, StringComparison.Ordinal) || isExplicitLogout;
+            if (!forceReload && !identitySwitched && legacy == _legacyIdentityPartition) return;
+
+            if (isExplicitLogout)
+            {
+                // Logout has already invalidated the source's cached identity. Use the loaded pair.
+                DeleteAccountPartition(_identityPartition);
+                DeleteAccountPartition(_legacyIdentityPartition);
+                DeleteAccountPartition("account");
+                PlayerPrefs.Save();
+            }
+            else if (!string.IsNullOrEmpty(GetResumePrefKey()) && (_resumeStoreDirty || _catalogDirty))
+            {
+                FlushDirtyResumeStoreIfNeeded(force: true);
+                SaveCatalog();
+                PlayerPrefs.Save();
+            }
+
             if (identitySwitched)
             {
                 _identityEpoch++;
@@ -94,6 +126,10 @@ namespace PhotonVR.UI
             }
 
             _identityPartition = nextPartition;
+            _legacyIdentityPartition = legacy;
+            bool migrated = MigratePartitionKey("photonvr.discovery.", legacy, nextPartition);
+            migrated |= MigratePartitionKey(PrefKeyResumePrefix, legacy, nextPartition);
+            if (migrated) PlayerPrefs.Save();
             LoadCatalog();
             ReloadResumeStoreForCurrentIdentity();
         }
@@ -146,6 +182,7 @@ namespace PhotonVR.UI
         }
         private void RecordVideo(MediaItem item)
         {
+            if (_activeSessionIdentityEpoch != _identityEpoch) return;
             if (item == null || item.IsLive || !_resumePersistenceEnabled || (_session.ActiveSource != _localSource && !PlayingOnline)) return;
             bool online = PlayingOnline;
             var list = _catalog.videos;
@@ -188,7 +225,7 @@ namespace PhotonVR.UI
         {
             if (_hasImportedVideo) return (await _localSource.LoadPageAsync("", 12, ct)).Items;
             if (_session.ActiveSource == _localSource && !_localSelection) return _session.CopyQueueSnapshot();
-            if (_channelSnapshots.TryGetValue("local",out var snap)) return new List<MediaItem>(snap.Items);
+            if (_channelSnapshots.TryGetValue("local",out var snap) && snap.IdentityEpoch == _identityEpoch) return new List<MediaItem>(snap.Items);
             return (await _localSource.LoadPageAsync("",12,ct)).Items;
         }
         private void Browse(string view)
@@ -241,7 +278,7 @@ namespace PhotonVR.UI
                 else Online.SelectCollection(section,value);
             }
             ExitLibrary();
-            _session.CommitPrefetchedSource(online ? (IMediaSource)Online : _localSource,page,index,continuous);
+            CommitChannelSource(online ? (IMediaSource)Online : _localSource, page, index, continuous);
             if (tabIndicator != null) tabIndicator.SetCommittedChannel(GetChannelTabIndex(GetActiveChannelKey()), immediate: false);
             RefreshHudState(forceSync:true);
         }

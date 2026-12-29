@@ -57,7 +57,6 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
 
     private static final int DEFAULT_IMAGE_MAX_DIM = 384;
     private static final int IMAGE_JPEG_QUALITY = 85;
-    private static final Object INIT_LOCK = new Object();
     private static final Object IMAGE_EXEC_LOCK = new Object();
     private static volatile ThreadPoolExecutor imageExecutor;
     private static volatile DouyinUnityBridge instance;
@@ -129,14 +128,8 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
         // It starts strictly on-demand via startLoginCompanion() only when user explicitly chooses companion login.
     }
 
-    public static DouyinUnityBridge init(Context context) {
-        if (instance == null) {
-            synchronized (INIT_LOCK) {
-                if (instance == null) {
-                    instance = new DouyinUnityBridge(context);
-                }
-            }
-        }
+    public static synchronized DouyinUnityBridge init(Context context) {
+        if (instance == null) instance = new DouyinUnityBridge(context);
         return instance;
     }
 
@@ -271,6 +264,11 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
     }
 
     public String getAccountSummaryJson() {
+        return getAccountSummaryJson(false);
+    }
+
+    // JNI-only lookup for migrating Unity's old Hash128 keys. Keep the public summary anonymous.
+    private String getAccountSummaryJson(boolean forMigration) {
         try {
             JSONObject obj = new JSONObject();
             boolean loggedIn = api.loggedIn();
@@ -281,7 +279,10 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
             String idSeed = "";
             if (loggedIn) {
                 String secUid = api.selfSecUid();
-                if (secUid != null && !secUid.isEmpty()) idSeed = "sec:" + secUid;
+                if (secUid != null && !secUid.isEmpty()) {
+                    idSeed = "sec:" + secUid;
+                    if (forMigration) obj.put("secUid", secUid);
+                }
                 else if (name != null && !name.isEmpty()) idSeed = "name:" + name;
             }
             obj.put("identityHash", idSeed.isEmpty() ? "" : sha256Short("photonvr.id:" + idSeed));
@@ -312,7 +313,28 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
         awemeCache.clear();
         playbackKeys.clear();
         feedRefreshIndex = 1;
-        api.logout();
+        try {
+            api.logout();
+        } finally {
+            clearBrowserCookies();
+        }
+    }
+
+    private static void clearBrowserCookies() {
+        try {
+            Looper main = Looper.getMainLooper();
+            if (main == null) return;
+            if (Looper.myLooper() != main) {
+                new Handler(main).post(DouyinUnityBridge::clearBrowserCookies);
+                return;
+            }
+            CookieManager cm = CookieManager.getInstance();
+            if (cm == null) return;
+            cm.removeAllCookies(null);
+            cm.flush();
+        } catch (Throwable ignored) {
+            Diag.w("search", "WebView cookie cleanup unavailable");
+        }
     }
 
     public void resetFeedSession() {
@@ -918,6 +940,7 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
         }
         try {
             if (harvestWebViewCookies()) {
+                clearBrowserCookies();
                 return;
             }
             Looper mainLooper = Looper.getMainLooper();
@@ -927,6 +950,10 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
             Handler mainHandler = new Handler(mainLooper);
             mainHandler.post(() -> {
                 try {
+                    if (session != api.loginSessionVersion()) {
+                        latch.countDown();
+                        return;
+                    }
                     CookieManager cm = CookieManager.getInstance();
                     if (cm == null) {
                         latch.countDown();
@@ -959,7 +986,7 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
                                 latch.countDown();
                                 return;
                             }
-                            if (harvestWebViewCookies()) {
+                            if (session == api.loginSessionVersion() && harvestWebViewCookies()) {
                                 Diag.i("search", "webview synced browser UIFID cookie");
                                 latch.countDown();
                             }
@@ -975,7 +1002,7 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             }
-            harvestWebViewCookies();
+            if (session == api.loginSessionVersion()) harvestWebViewCookies();
             mainHandler.post(() -> {
                 WebView wv = holder[0];
                 holder[0] = null;
@@ -983,6 +1010,7 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
                     try { wv.stopLoading(); } catch (Throwable ignored) {}
                     try { wv.destroy(); } catch (Throwable ignored) {}
                 }
+                clearBrowserCookies();
             });
         } catch (Throwable ignored) {
         }
@@ -1081,6 +1109,9 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
     }
 
     public void shutdown() {
+        synchronized (DouyinUnityBridge.class) {
+            if (instance == this) instance = null;
+        }
         liveBridge.shutdown();
         loginCompanion.stop();
         streamProxy.stop();

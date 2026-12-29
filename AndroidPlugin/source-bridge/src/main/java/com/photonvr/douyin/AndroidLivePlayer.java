@@ -218,6 +218,10 @@ public final class AndroidLivePlayer {
     }
 
     public void prepare(final String url) {
+        prepare(url, true);
+    }
+
+    public void prepare(final String url, final boolean autoPlay) {
         final String targetUrl = url == null ? "" : url.trim();
         final int gen;
         synchronized (slotLock) {
@@ -226,7 +230,7 @@ public final class AndroidLivePlayer {
             prepared = false;
             playing = false;
             ended = false;
-            userPaused = false;
+            userPaused = !autoPlay;
             errorMessage = "";
             videoWidth = 0;
             videoHeight = 0;
@@ -275,11 +279,12 @@ public final class AndroidLivePlayer {
         h.post(new Runnable() {
             @Override
             public void run() {
-                if (released || gen != generation.get() || mediaPlayer == null || !prepared || ended) {
+                if (released || gen != generation.get() || mediaPlayer == null || !prepared || ended || userPaused) {
                     return;
                 }
                 try {
                     mediaPlayer.setVolume(volume, volume);
+                    if (userPaused || gen != generation.get()) return;
                     if (!mediaPlayer.isPlaying()) {
                         mediaPlayer.start();
                     }
@@ -1070,6 +1075,7 @@ public final class AndroidLivePlayer {
                         try {
                             if (released || gen != generation.get() || player != mediaPlayer) return;
                             player.setVolume(volume, volume);
+                            if (userPaused || gen != generation.get()) return;
                             player.start();
                             synchronized (slotLock) {
                                 if (released || gen != generation.get()) return;

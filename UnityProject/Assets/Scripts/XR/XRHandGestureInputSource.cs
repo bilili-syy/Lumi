@@ -32,6 +32,8 @@ namespace PhotonVR.XR
         private InputConflictResolver _conflictResolver;
         private Func<bool> _externalSuppressCheck;
         private double _externalInputSuppressUntil;
+        private double _hoverSince = double.NaN;
+        private bool _hoverWasBare;
 
         private bool _prevLeftTracked;
         private bool _prevRightTracked;
@@ -56,6 +58,7 @@ namespace PhotonVR.XR
                 gestureEnabled = value;
                 if (!gestureEnabled)
                 {
+                    _hoverSince = double.NaN;
                     _recognizer.Reset();
                     _prevLeftTracked = false;
                     _prevRightTracked = false;
@@ -112,6 +115,7 @@ namespace PhotonVR.XR
 
         private void OnDisable()
         {
+            _hoverSince = double.NaN;
             _recognizer.Reset();
             _prevLeftTracked = false;
             _prevRightTracked = false;
@@ -364,11 +368,16 @@ namespace PhotonVR.XR
 
         private bool ComputeIsSuppressed(double nowSeconds)
         {
-            if (!gestureEnabled) return true;
-            if (nowSeconds < _externalInputSuppressUntil) return true;
-            if (_externalSuppressCheck != null && _externalSuppressCheck()) return true;
+            bool hovering = rayInteractor != null && rayInteractor.IsHoveringInteractiveUi;
+            bool bare = rayInteractor != null && rayInteractor.IsUsingBareHandPointer;
+            if (!hovering) _hoverSince = double.NaN;
+            else if (double.IsNaN(_hoverSince) || nowSeconds < _hoverSince || bare != _hoverWasBare)
+                _hoverSince = nowSeconds;
+            _hoverWasBare = bare;
 
-            bool hoveringUi = rayInteractor != null && rayInteractor.IsHoveringInteractiveUi;
+            if (!gestureEnabled || nowSeconds < _externalInputSuppressUntil) return true;
+            if (_externalSuppressCheck != null && _externalSuppressCheck()) return true;
+            bool hoveringUi = hovering && nowSeconds >= _hoverSince + .16;
             bool activeRayOrStick = rayInteractor != null && (rayInteractor.IsInteracting || rayInteractor.IsControllerActivelyDriving);
 
             if (_conflictResolver != null)

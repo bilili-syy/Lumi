@@ -11,6 +11,12 @@
 /UnityProject/Recordings/
 /UnityProject/Assets/Plugins/Android/douyin-source-bridge/
 /UnityProject/Assets/Plugins/Android/douyin-source-bridge.meta
+/UnityProject/Assets/Plugins/x86_64/
+/UnityProject/Assets/Plugins/x86_64.meta
+*.onnx
+*.onnx.meta
+*.onnx.data
+rvm_*
 .gradle/
 **/AndroidPlugin/**/build/
 local.properties

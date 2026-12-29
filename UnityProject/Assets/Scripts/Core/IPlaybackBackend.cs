@@ -31,6 +31,7 @@ namespace PhotonVR.Core
         void StopAudioImmediately();
         void Seek(double seconds);
         void SetMuted(bool muted);
+        void SetPlaybackSpeed(float speed);
         void Release();
     }
 }

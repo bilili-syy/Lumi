@@ -86,8 +86,10 @@ namespace PhotonVR.UI
         [Header("Round 4 Q3 Sliding Top Tab Indicator")]
         [SerializeField] private SpatialTabIndicator tabIndicator;
 
+        private int _activeSessionIdentityEpoch = -1;
         private sealed class ChannelQueueSnapshot
         {
+            public int IdentityEpoch;
             public List<MediaItem> Items;
             public int Index;
             public string NextCursor;
@@ -135,13 +137,16 @@ namespace PhotonVR.UI
         private bool _prevLeftPrimary = false;
         private bool _prevLeftSecondary = false;
         private bool _prevUserPresent = true;
+        private bool _appPaused, _focusLost, _initialRecenterDue, _remountPending;
+        private readonly SystemRecenterGate _systemRecenter = new SystemRecenterGate();
+        private bool CanAutoRecenter => isActiveAndEnabled && _prevUserPresent && !_appPaused &&
+            !_focusLost && Application.isFocused;
         private bool _postLoginFeedFailed = false;
         private bool _manualImmersiveActive = false;
         private EnvironmentMode _savedImmersiveEnv = EnvironmentMode.PassthroughMR;
         private Vector3 _savedImmersivePos;
         private Quaternion _savedImmersiveRot;
         private float _savedImmersiveScale = 1f;
-        private float _leftStickHoldTimer = 0f;
         private bool _leftStickHoldTriggered = false;
         private float _commentScrollCooldown = 0f;
         private double _pendingHandoffSeekSec = -1.0;
@@ -518,17 +523,36 @@ namespace PhotonVR.UI
 
                 if (seekBar != null)
                 {
-                    seekBar.SeekRequested += sec => { if (_session != null) _session.Seek(sec); };
+                    seekBar.SeekRequested += sec =>
+                    {
+                        if (_session != null)
+                        {
+                            depth3DController?.InvalidateDepth("seekbar_seek");
+                            mattingController?.InvalidateMatte("seek");
+                            _session.Seek(sec);
+                        }
+                    };
                 }
 
                 BindGlassButtonEvents();
                 InitializeHandGesture();
+                if (mainCamera != null)
+                {
+                    Transform origin = mainCamera.transform.parent;
+                    GameObject host = origin != null ? origin.gameObject : gameObject;
+                    if (!host.TryGetComponent(out SpatialHandVisualController visuals))
+                        visuals = host.AddComponent<SpatialHandVisualController>();
+                    visuals.Configure(mainCamera, rayInteractor);
+                }
+                InitializeDepth3D();
+                InitializeMatting();
 
                 _session = new PlaybackSession(videoBackend);
                 InitializeUpdates();
                 _session.StateChanged += st =>
                 {
                     // Defer serialization to Update's normal 2.5 s window, outside the HUD wake frame.
+                    if (st == PlaybackState.LoadingSource) _activeSessionIdentityEpoch = _identityEpoch;
                     if (st == PlaybackState.Paused) SaveCurrentProgressInMemory();
                     NotifyDisplayPlaybackStateChanged(st);
                     _refreshPlaybackHud = true;
@@ -635,8 +659,9 @@ namespace PhotonVR.UI
                 elapsed += Time.unscaledDeltaTime;
                 yield return null;
             }
-            yield return new WaitForSeconds(0.15f);
-            RecenterScreen();
+            yield return new WaitForSecondsRealtime(0.15f);
+            // If launched on a desk, defer this one alignment until the headset is in use.
+            _initialRecenterDue = true;
         }
 
         private void BindGlassButtonEvents()
@@ -691,6 +716,14 @@ namespace PhotonVR.UI
 
         private void LateUpdate()
         {
+            // Consume after Update has sampled headset presence and the latest tracked pose.
+            if (_systemRecenter.Pending && TryConsumeSystemRecenter())
+            {
+                _remountPending = false;
+                HandleSystemRecenter();
+            }
+            if (_remountPending && CanAutoRecenter && !_systemRecenter.Pending) RecenterAfterRemount();
+            if (_initialRecenterDue && CanAutoRecenter && !_systemRecenter.Pending) RecenterScreen();
             if (_refreshPlaybackHud) RefreshHudState();
             if (dockPlaybackContent != null && _openTools == dockPlaybackContent && _session != null)
                 UpdateChannelPanel();
@@ -731,6 +764,7 @@ namespace PhotonVR.UI
         private void OnLowMemory()
         {
             CancelPreload();
+            videoBackend?.TrimIdleVideoTexturePools();
             DiscoveryImage.ClearCache();
         }
 
@@ -781,6 +815,8 @@ namespace PhotonVR.UI
             PollKeyboardInput();
             PollXRControllerInput();
             TickHandGesture();
+            TickDepth3D();
+            TickMatting();
             UpdateHudAutoHide();
             UpdateToastTimer();
             FlushDirtyResumeStoreIfNeeded(force: false);
@@ -1050,6 +1086,12 @@ namespace PhotonVR.UI
             else if (Input.GetKeyDown(KeyCode.F)) ToggleFlipYDiagnostic();
 #endif
             else if (Input.GetKeyDown(KeyCode.V)) ToggleCurvedScreen();
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            else if (PollDepth3DKeyboardInput()) { }
+#endif
+#if UNITY_EDITOR
+            else if (Input.GetKeyDown(KeyCode.F12)) ToggleMatting();
+#endif
             else if (Input.GetKeyDown(KeyCode.O)) ToggleMoreMenu();
             else if (Input.GetKeyDown(KeyCode.Y)) OnDanmakuButtonClicked();
             else if (Input.GetKeyDown(KeyCode.I)) OpenDanmaku();
@@ -1108,6 +1150,71 @@ namespace PhotonVR.UI
 #endif
         }
 
+        private float _nextStickSeek;
+
+        private static InputDevice ReadController(XRNode node, List<InputDevice> devices, out Vector2 stick)
+        {
+            devices.Clear();
+            InputDevices.GetDevicesAtXRNode(node, devices);
+            stick = Vector2.zero;
+            foreach (var device in devices)
+            {
+                if (!SpatialRayInteractor.IsTrackedController(device)) continue;
+                device.TryGetFeatureValue(CommonUsages.primary2DAxis, out stick);
+                return device;
+            }
+            return default;
+        }
+
+        private static Vector2 MergeSticks(Vector2 right, Vector2 left, bool preferLeft)
+        {
+            Vector2 preferred = preferLeft ? left : right;
+            Vector2 other = preferLeft ? right : left;
+            if (preferred.sqrMagnitude > .04f) return preferred;
+            return other.sqrMagnitude > .04f ? other : Vector2.zero;
+        }
+
+        private static int StickSeekStep(Vector2 stick, float now, float nextAllowed)
+        {
+            float horizontal = Mathf.Abs(stick.x);
+            if (now < nextAllowed || horizontal <= .62f || horizontal <= Mathf.Abs(stick.y) * 1.5f) return 0;
+            return stick.x > 0f ? 5 : -5;
+        }
+
+        private void HandlePlaybackStick(Vector2 stick)
+        {
+            if (rayInteractor != null && rayInteractor.IsInteracting) return;
+            if (InPanorama)
+            {
+                if (stick != Vector2.zero)
+                {
+                    NotifyExternalGestureSuppression();
+                    panorama.Rotate(stick * (32f * Time.unscaledDeltaTime));
+                }
+                return;
+            }
+            if (Mathf.Abs(stick.x) > Mathf.Abs(stick.y))
+            {
+                int step = StickSeekStep(stick, Time.unscaledTime, _nextStickSeek);
+                if (step == 0 || _session?.CommittedItem == null || IsPlayingLive || videoBackend == null ||
+                    _session.CommittedItem.Capabilities?.SupportsSeek == false ||
+                    (_session.State != PlaybackState.Playing && _session.State != PlaybackState.Paused)) return;
+                double duration = videoBackend.DurationSeconds;
+                if (!(duration > 0)) return;
+                double target = Math.Max(0, Math.Min(duration, videoBackend.CurrentTimeSeconds + step));
+                _nextStickSeek = Time.unscaledTime + .35f;
+                NotifyExternalGestureSuppression();
+                depth3DController?.InvalidateDepth("stick_seek");
+                mattingController?.InvalidateMatte("seek");
+                _session.Seek(target);
+                ShowToast(UiFormat.Duration(target) + " / " + UiFormat.Duration(duration), FeedbackPriority.Info, .8f);
+                return;
+            }
+            InputSwipeCommand cmd = _inputResolver.EvaluateVerticalStick(stick.y);
+            if (cmd == InputSwipeCommand.NextVideo) { NotifyExternalGestureSuppression(); TriggerNextVideo(); }
+            else if (cmd == InputSwipeCommand.PreviousVideo) { NotifyExternalGestureSuppression(); TriggerPreviousVideo(); }
+        }
+
         private void PollXRControllerInput()
         {
             if (_commentScrollCooldown > 0f) _commentScrollCooldown -= Time.unscaledDeltaTime;
@@ -1118,75 +1225,45 @@ namespace PhotonVR.UI
             bool browsing = queuePanel != null && queuePanel.isActiveAndEnabled;
             bool anyModalOpen = _uiStack.Count > 0;
 
-            float rightStickY = 0f;
-            float leftStickY = 0f;
-
-            _rightHandDevices.Clear();
-            InputDevices.GetDevicesAtXRNode(XRNode.RightHand, _rightHandDevices);
-            if (_rightHandDevices.Count > 0)
+            InputDevice right = ReadController(XRNode.RightHand, _rightHandDevices, out Vector2 rightStick);
+            InputDevice left = ReadController(XRNode.LeftHand, _leftHandDevices, out Vector2 leftStick);
+            Vector2 activeStick = MergeSticks(rightStick, leftStick, rayInteractor != null && rayInteractor.PointerHand == XRNode.LeftHand);
+            bool primary = false, secondary = false;
+            if (right.isValid)
             {
-                InputDevice right = _rightHandDevices[0];
-                if (right.TryGetFeatureValue(CommonUsages.primary2DAxis, out Vector2 stick))
-                {
-                    rightStickY = stick.y;
-                }
-
-                bool primary = false;
-                bool secondary = false;
                 right.TryGetFeatureValue(CommonUsages.primaryButton, out primary);
                 right.TryGetFeatureValue(CommonUsages.secondaryButton, out secondary);
+            }
+            bool primaryPressed = primary && !_prevRightPrimary;
+            bool secondaryPressed = secondary && !_prevRightSecondary;
+            _prevRightPrimary = primary;
+            _prevRightSecondary = secondary;
 
-                // Always track button edges even while modal/comments open so releasing never fires phantom clicks
-                bool primaryPressed = primary && !_prevRightPrimary;
-                bool secondaryPressed = secondary && !_prevRightSecondary;
-                _prevRightPrimary = primary;
-                _prevRightSecondary = secondary;
-
-                if (secondaryPressed) { NotifyExternalGestureSuppression(); HandlePanelBack(); }
-                else if (browsing)
+            if (secondaryPressed) { NotifyExternalGestureSuppression(); HandlePanelBack(); }
+            else if ((browsing || commentOpen) && !loginModalOpen && !UpdateOpen)
+            {
+                if (Mathf.Abs(activeStick.y) > UiInput.StickThreshold && _commentScrollCooldown <= 0f &&
+                    (rayInteractor == null || !rayInteractor.IsInteracting))
                 {
-                    if (Mathf.Abs(rightStickY) > UiInput.StickThreshold && _commentScrollCooldown <= 0f)
-                    {
-                        NotifyExternalGestureSuppression();
-                        queuePanel.Turn(rightStickY < 0 ? 1 : -1);
-                        _commentScrollCooldown = UiInput.StickRepeat;
-                    }
-                }
-                else if (commentOpen && !loginModalOpen)
-                {
-                    // Right stick scrolls comments without swiping the background video.
-                    if (Mathf.Abs(rightStickY) > UiInput.StickThreshold && _commentScrollCooldown <= 0f)
-                    {
-                        NotifyExternalGestureSuppression();
-                        commentDrawer.Scroll(rightStickY < 0f ? 2 : -2);
-                        _commentScrollCooldown = UiInput.StickRepeat;
-                    }
-                }
-                else if (!anyModalOpen && !_inputResolver.IsWaitingForReleaseAfterModal)
-                {
-                    if (InPanorama && _openTools == null && !rayInteractor.IsDraggingActive && stick.sqrMagnitude > .04f)
-                    {
-                        NotifyExternalGestureSuppression();
-                        panorama.Rotate(stick * (32f * Time.unscaledDeltaTime));
-                    }
-                    InputSwipeCommand cmd = _inputResolver.EvaluateVerticalStick(InPanorama ? 0f : rightStickY);
-                    if (cmd == InputSwipeCommand.NextVideo) { NotifyExternalGestureSuppression(); TriggerNextVideo(); }
-                    else if (cmd == InputSwipeCommand.PreviousVideo) { NotifyExternalGestureSuppression(); TriggerPreviousVideo(); }
-
-                    if (primaryPressed) { NotifyExternalGestureSuppression(); ToggleEnvironment(); }
+                    NotifyExternalGestureSuppression();
+                    int direction = activeStick.y < 0 ? 1 : -1;
+                    if (browsing) queuePanel.Turn(direction);
+                    else commentDrawer.Scroll(direction * 2);
+                    _commentScrollCooldown = UiInput.StickRepeat;
                 }
             }
-
-            _leftHandDevices.Clear();
-            InputDevices.GetDevicesAtXRNode(XRNode.LeftHand, _leftHandDevices);
-            if (_leftHandDevices.Count > 0)
+            else if (!anyModalOpen && _openTools == null && !_inputResolver.IsWaitingForReleaseAfterModal)
             {
-                InputDevice left = _leftHandDevices[0];
-                if (left.TryGetFeatureValue(CommonUsages.primary2DAxis, out Vector2 lStick))
-                {
-                    leftStickY = lStick.y;
-                }
+                HandlePlaybackStick(activeStick);
+                if (primaryPressed) { NotifyExternalGestureSuppression(); ToggleEnvironment(); }
+            }
 
+            if (!left.isValid)
+            {
+                _prevLeftPrimary = _prevLeftSecondary = _leftStickHoldTriggered = false;
+            }
+            else
+            {
                 bool xBtn = false;
                 bool yBtn = false;
                 left.TryGetFeatureValue(CommonUsages.primaryButton, out xBtn);
@@ -1228,7 +1305,6 @@ namespace PhotonVR.UI
                 }
                 else
                 {
-                    _leftStickHoldTimer = 0f;
                     _leftStickHoldTriggered = false;
                 }
             }
@@ -1238,7 +1314,7 @@ namespace PhotonVR.UI
             {
                 bool anyTrig = rayInteractor != null && rayInteractor.IsAnyTriggerHeld;
                 bool anyGrip = rayInteractor != null && rayInteractor.IsAnyGripHeld;
-                _inputResolver.UpdatePostModalRelease(anyTrig, anyGrip, rightStickY, leftStickY);
+                _inputResolver.UpdatePostModalRelease(anyTrig, anyGrip, rightStick.magnitude, leftStick.magnitude);
             }
         }
 
@@ -1253,38 +1329,45 @@ namespace PhotonVR.UI
                 if (present != _prevUserPresent)
                 {
                     _prevUserPresent = present;
+                    if (!present) _systemRecenter.Reset();
                     _session.SetHeadsetMounted(present);
                     NotifyDisplayHeadsetMounted(present);
                     if (!present && qrLoginController != null && qrLoginController.IsOpen)
                     {
                         qrLoginController.OnFocusLostOrUnmounted();
                     }
-                    if (present)
-                    {
-                        if (qrLoginController != null && qrLoginController.IsOpen)
-                        {
-                            qrLoginController.OnHeadsetRemounted();
-                        }
-                        else if (commentDrawer != null && commentDrawer.IsOpen)
-                        {
-                            commentDrawer.RecenterPanel();
-                        }
-                        else if (screenController != null && mainCamera != null)
-                        {
-                            // If app launched while headset was resting on desk and screen is now outside FOV (>60 deg), bring it gently in front of eyes once!
-                            Vector3 toScreen = screenController.transform.position - mainCamera.transform.position;
-                            if (toScreen.sqrMagnitude < 0.01f || Vector3.Angle(mainCamera.transform.forward, toScreen) > 60f)
-                            {
-                                RecenterScreen();
-                            }
-                        }
-                    }
+                    // Mount and focus callbacks can arrive in either order.
+                    _remountPending = present;
+                }
+            }
+        }
+
+        private void RecenterAfterRemount()
+        {
+            _remountPending = false;
+            if (qrLoginController != null && qrLoginController.IsOpen)
+            {
+                qrLoginController.OnHeadsetRemounted();
+            }
+            else if (commentDrawer != null && commentDrawer.IsOpen)
+            {
+                commentDrawer.RecenterPanel();
+            }
+            else if (screenController != null && mainCamera != null)
+            {
+                // If app launched while headset was resting on desk and screen is now outside FOV (>60 deg), bring it gently in front of eyes once!
+                Vector3 toScreen = screenController.transform.position - mainCamera.transform.position;
+                if (toScreen.sqrMagnitude < 0.01f || Vector3.Angle(mainCamera.transform.forward, toScreen) > 60f)
+                {
+                    RecenterScreen();
                 }
             }
         }
 
         private void OnApplicationFocus(bool hasFocus)
         {
+            _focusLost = !hasFocus;
+            if (_focusLost) _systemRecenter.Reset();
             if (hasFocus) ResumeUpdateAuthorization();
             if (!hasFocus)
             {
@@ -1300,6 +1383,8 @@ namespace PhotonVR.UI
 
         private async void OnApplicationPause(bool pauseStatus)
         {
+            _appPaused = pauseStatus;
+            if (_appPaused) _systemRecenter.Reset();
             try
             {
                 if (pauseStatus)
@@ -1498,12 +1583,14 @@ namespace PhotonVR.UI
             bool pendingLive = pendingItem != null && pendingItem.IsLive;
             if (pendingLive)
             {
+                if (_session.CommittedItem == null) _activeSessionIdentityEpoch = _identityEpoch;
                 StopLiveChatSession(clearRoomFilter: false);
             }
             else
             {
                 ResetTimeline();
             }
+            mattingController?.InvalidateMatte("switch");
             _r2SwitchStartCount++;
             NotifyDisplaySwitchStarted(reqId, pendingLive);
             if (pendingItem != null && (pendingItem.IsPanorama || pendingItem.ResolvedStereo != VideoStereoLayout.Mono))
@@ -1525,7 +1612,7 @@ namespace PhotonVR.UI
         {
             RestoreFormat(item);
             ApplyProjection(item);
-            if (item != null && !item.HasManualFormat && item.FormatConfidence == FormatConfidence.Medium &&
+            if (!_keepHudHiddenForGesture && item != null && !item.HasManualFormat && item.FormatConfidence == FormatConfidence.Medium &&
                 !string.IsNullOrEmpty(item.Id) && _formatHints.Add(item.Id))
                 ShowToast(item.FormatBadge + "，可在「投影与立体」中切换");
             if (ambientSampler != null)
@@ -1596,6 +1683,7 @@ namespace PhotonVR.UI
 
         private void SaveCurrentProgressInMemory()
         {
+            if (_activeSessionIdentityEpoch != _identityEpoch) return;
             if (!_resumePersistenceEnabled || _session == null || _session.CommittedItem == null || videoBackend == null || _resumeStore == null) return;
             if (_session.CommittedItem.IsLive || _session.CommittedItem==_skipHistoryItem) return;
             // Q2.2: Record ONLY when backend has rendered the committed item (never write 0s from an unrendered pending item!)
@@ -1652,13 +1740,23 @@ namespace PhotonVR.UI
             return _localSelection ? "collection" : "local";
         }
 
+        // Stamp only a source replacement. A late first frame or another selection within
+        // the old queue must never transfer ownership to the new identity.
+        private void CommitChannelSource(IMediaSource source, MediaPageResult page, int index = 0, bool continuous = false)
+        {
+            int epoch = _identityEpoch;
+            if (_session.CommitPrefetchedSource(source, page, index, continuous)) _activeSessionIdentityEpoch = epoch;
+        }
+
         private void SaveActiveChannelSnapshot()
         {
+            if (_activeSessionIdentityEpoch != _identityEpoch) return;
             if (_session == null || _session.QueueCount <= 0) return;
             string key = GetActiveChannelKey();
             if (key == "collection" || key == "live") return;
             _channelSnapshots[key] = new ChannelQueueSnapshot
             {
+                IdentityEpoch = _activeSessionIdentityEpoch,
                 Items = _session.CopyQueueSnapshot(),
                 Index = Mathf.Max(0, _session.CurrentIndex),
                 NextCursor = _session.NextCursor ?? "",
@@ -1680,7 +1778,7 @@ namespace PhotonVR.UI
                 int targetTabIdx = GetChannelTabIndex(targetKey);
                 bool isDouyinActive = _session.ActiveSource == _douyinSource;
                 string activeKey = GetActiveChannelKey();
-                bool hasValidSession = isDouyinActive && _session.State != PlaybackState.Error && _session.QueueCount > 0;
+                bool hasValidSession = _activeSessionIdentityEpoch == _identityEpoch && isDouyinActive && _session.State != PlaybackState.Error && _session.QueueCount > 0;
                 bool requiresLogin = target == DouyinChannel.Following;
                 if (!allowExplicitReload && _channelGuard.PendingCandidateKey == targetKey) return;
                 if (!allowExplicitReload && hasValidSession && targetKey == activeKey)
@@ -1709,7 +1807,7 @@ namespace PhotonVR.UI
                 // Q3: Check cached reusable channel snapshot first for instant resume!
                 ChannelQueueSnapshot cachedSnap = null;
                 if (!allowExplicitReload && _channelSnapshots.TryGetValue(targetKey, out cachedSnap) &&
-                    cachedSnap != null && cachedSnap.Items != null && cachedSnap.Items.Count > 0)
+                    cachedSnap != null && cachedSnap.IdentityEpoch == _identityEpoch && cachedSnap.Items != null && cachedSnap.Items.Count > 0)
                 {
                     _channelGuard.CancelPendingCandidate();
                     SaveActiveChannelSnapshot();
@@ -1721,7 +1819,7 @@ namespace PhotonVR.UI
                         NextCursor = cachedSnap.NextCursor
                     };
                     snapPage.Items.AddRange(cachedSnap.Items);
-                    _session.CommitPrefetchedSource(_douyinSource, snapPage, cachedSnap.Index);
+                    CommitChannelSource(_douyinSource, snapPage, cachedSnap.Index);
                     if (tabIndicator != null) tabIndicator.SetCommittedChannel(targetTabIdx, immediate: false);
                     RefreshHudState(forceSync: true);
                     return;
@@ -1744,7 +1842,7 @@ namespace PhotonVR.UI
                     {
                         SaveActiveChannelSnapshot();
                         _douyinSource.CommitChannelAfterCandidateFetch(target, page.NextCursor);
-                        _session.CommitPrefetchedSource(_douyinSource, page);
+                        CommitChannelSource(_douyinSource, page);
                         if (tabIndicator != null) tabIndicator.SetCommittedChannel(targetTabIdx, immediate: false);
                         RefreshHudState(forceSync: true);
                     },
@@ -1790,7 +1888,8 @@ namespace PhotonVR.UI
                 if (_session == null || _localSource == null || _channelGuard == null) return;
                 string activeKey = GetActiveChannelKey();
                 int localTabIdx = GetChannelTabIndex("local");
-                bool alreadyLocal = !_localSelection && _session.ActiveSource == _localSource && _session.State != PlaybackState.Error && _session.QueueCount > 0;
+                bool hasValidSession = _activeSessionIdentityEpoch == _identityEpoch && _session.State != PlaybackState.Error && _session.QueueCount > 0;
+                bool alreadyLocal = !_localSelection && _session.ActiveSource == _localSource && hasValidSession;
                 if (_telemetry != null) _telemetry.Record(TelemetryStage.TabClicked, localTabIdx, 0, 0.0);
 
                 if (alreadyLocal)
@@ -1806,14 +1905,14 @@ namespace PhotonVR.UI
 
                 ChannelQueueSnapshot cachedSnap = null;
                 if (_channelSnapshots.TryGetValue("local", out cachedSnap) &&
-                    cachedSnap != null && cachedSnap.Items != null && cachedSnap.Items.Count > 0)
+                    cachedSnap != null && cachedSnap.IdentityEpoch == _identityEpoch && cachedSnap.Items != null && cachedSnap.Items.Count > 0)
                 {
                     _channelGuard.CancelPendingCandidate();
                     SaveActiveChannelSnapshot();
                     var snapPage = new MediaPageResult { HasMore = false, NextCursor = "" };
                     snapPage.Items.AddRange(cachedSnap.Items);
                     _localSelection = false;
-                    _session.CommitPrefetchedSource(_localSource, snapPage, cachedSnap.Index);
+                    CommitChannelSource(_localSource, snapPage, cachedSnap.Index);
                     if (tabIndicator != null) tabIndicator.SetCommittedChannel(localTabIdx, immediate: false);
                     RefreshHudState(forceSync: true);
                     return;
@@ -1822,7 +1921,7 @@ namespace PhotonVR.UI
                 ChannelSwitchOutcome outcome = await _channelGuard.RequestChannelSwitchAsync(
                     targetKey: "local",
                     currentActiveKey: activeKey,
-                    currentHasValidSession: _session.State != PlaybackState.Error && _session.QueueCount > 0,
+                    currentHasValidSession: hasValidSession,
                     requiresLogin: false,
                     isBridgeAvailable: true,
                     isLoggedIn: true,
@@ -1836,7 +1935,7 @@ namespace PhotonVR.UI
                     {
                         SaveActiveChannelSnapshot();
                         _localSelection = false;
-                        _session.CommitPrefetchedSource(_localSource, page);
+                        CommitChannelSource(_localSource, page);
                         if (tabIndicator != null) tabIndicator.SetCommittedChannel(localTabIdx, immediate: false);
                         RefreshHudState(forceSync: true);
                     },
@@ -2127,7 +2226,9 @@ namespace PhotonVR.UI
                     }
                 }
                 LogDev("[PhotonR1] ManualImmersive entered savedEnv=" + _savedImmersiveEnv + " savedScale=" + _savedImmersiveScale.ToString("F2"));
-                ShowToast(_savedImmersiveEnv == EnvironmentMode.PassthroughMR
+                ShowToast(screenController != null && screenController.IsDocked
+                    ? "已进入沉浸模式，暂时隐藏弹幕"
+                    : _savedImmersiveEnv == EnvironmentMode.PassthroughMR
                     ? "已进入沉浸：切入虚拟影院并隐藏弹幕"
                     : "已放大画面，暂时隐藏弹幕");
                 ApplyFoveatedRenderingForHud(hudVisibility == null || !hudVisibility.IsHidden);
@@ -2174,6 +2275,7 @@ namespace PhotonVR.UI
         {
             if (nowVisible)
             {
+                _keepHudHiddenForGesture = false;
                 if (InPanorama) panorama.AnchorHud();
                 if (_hudStateDirty)
                 {
@@ -2274,8 +2376,19 @@ namespace PhotonVR.UI
                           || _session == null
                           || _session.State != PlaybackState.Playing;
 
+            // A pause or a new video's preparation normally keeps the controls visible.
+            if (_keepHudHiddenForGesture && hudVisibility.IsHiddenOrFadingOut && !forceWake) keepAwake = false;
             hudVisibility.SetModalOverlayActive(anyModalOpen);
             hudVisibility.TickVisibility(keepAwake, forceWake, Time.unscaledDeltaTime);
+
+            // Also cover older scenes without managed corners and non-modal tools (including brightness).
+            bool allowCorners = !anyModalOpen && _openTools == null && !hudVisibility.IsHiddenOrFadingOut;
+            if (cornerHandles == null) return;
+            foreach (var corner in cornerHandles)
+            {
+                if (corner != null && corner.gameObject.activeSelf != allowCorners)
+                    corner.gameObject.SetActive(allowCorners);
+            }
         }
 
         private void ToggleEnvironment()
@@ -2360,6 +2473,7 @@ namespace PhotonVR.UI
 
         public void RecenterScreen()
         {
+            _initialRecenterDue = false;
             if (InPanorama) { panorama.Recenter(); return; }
             if (screenController != null && screenController.IsDocked && environmentController != null && mainCamera != null)
             {
@@ -2417,14 +2531,6 @@ namespace PhotonVR.UI
                 onLoggedOut: () =>
                 {
                     if (_douyinSource != null) _douyinSource.InvalidateLoginCache();
-                    string oldPartition = _identityPartition;
-                    if (!string.IsNullOrEmpty(oldPartition) && oldPartition != "guest" && oldPartition != "unconfirmed")
-                    {
-                        PlayerPrefs.DeleteKey("photonvr.discovery." + oldPartition);
-                        PlayerPrefs.DeleteKey(PrefKeyResumePrefix + oldPartition);
-                    }
-                    PlayerPrefs.DeleteKey("photonvr.discovery.account");
-                    PlayerPrefs.DeleteKey(PrefKeyResumePrefix + "account");
                     _skipHistoryItem = _session?.CommittedItem;
                     StopLiveChatSession(clearRoomFilter: true);
                     SyncIdentityContext(forceReload: true, isExplicitLogout: true);
@@ -2568,6 +2674,7 @@ namespace PhotonVR.UI
         {
             _skipHistoryItem=null;
             bool isLive = item != null && item.IsLive;
+            RefreshPlaybackSpeed();
             if (!isLive) RecordVideo(item);
             _currentLiked = !isLive && PlayingOnline && item!=null && _douyinSource.IsLiked(item.Id);
             if (btnLike != null) btnLike.IsActive = _currentLiked;
@@ -2601,6 +2708,8 @@ namespace PhotonVR.UI
                 double targetSeek = _pendingHandoffSeekSec;
                 _pendingHandoffSeekSec = -1.0;
                 _pendingHandoffMediaId = "";
+                depth3DController?.InvalidateDepth("handoff_seek");
+                mattingController?.InvalidateMatte("seek");
                 _session.Seek(targetSeek);
             }
             else if (item != null && _resumePersistenceEnabled && _resumeStore != null)
@@ -2608,6 +2717,8 @@ namespace PhotonVR.UI
                 double resumeSec = _resumeStore.GetResumePosition(item.Id);
                 if (resumeSec >= 3.0)
                 {
+                    depth3DController?.InvalidateDepth("resume_seek");
+                    mattingController?.InvalidateMatte("seek");
                     _session.Seek(resumeSec);
                 }
             }
@@ -2706,6 +2817,7 @@ namespace PhotonVR.UI
                 btnImmersive.SetLabel(_manualImmersiveActive ? "退出沉浸" : "沉浸观看");
             }
             RefreshHandGestureButton();
+            RefreshDepth3DButton();
 
             if (btnLogin != null && DouyinMediaSource.IsNativeBridgeAvailable)
             {
@@ -2755,12 +2867,26 @@ namespace PhotonVR.UI
 
         private void OnSystemTrackingOriginUpdated(XRInputSubsystem subsystem)
         {
-            StartCoroutine(HandleSystemRecenterNextFrame());
+            _systemRecenter.Notify(Time.frameCount, CanAutoRecenter);
         }
 
-        private System.Collections.IEnumerator HandleSystemRecenterNextFrame()
+        private bool TryConsumeSystemRecenter()
         {
-            yield return null;
+            if (mainCamera == null)
+            {
+                _systemRecenter.Reset();
+                return false;
+            }
+            Transform head = mainCamera.transform;
+            Vector3 position = head.position;
+            Vector3 forward = head.forward;
+            float yaw = Mathf.Atan2(forward.x, forward.z) * Mathf.Rad2Deg;
+            return _systemRecenter.TryConsume(Time.unscaledTimeAsDouble, Time.frameCount, CanAutoRecenter,
+                position.x, position.y, position.z, yaw);
+        }
+
+        private void HandleSystemRecenter()
+        {
             if (qrLoginController != null && qrLoginController.IsOpen)
             {
                 qrLoginController.RecenterModal();
@@ -2808,6 +2934,8 @@ namespace PhotonVR.UI
             if (videoCompositionController != null) videoCompositionController.StateChanged -= OnVideoSamplingPathChanged;
             if (videoBackend != null) videoBackend.RenderTextureChanged -= OnRenderTextureChanged;
             DisposeHandGesture();
+            DisposeDepth3D();
+            DisposeMatting();
             DisposeDisplaySystems();
             if (_session != null)
             {

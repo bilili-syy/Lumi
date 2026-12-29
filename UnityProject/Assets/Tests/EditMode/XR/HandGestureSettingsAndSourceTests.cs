@@ -182,6 +182,100 @@ namespace PhotonVR.Tests.XR
         }
 
         [Test]
+        public void SwipeSurvivesBriefHover_ButDwellAndPressSuppressImmediatelyAtThreshold()
+        {
+            var go = new GameObject("GestureHover");
+            try
+            {
+                var ray = go.AddComponent<SpatialRayInteractor>();
+                var seek = go.AddComponent<SpatialSeekBar>();
+                var source = go.AddComponent<XRHandGestureInputSource>();
+                source.Configure(null, new InputConflictResolver(), ray);
+                var hovered = typeof(SpatialRayInteractor).GetField("_hoveredSeek", BindingFlags.Instance | BindingFlags.NonPublic);
+                bool next = false;
+                for (int i = 0; i < 10; i++)
+                {
+                    hovered.SetValue(ray, i >= 2 && i < 7 ? seek : null);
+                    var frame = new HandPoseFrame
+                    {
+                        Side = HandSide.Right, TimestampSeconds = 10 + i * .025, IsTracked = true,
+                        HeadLocalPalmPosition = new HandVec3(.22f, -.11f + .22f * i / 9, .42f),
+                        HeadLocalPalmNormal = new HandVec3(0f, .25f, .96f),
+                        HeadLocalFingerDirection = new HandVec3(0f, .92f, .39f),
+                        IndexExtended = true, MiddleExtended = true, RingExtended = true, LittleExtended = true,
+                        IndexPinchDistanceMeters = .09f
+                    };
+                    next |= source.InjectSimulatedFrame(in frame) == HandGestureCommand.NextVideo;
+                    Assert.IsFalse(source.IsCurrentlySuppressed);
+                }
+                Assert.IsTrue(next);
+                hovered.SetValue(ray, seek);
+                source.Tick(11);
+                source.Tick(11.159);
+                Assert.IsFalse(source.IsCurrentlySuppressed);
+                source.Tick(11.160);
+                Assert.IsTrue(source.IsCurrentlySuppressed);
+                hovered.SetValue(ray, null);
+                source.Tick(11.17);
+                Assert.IsFalse(source.IsCurrentlySuppressed);
+                typeof(SpatialRayInteractor).GetProperty("IsAnyTriggerHeld").SetValue(ray, true);
+                source.Tick(11.18);
+                Assert.IsTrue(source.IsCurrentlySuppressed);
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        [Test]
+        public void BareRayClearsOnLossControllerHandoffAndFocusLoss()
+        {
+            var root = new GameObject("TestRay");
+            var dot = new GameObject("TestReticle");
+            try
+            {
+                var pointer = root.AddComponent<SpatialRayInteractor>();
+                var line = root.GetComponent<LineRenderer>();
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                var type = typeof(SpatialRayInteractor);
+                type.GetField("_line", flags).SetValue(pointer, line);
+                type.GetField("_reticleDot", flags).SetValue(pointer, dot);
+                var sample = type.GetNestedType("HandSample", BindingFlags.NonPublic);
+                object Hand(bool bare, UnityEngine.XR.XRNode side)
+                {
+                    object value = System.Activator.CreateInstance(sample);
+                    sample.GetField("Valid").SetValue(value, true);
+                    sample.GetField("Bare").SetValue(value, bare);
+                    sample.GetField("Node").SetValue(value, side);
+                    sample.GetField("Ray").SetValue(value, new Ray(Vector3.up * 100f, Vector3.up));
+                    sample.GetField("TrigHeld").SetValue(value, bare);
+                    return value;
+                }
+                var empty = System.Activator.CreateInstance(sample);
+                var right = Hand(true, UnityEngine.XR.XRNode.RightHand);
+                var left = Hand(false, UnityEngine.XR.XRNode.LeftHand);
+                var process = type.GetMethod("ProcessHands", flags);
+                process.Invoke(pointer, new[] { empty, right });
+                Assert.IsTrue(pointer.IsUsingBareHandPointer && dot.activeSelf && line.enabled);
+                process.Invoke(pointer, new[] { left, right });
+                Assert.IsFalse(pointer.IsUsingBareHandPointer || dot.activeSelf);
+                Assert.IsTrue(line.enabled, "The controller must still draw its own ray");
+                process.Invoke(pointer, new[] { empty, right });
+                Assert.IsTrue(dot.activeSelf);
+                process.Invoke(pointer, new[] { empty, empty });
+                Assert.IsFalse(pointer.IsUsingBareHandPointer || dot.activeSelf || line.enabled);
+                sample.GetField("TrigHeld").SetValue(right, false);
+                process.Invoke(pointer, new[] { empty, right });
+                Assert.IsTrue(dot.activeSelf);
+                type.GetMethod("OnApplicationFocus", flags).Invoke(pointer, new object[] { false });
+                Assert.IsFalse(pointer.IsUsingBareHandPointer || dot.activeSelf || line.enabled);
+            }
+            finally
+            {
+                Object.DestroyImmediate(root);
+                Object.DestroyImmediate(dot);
+            }
+        }
+
+        [Test]
         public void SpatialRayInteractor_CleanupPathsResetInteractingAndHoverStates()
         {
             var interactorObj = new GameObject("TestRayInteractor");

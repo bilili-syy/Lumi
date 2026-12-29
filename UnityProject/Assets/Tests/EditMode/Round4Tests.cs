@@ -56,8 +56,9 @@ namespace PhotonVR.Tests
             public event System.Action<long> FirstFrameSubmitted;
             public event System.Action<long> FirstFrameDisplayed;
             public event System.Action<long, int, int, int, float> VideoGeometryReady;
-            public event System.Action<long, PlaybackErrorKind, string> PlaybackFailed;
-            public event System.Action<long> PlaybackCompleted;
+            // This geometry-only fake never emits failure or completion notifications.
+            public event System.Action<long, PlaybackErrorKind, string> PlaybackFailed { add { } remove { } }
+            public event System.Action<long> PlaybackCompleted { add { } remove { } }
 
             public void Prepare(MediaItem item, long requestId)
             {
@@ -80,6 +81,7 @@ namespace PhotonVR.Tests
             public void StopAudioImmediately() { IsPlaying = false; }
             public void Seek(double seconds) { }
             public void SetMuted(bool muted) { }
+            public void SetPlaybackSpeed(float speed) { }
             public void Release() { IsPlaying = false; }
         }
 

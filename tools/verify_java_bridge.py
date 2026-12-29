@@ -529,6 +529,7 @@ public abstract class CookieManager {
     public abstract void setAcceptCookie(boolean accept);
     public abstract void setCookie(String url, String value);
     public abstract String getCookie(String url);
+    public abstract void removeAllCookies(Object callback);
     public abstract void flush();
 }
 """,
@@ -1322,6 +1323,43 @@ public class LiveStreamProxyTest {
         LocalStreamProxy localProxy = new LocalStreamProxy(cookies);
         LiveStreamProxy liveProxy = localProxy.getLiveProxy();
         try {
+            // Exercise both production HTTP paths without sending credentials or DNS requests.
+            URL.setURLStreamHandlerFactory(protocol -> !"https".equals(protocol) ? null : new java.net.URLStreamHandler() {
+                protected java.net.URLConnection openConnection(URL url) {
+                    return new HttpURLConnection(url) {
+                        public void connect() {}
+                        public void disconnect() {}
+                        public boolean usingProxy() { return false; }
+                        public int getResponseCode() { return "/redirect".equals(url.getPath()) ? 302 : 200; }
+                        public String getHeaderField(String name) { return "file:///invalid"; }
+                    };
+                }
+            });
+            java.lang.reflect.Method streamOpen = LocalStreamProxy.class.getDeclaredMethod(
+                    "openFollowingRedirects", String.class, String.class, String.class, int.class);
+            java.lang.reflect.Method cacheOpen = VideoCacheManager.class.getDeclaredMethod(
+                    "openFollowingRedirects", String.class, int.class);
+            streamOpen.setAccessible(true);
+            cacheOpen.setAccessible(true);
+            VideoCacheManager cache = new VideoCacheManager(new StubContext(), cookies);
+            try {
+                for (String host : Arrays.asList("evil.com/?douyin.com", "notdouyin.com", "douyin.com.evil.com",
+                        "www.douyin.com", "douyin.com", "IESDOUYIN.COM", "pull.iesdouyin.com")) {
+                    String url = "https://" + host;
+                    boolean trusted = Arrays.asList("www.douyin.com", "douyin.com", "IESDOUYIN.COM", "pull.iesdouyin.com").contains(host);
+                    String expected = trusted ? cookies.header() : null;
+                    HttpURLConnection stream = (HttpURLConnection) streamOpen.invoke(localProxy, url, "GET", null, 0);
+                    HttpURLConnection download = (HttpURLConnection) cacheOpen.invoke(cache, url, 0);
+                    check(Http.isDouyinHost(url) == trusted && java.util.Objects.equals(expected, stream.getRequestProperty("Cookie"))
+                            && java.util.Objects.equals(expected, download.getRequestProperty("Cookie")), "media cookie policy: " + host);
+                }
+                String redirect = "https://www.douyin.com/redirect";
+                check(streamOpen.invoke(localProxy, redirect, "GET", null, 0) == null && cacheOpen.invoke(cache, redirect, 0) == null,
+                        "media redirects reject non-HTTP protocols");
+            } finally {
+                cache.shutdown();
+            }
+
             // 1. Registration & URL resolution
             Map<String, String> r1Qualities = new LinkedHashMap<>();
             r1Qualities.put("FULL_HD1", upOrigin + "/entry/master.m3u8");
@@ -1662,6 +1700,11 @@ public class LiveStreamProxyTest {
             // 9. Regression check for Defect #1: DouyinUnityBridge.setActiveStreamId("") must not abort active live room
             DouyinUnityBridge bridge = DouyinUnityBridge.init(new StubContext());
             try {
+                java.lang.reflect.Method identityHash = DouyinUnityBridge.class.getDeclaredMethod("sha256Short", String.class);
+                identityHash.setAccessible(true);
+                check("a20d939422922db1".equals(identityHash.invoke(null, "photonvr.id:sec:MS4wLjABAAAA-test_42"))
+                        && "713e5a1302edd75d".equals(identityHash.invoke(null, "photonvr.id:sec:测试用户-🍀")),
+                        "Java identity hashes match Unity UTF-8 test vectors");
                 // Keep this offline. Cancel inside the rate-limit wait, before bootstrap or search HTTP.
                 DouyinApi searchApi = new DouyinApi(cookies);
                 java.lang.reflect.Field lastSearch = DouyinApi.class.getDeclaredField("searchLastAt");
@@ -2339,6 +2382,12 @@ public class LiveStreamProxyTest {
             } finally {
                 releaseBridge.countDown();
                 bridge.shutdown();
+            }
+            DouyinUnityBridge rebuilt = DouyinUnityBridge.init(new StubContext());
+            try {
+                check(rebuilt != bridge && DouyinUnityBridge.get() == rebuilt, "bridge recreated after shutdown");
+            } finally {
+                rebuilt.shutdown();
             }
         } finally {
             releaseRoomA.countDown();

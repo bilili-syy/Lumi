@@ -85,6 +85,12 @@ namespace PhotonVR.UI
             }
         }
 
+        private void OnDisable()
+        {
+            SetInteractionState(false, false, false);
+            ApplyAlpha(0f);
+        }
+
         private void OnDestroy()
         {
             if (_matInstance != null)

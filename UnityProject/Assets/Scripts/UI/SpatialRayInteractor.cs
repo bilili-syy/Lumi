@@ -4,6 +4,7 @@ using PhotonVR.Core;
 using PhotonVR.Rendering;
 using UnityEngine;
 using UnityEngine.XR;
+using UnityEngine.XR.Hands;
 
 namespace PhotonVR.UI
 {
@@ -31,11 +32,18 @@ namespace PhotonVR.UI
             Panorama = 6
         }
 
+        private struct HandState
+        {
+            public bool Trigger, Grip, Bare, WaitForRelease;
+            public Ray FilteredRay;
+        }
+
         private struct HandSample
         {
             public XRNode Node;
             public bool Valid;
             public InputDevice Device;
+            public bool Bare;
             public Vector3 WorldPos;
             public Ray Ray;
             public bool TrigDown;
@@ -66,9 +74,11 @@ namespace PhotonVR.UI
         private Action _onModalOutsideClick;
         private Transform _moreMenuRoot;
         private Action _onCloseMoreMenu;
+        internal Func<bool> ConsumeOutsidePress { get; set; }
         private bool _swallowExternalButtons = true;
         private bool _swallowingMoreCloseTrigger;
         private bool _waitReleaseAfterTrackingLoss;
+        private bool _paused, _focusLost;
 
         public bool IsVideoPressPending => _mode == InteractionMode.Panorama || (_mode == InteractionMode.VideoSwipe && !_gesture.HasEnteredDragPreview);
         public SpatialPanoramaDomeController Panorama { get; set; }
@@ -105,7 +115,11 @@ namespace PhotonVR.UI
             if (!_rotating && Time.unscaledTimeAsDouble - _panoramaDown <= VideoSwipeGesture.TapMaxDurationSeconds) VideoTapRequested?.Invoke();
         }
         private bool ToolsOpen => _moreMenuRoot != null && _moreMenuRoot.gameObject.activeInHierarchy;
+        private bool CornersAllowed => !ToolsOpen && !IsModalOpen() &&
+            (_hudVisibility == null || !_hudVisibility.IsHiddenOrFadingOut);
+        private readonly RaycastHit[] _cornerOverlaps = new RaycastHit[16];
         private Collider _lastNamedCollider;
+        private string _lastNamedColliderName;
 
         private SpatialGlassButton _hoveredButton;
         private SpatialWindowGrabBar _hoveredGrabBar;
@@ -155,10 +169,15 @@ namespace PhotonVR.UI
 
 
         private XRNode _pointerHand = XRNode.RightHand;
-        private bool _prevRightTrig;
-        private bool _prevLeftTrig;
-        private bool _prevRightGrip;
-        private bool _prevLeftGrip;
+        private HandState _rightState, _leftState;
+        private readonly List<XRHandSubsystem> _handSubsystems = new List<XRHandSubsystem>(2);
+        private XRHandSubsystem _hands;
+        private float _nextHandProbe;
+        internal XRNode PointerHand => _pointerHand;
+        public bool IsUsingBareHandPointer { get; private set; }
+        // Unlike the activity timer, these exclude bare-hand pinches and include idle tracked controllers.
+        internal bool LeftControllerTracked { get; private set; }
+        internal bool RightControllerTracked { get; private set; }
         private readonly List<InputDevice> _rightDevices = new List<InputDevice>();
         private readonly List<InputDevice> _leftDevices = new List<InputDevice>();
         private float _lastControllerActivityTime = -10f;
@@ -174,7 +193,7 @@ namespace PhotonVR.UI
             {
                 return IsActiveComponent(_hoveredButton)
                     || IsActiveComponent(_hoveredGrabBar)
-                    || IsActiveComponent(_hoveredCorner)
+                    || (IsActiveComponent(_hoveredCorner) && CornersAllowed)
                     || IsActiveComponent(_hoveredSeek);
             }
         }
@@ -206,6 +225,7 @@ namespace PhotonVR.UI
 
         public void SetExclusiveModalRoot(Transform modalRoot, Action onOutsideClick = null)
         {
+            EndCommentCapture();
             _exclusiveModalRoot = modalRoot;
             _onModalOutsideClick = onOutsideClick;
             if (_modalDragBar != null)
@@ -269,6 +289,7 @@ namespace PhotonVR.UI
 
         public void ForceCancelActiveInteraction()
         {
+            EndCommentCapture();
             if (_mode == InteractionMode.VideoSwipe && _gesture.HasEnteredDragPreview && screenController != null) screenController.EndSwipePreview();
             if (_activeGrabBar != null)
             {
@@ -286,10 +307,16 @@ namespace PhotonVR.UI
                 _modalDragBar = null;
                 _modalDragByGrip = false;
             }
+            if (screenController != null)
+            {
+                screenController.IsDragging = false;
+                if (_mode == InteractionMode.SingleHandMove || _mode == InteractionMode.CornerResize ||
+                    _mode == InteractionMode.TwoHandScale)
+                    screenController.CommitInteractiveLayout(mainCamera != null ? mainCamera.transform : null);
+            }
             _activeCorner = null;
             _mode = InteractionMode.None;
             _startedByGrip = false;
-            if (screenController != null) screenController.IsDragging = false;
             if (_conflictResolver != null)
             {
                 _conflictResolver.EndGrab();
@@ -305,6 +332,7 @@ namespace PhotonVR.UI
         private void Awake()
         {
             gameObject.layer = PhotonFrostedGlassFeature.HudLayerIndex;
+            _comments = GetComponent<SpatialCommentDrawer>();
             _line = GetComponent<LineRenderer>();
             _line.positionCount = 2;
             _line.startWidth = 0.0022f;
@@ -344,23 +372,69 @@ namespace PhotonVR.UI
             if (_reticleDot != null) _reticleDot.SetActive(false);
         }
 
+        private void OnApplicationFocus(bool focused)
+        {
+            _focusLost = !focused;
+            if (_focusLost) SuspendPointer();
+        }
+
+        private void OnApplicationPause(bool paused)
+        {
+            _paused = paused;
+            if (paused) SuspendPointer();
+        }
+
+        private void OnDisable() => SuspendPointer();
+
+        private void SuspendPointer()
+        {
+            LeftControllerTracked = RightControllerTracked = false;
+            _leftState = _rightState = default;
+            _waitReleaseAfterTrackingLoss = true;
+            ClearLostPointer();
+        }
+
+        private void ClearLostPointer()
+        {
+            IsUsingBareHandPointer = IsAnyTriggerHeld = IsAnyGripHeld = false;
+            LastHitObjectName = string.Empty;
+            HidePointerVisuals();
+            if (IsDraggingActive) _conflictResolver?.OnHandTrackingLost();
+            if (IsDraggingActive || _modalDragBar != null || _commentCapture != null)
+                ForceCancelActiveInteraction();
+            else
+                OnHudStartingManualHide();
+        }
+
         private void Update()
         {
-            // Independently sample BOTH Left and Right controllers every frame
-            HandSample right = SampleHand(XRNode.RightHand, _rightDevices, ref _prevRightTrig, ref _prevRightGrip);
-            HandSample left = SampleHand(XRNode.LeftHand, _leftDevices, ref _prevLeftTrig, ref _prevLeftGrip);
+            if (_paused || _focusLost || !Application.isFocused) return;
+            HandSample right = SampleHand(XRNode.RightHand, _rightDevices, ref _rightState);
+            HandSample left = SampleHand(XRNode.LeftHand, _leftDevices, ref _leftState);
 
+            LeftControllerTracked = left.Valid && !left.Bare;
+            RightControllerTracked = right.Valid && !right.Bare;
             ProcessHands(left, right);
         }
 
         private void ProcessHands(HandSample left, HandSample right)
         {
+            // Match the hand skins: either tracked controller takes priority over both bare hands.
+            if (left.Valid && !left.Bare && right.Bare) right = default;
+            if (right.Valid && !right.Bare && left.Bare) left = default;
             bool hasXr = right.Valid || left.Valid;
             bool anyTrigDown = (right.Valid && right.TrigDown) || (left.Valid && left.TrigDown);
             bool anyTrigHeld = (right.Valid && right.TrigHeld) || (left.Valid && left.TrigHeld);
             bool anyGripHeld = (right.Valid && right.GripHeld) || (left.Valid && left.GripHeld);
 
             HandSample primary;
+            HandSample previousOwner = _pointerHand == XRNode.LeftHand ? left : right;
+            // Clear the old hit before any capture, wake or release guard can return early.
+            if (IsUsingBareHandPointer && hasXr && (!previousOwner.Valid || !previousOwner.Bare))
+                ClearLostPointer();
+            else if (previousOwner.Valid && previousOwner.Bare && !IsUsingBareHandPointer &&
+                     (IsDraggingActive || _modalDragBar != null || _commentCapture != null))
+                ForceCancelActiveInteraction();
             if (hasXr)
             {
                 // Q1.2: If tracking was lost while a trigger was held, wait for full release before accepting new clicks!
@@ -378,54 +452,24 @@ namespace PhotonVR.UI
                 }
 
                 // When idle, allow whichever hand presses a button to become pointer hand (simultaneous press picks ONE deterministically); during drag, NEVER steal ownership!
-                if (_mode == InteractionMode.None)
+                if (_mode == InteractionMode.None && _modalDragBar == null && _commentCapture == null)
                 {
                     if (right.Valid && (right.TrigDown || right.GripDown)) _pointerHand = XRNode.RightHand;
                     else if (left.Valid && (left.TrigDown || left.GripDown)) _pointerHand = XRNode.LeftHand;
+                    else if (!anyTrigHeld && !anyGripHeld && left.Valid && right.Valid && left.Bare != right.Bare)
+                        _pointerHand = left.Bare ? XRNode.RightHand : XRNode.LeftHand;
                     if (_pointerHand == XRNode.RightHand && !right.Valid) _pointerHand = XRNode.LeftHand;
                     if (_pointerHand == XRNode.LeftHand && !left.Valid) _pointerHand = XRNode.RightHand;
                 }
                 primary = _pointerHand == XRNode.LeftHand ? left : right;
+                IsUsingBareHandPointer = primary.Valid && primary.Bare;
             }
             else
             {
-                // Tracking lost on headset -> cancel active capture cleanly and require release on recovery!
-                if (Application.platform == RuntimePlatform.Android)
+                if (IsUsingBareHandPointer || Application.platform == RuntimePlatform.Android || mainCamera == null)
                 {
-                    _waitReleaseAfterTrackingLoss = true;
-                    IsAnyTriggerHeld = false;
-                    IsAnyGripHeld = false;
-                    if (IsDraggingActive)
-                    {
-                        if (_conflictResolver != null) _conflictResolver.OnHandTrackingLost();
-                    }
-                    if (IsDraggingActive || _modalDragBar != null)
-                    {
-                        ForceCancelActiveInteraction();
-                    }
-                    HoverSeek(null);
-                    UpdateHoveredButton(null);
-                    UpdateHoveredGrabBar(null);
-                    _hoveredCorner = null;
-                    HidePointerVisuals();
-                    UpdateCornerHints(false);
-                    return;
-                }
-
-                if (mainCamera == null)
-                {
-                    IsAnyTriggerHeld = false;
-                    IsAnyGripHeld = false;
-                    if (IsDraggingActive || _modalDragBar != null)
-                    {
-                        ForceCancelActiveInteraction();
-                    }
-                    HoverSeek(null);
-                    UpdateHoveredButton(null);
-                    UpdateHoveredGrabBar(null);
-                    _hoveredCorner = null;
-                    HidePointerVisuals();
-                    UpdateCornerHints(false);
+                    _waitReleaseAfterTrackingLoss = IsUsingBareHandPointer || Application.platform == RuntimePlatform.Android;
+                    ClearLostPointer();
                     return;
                 }
 
@@ -459,6 +503,7 @@ namespace PhotonVR.UI
 
             bool modalActive = IsModalOpen();
             if (modalActive || IsDraggingActive) HoverSeek(null);
+            if (_mode == InteractionMode.CornerResize && !CornersAllowed) ForceCancelActiveInteraction();
 
             // 1. Exclusive Modal Input Path
             if (modalActive)
@@ -577,14 +622,18 @@ namespace PhotonVR.UI
 
             // 8. Idle Raycast & Hover/Click/Grab/Corner/Blank-Hide Dispatch
             bool pointerAllowed = _hudVisibility == null || !_hudVisibility.IsHidden;
-            RaycastHit hit;
-            bool didHit = Physics.Raycast(primary.Ray, out hit, maxRayDistance);
+            bool didHit = TryRaycastControls(primary.Ray, out var hit, out var corner);
+            if (moreOpen && primary.TrigDown && (!didHit || !hit.collider.transform.IsChildOf(_moreMenuRoot)) &&
+                ConsumeOutsidePress?.Invoke() == true)
+            {
+                _swallowingMoreCloseTrigger = true;
+                return;
+            }
             if (!didHit) HoverSeek(null);
             if (didHit)
             {
                 CacheHitName(hit.collider);
                 var btn = hit.collider.GetComponentInParent<SpatialGlassButton>();
-                var corner = hit.collider.GetComponentInParent<SpatialCornerHandle>();
                 var grabBar = hit.collider.GetComponentInParent<SpatialWindowGrabBar>();
                 var seekBar = hit.collider.GetComponentInParent<SpatialSeekBar>();
                 HoverSeek(seekBar);
@@ -752,9 +801,12 @@ namespace PhotonVR.UI
 
         private void CacheHitName(Collider target)
         {
-            if (_lastNamedCollider == target && !string.IsNullOrEmpty(LastHitObjectName)) return;
-            _lastNamedCollider = target;
-            LastHitObjectName = target.name;
+            if (_lastNamedCollider != target)
+            {
+                _lastNamedCollider = target;
+                _lastNamedColliderName = target.name;
+            }
+            LastHitObjectName = _lastNamedColliderName;
         }
 
         public void BeginVideoSwipe(Vector3 hit, XRNode hand)
@@ -1078,12 +1130,64 @@ namespace PhotonVR.UI
         // the card, moves it; the modal input path otherwise never reached the window-move code.
         private SpatialWindowGrabBar _modalDragBar;
         private bool _modalDragByGrip;
+        private SpatialCommentDrawer _comments;
+        private RectTransform _commentCapture;
+        private SpatialGlassButton _pressedCommentButton;
+        private float _commentLastY;
+        private bool _scrollingComment;
+
+        private void EndCommentCapture()
+        {
+            _commentCapture = null;
+            _pressedCommentButton = null;
+            _scrollingComment = false;
+        }
+
+        private void TrackCommentPress(HandSample primary, bool hasXr)
+        {
+            var view = _commentCapture;
+            Plane plane = new Plane(view.forward, view.position);
+            if (!primary.Valid || !_comments.IsOpen || (!primary.TrigHeld && !primary.TrigUp) ||
+                !plane.Raycast(primary.Ray, out float distance) || distance > maxRayDistance)
+            {
+                EndCommentCapture();
+                return;
+            }
+            Vector3 point = primary.Ray.GetPoint(distance);
+            if (hasXr) DrawRay(primary.Ray, point, true);
+            float y = view.InverseTransformPoint(point).y;
+            float delta = y - _commentLastY;
+            if (!_scrollingComment && Mathf.Abs(delta * view.lossyScale.y) > .010f)
+            {
+                _scrollingComment = true;
+                UpdateHoveredButton(null);
+            }
+            if (_scrollingComment)
+            {
+                _comments.ScrollPixels(delta);
+                _commentLastY = y;
+            }
+            if (!primary.TrigUp) return;
+            var button = _scrollingComment ? null : _pressedCommentButton;
+            EndCommentCapture();
+            if (button != null && button.Interactable && TryRaycastModalOnly(primary.Ray, _exclusiveModalRoot, out var hit)
+                && hit.collider.GetComponentInParent<SpatialGlassButton>() == button)
+            {
+                if (hasXr) SendHaptic(primary.Device, UiHaptics.Click);
+                button.TriggerClick();
+            }
+        }
 
         private void ProcessModalInput(HandSample primary, bool hasXr)
         {
             if (_lineMat != null) _lineMat.color = UiColor.Pointer;
             if (_reticleMat != null) _reticleMat.color = UiColor.Reticle;
 
+            if (_commentCapture != null)
+            {
+                TrackCommentPress(primary, hasXr);
+                return;
+            }
             if (_modalDragBar != null)
             {
                 bool keep = primary.Valid && (_modalDragByGrip ? primary.GripHeld : primary.TrigHeld);
@@ -1124,6 +1228,16 @@ namespace PhotonVR.UI
                 bool hoverChanged = UpdateHoveredButton(modalBtn);
                 if (hoverChanged && modalBtn != null && hasXr) SendHaptic(primary.Device, UiHaptics.Hover);
 
+                // Defer row clicks until release so an expand button can also start a scroll.
+                if (primary.TrigDown && _comments != null && _comments.IsViewportCollider(modalHit.collider))
+                {
+                    _commentCapture = _comments.Viewport;
+                    _pressedCommentButton = modalBtn;
+                    Plane plane = new Plane(_commentCapture.forward, _commentCapture.position);
+                    plane.Raycast(primary.Ray, out float distance);
+                    _commentLastY = _commentCapture.InverseTransformPoint(primary.Ray.GetPoint(distance)).y;
+                    return;
+                }
                 if (modalBtn != null && primary.TrigDown)
                 {
                     if (hasXr) SendHaptic(primary.Device, UiHaptics.Click);
@@ -1143,16 +1257,43 @@ namespace PhotonVR.UI
             }
         }
 
+        private bool TryRaycastControls(Ray ray, out RaycastHit hit, out SpatialCornerHandle corner)
+        {
+            corner = null;
+            if (!Physics.Raycast(ray, out hit, maxRayDistance)) return false;
+            if (!hit.collider.TryGetComponent(out SpatialCornerHandle handle)) return true;
+
+            // Box faces can overlap even when the arc is behind the toolbar, especially on curved screens.
+            // Prefer HUD controls over resize, and pass through suppressed handles to the actual surface.
+            bool allowResize = CornersAllowed && handle.isActiveAndEnabled;
+            int count = Physics.RaycastNonAlloc(ray, _cornerOverlaps, maxRayDistance);
+            float nearest = float.PositiveInfinity;
+            for (int i = 0; i < count; i++)
+            {
+                var candidate = _cornerOverlaps[i];
+                if (candidate.distance >= nearest || candidate.collider.TryGetComponent<SpatialCornerHandle>(out _)) continue;
+                if (allowResize && candidate.collider.gameObject.layer != PhotonFrostedGlassFeature.HudLayerIndex) continue;
+                nearest = candidate.distance;
+                hit = candidate;
+            }
+            if (nearest < float.PositiveInfinity) return true;
+            if (!allowResize) return false;
+            corner = handle;
+            return true;
+        }
+
         private void UpdateCornerHints(bool activeOrHoverGroup)
         {
+            bool allowed = CornersAllowed;
+            if (!allowed) _hoveredCorner = null;
             if (cornerHandles == null) return;
-            bool showGroup = activeOrHoverGroup || _mode == InteractionMode.CornerResize || _mode == InteractionMode.TwoHandScale;
+            bool showGroup = allowed && (activeOrHoverGroup || _mode == InteractionMode.CornerResize || _mode == InteractionMode.TwoHandScale);
 
             for (int i = 0; i < cornerHandles.Length; i++)
             {
                 SpatialCornerHandle h = cornerHandles[i];
                 if (h == null) continue;
-                bool isDrag = _activeCorner == h || _mode == InteractionMode.TwoHandScale;
+                bool isDrag = allowed && (_activeCorner == h || _mode == InteractionMode.TwoHandScale);
                 bool isHov = _hoveredCorner == h;
                 h.SetInteractionState(isHov, isDrag, showGroup);
             }
@@ -1162,13 +1303,13 @@ namespace PhotonVR.UI
         {
             if (_line != null)
             {
-                _line.enabled = true;
                 _line.SetPosition(0, ray.origin);
                 _line.SetPosition(1, endPoint);
+                _line.enabled = true;
             }
-            if (showReticleInteractive)
+            if (showReticleInteractive || IsUsingBareHandPointer)
             {
-                UpdateReticle(endPoint, ray, true);
+                UpdateReticle(endPoint, ray, showReticleInteractive || IsAnyTriggerHeld);
             }
             else if (_reticleDot != null)
             {
@@ -1176,76 +1317,112 @@ namespace PhotonVR.UI
             }
         }
 
-        private HandSample SampleHand(XRNode node, List<InputDevice> buf, ref bool prevTrig, ref bool prevGrip)
+        private HandSample SampleHand(XRNode node, List<InputDevice> buf, ref HandState state)
         {
-            var sample = new HandSample { Node = node, Valid = false };
-            if (!TryGetHandDevice(node, buf, out InputDevice dev))
+            var sample = new HandSample { Node = node };
+            Transform origin = mainCamera != null ? mainCamera.transform.parent : null;
+            bool trigger, grip = false;
+            if (TryGetHandDevice(node, buf, out var device, out var pose))
             {
-                prevTrig = false;
-                prevGrip = false;
+                state.FilteredRay = default;
+                sample.Device = device;
+                sample.Ray = WorldRay(origin, pose.position, pose.rotation * Vector3.forward);
+                trigger = IsTriggerPressed(device, state.Trigger && !state.Bare);
+                grip = IsGripPressed(device, state.Grip);
+                if (device.TryGetFeatureValue(CommonUsages.primary2DAxis, out Vector2 stick)) sample.StickY = stick.y;
+            }
+            else if (TrySampleBareHand(node, origin, ref state, out sample.Ray, out trigger))
+            {
+                sample.Bare = true;
+            }
+            else
+            {
+                state = new HandState { WaitForRelease = state.Trigger || state.Grip || state.WaitForRelease };
                 return sample;
             }
 
-            Vector3 localPos = Vector3.zero;
-            Quaternion localRot = Quaternion.identity;
-            bool gotAim = dev.TryGetFeatureValue(UsagePointerPosition, out localPos)
-                       && dev.TryGetFeatureValue(UsagePointerRotation, out localRot)
-                       && localPos.sqrMagnitude > 0.0001f;
-
-            if (!gotAim)
+            // A capture cannot be released by another device, even on the same side.
+            if (state.Bare != sample.Bare)
             {
-                bool gotDevice = dev.TryGetFeatureValue(CommonUsages.devicePosition, out localPos)
-                              && dev.TryGetFeatureValue(CommonUsages.deviceRotation, out localRot)
-                              && localPos.sqrMagnitude > 0.0001f;
-                if (!gotDevice)
-                {
-                    prevTrig = false;
-                    prevGrip = false;
-                    return sample;
-                }
-                localRot = localRot * Quaternion.Euler(32f, 0f, 0f);
+                state.WaitForRelease |= state.Trigger || state.Grip;
+                state.Trigger = state.Grip = false;
+                state.Bare = sample.Bare;
             }
-
-            Transform trackingSpace = mainCamera != null && mainCamera.transform.parent != null
-                ? mainCamera.transform.parent
-                : null;
-            Vector3 worldPos = trackingSpace != null ? trackingSpace.TransformPoint(localPos) : localPos;
-            Vector3 worldDir = trackingSpace != null
-                ? trackingSpace.TransformDirection(localRot * Vector3.forward)
-                : (localRot * Vector3.forward);
-
-            bool trig = IsTriggerPressed(dev, prevTrig);
-            bool grip = IsGripPressed(dev, prevGrip);
-
             sample.Valid = true;
-            sample.Device = dev;
-            sample.WorldPos = worldPos;
-            sample.Ray = new Ray(worldPos, worldDir.normalized);
-            sample.TrigDown = trig && !prevTrig;
-            sample.TrigHeld = trig;
-            sample.TrigUp = !trig && prevTrig;
-            sample.GripDown = grip && !prevGrip;
-            sample.GripHeld = grip;
-            sample.GripUp = !grip && prevGrip;
-            if (dev.TryGetFeatureValue(CommonUsages.primary2DAxis, out Vector2 stick))
+            sample.WorldPos = sample.Ray.origin;
+            if (state.WaitForRelease)
             {
-                sample.StickY = stick.y;
+                state.WaitForRelease = trigger || grip;
+                return sample;
+            }
+            sample.TrigDown = trigger && !state.Trigger;
+            sample.TrigUp = !trigger && state.Trigger;
+            sample.TrigHeld = state.Trigger = trigger;
+            sample.GripDown = grip && !state.Grip;
+            sample.GripUp = !grip && state.Grip;
+            sample.GripHeld = state.Grip = grip;
+            return sample;
+        }
+
+        private static Ray WorldRay(Transform origin, Vector3 position, Vector3 direction) => origin == null
+            ? new Ray(position, direction) : new Ray(origin.TransformPoint(position), origin.TransformDirection(direction));
+
+        private bool TrySampleBareHand(XRNode node, Transform origin, ref HandState state, out Ray ray, out bool pinch)
+        {
+            bool left = node == XRNode.LeftHand;
+            bool held = state.Bare && state.Trigger;
+            var aim = left ? MetaAimHand.left : MetaAimHand.right;
+            const MetaAimFlags required = MetaAimFlags.Computed | MetaAimFlags.Valid;
+            if (aim != null && aim.added && aim.isTracked.isPressed && ((MetaAimFlags)aim.aimFlags.ReadValue() & required) == required)
+            {
+                ray = WorldRay(origin, aim.devicePosition.ReadValue(), aim.deviceRotation.ReadValue() * Vector3.forward);
+                pinch = aim.pinchStrengthIndex.ReadValue() >= (held ? .45f : .72f);
+                state.FilteredRay = default;
+                return true;
             }
 
-            prevTrig = trig;
-            prevGrip = grip;
-            return sample;
+            ray = default;
+            pinch = false;
+            if (mainCamera == null) return false;
+            if (_hands == null || !_hands.running)
+            {
+                if (Time.unscaledTime < _nextHandProbe) return false;
+                _nextHandProbe = Time.unscaledTime + .5f;
+                SubsystemManager.GetSubsystems(_handSubsystems);
+                _hands = _handSubsystems.Find(s => s.running);
+                if (_hands == null) return false;
+            }
+            XRHand hand = left ? _hands.leftHand : _hands.rightHand;
+            if (!hand.isTracked || !hand.GetJoint(XRHandJointID.Wrist).TryGetPose(out Pose wrist) ||
+                !hand.GetJoint(XRHandJointID.IndexProximal).TryGetPose(out Pose index) ||
+                !hand.GetJoint(XRHandJointID.IndexTip).TryGetPose(out Pose tip) ||
+                !hand.GetJoint(XRHandJointID.ThumbTip).TryGetPose(out Pose thumb)) return false;
+
+            Vector3 palm = hand.GetJoint(XRHandJointID.Palm).TryGetPose(out Pose center)
+                ? center.position : (wrist.position + index.position) * .5f;
+            Vector3 anchor = Vector3.Lerp(palm, index.position, .65f);
+            Transform head = mainCamera.transform;
+            Vector3 shoulder = head.position + head.right * (left ? -.16f : .16f) - Vector3.up * .18f;
+            Vector3 start = origin != null ? origin.TransformPoint(anchor) : anchor;
+            Vector3 direction = (start - shoulder).normalized;
+            if (direction.sqrMagnitude < .5f) return false;
+            float blend = state.FilteredRay.direction == Vector3.zero ? 1f : 1f - Mathf.Exp(-22f * Time.unscaledDeltaTime);
+            ray = state.FilteredRay = new Ray(Vector3.Lerp(state.FilteredRay.origin, start, blend),
+                Vector3.Lerp(state.FilteredRay.direction, direction, blend));
+            float gap = Vector3.Distance(tip.position, thumb.position);
+            pinch = held ? gap <= .040f : gap < .026f;
+            return true;
         }
 
         private void UpdateReticle(Vector3 hitPoint, Ray ray, bool interactive)
         {
             if (_reticleDot == null) return;
-            _reticleDot.SetActive(true);
             _reticleDot.transform.position = hitPoint - ray.direction * 0.008f;
             float dist = mainCamera != null ? Vector3.Distance(mainCamera.transform.position, hitPoint) : 2.0f;
             float angularFactor = interactive ? 0.0105f : 0.0075f;
             float size = Mathf.Clamp(dist * angularFactor, 0.008f, 0.024f);
             _reticleDot.transform.localScale = Vector3.one * size;
+            _reticleDot.SetActive(true);
         }
 
         private bool TryRaycastModalOnly(Ray ray, Transform modalRoot, out RaycastHit bestHit)
@@ -1260,7 +1437,11 @@ namespace PhotonVR.UI
             {
                 Collider col = hits[i].collider;
                 if (col == null || !col.transform.IsChildOf(modalRoot)) continue;
-                float bias = col.GetComponentInParent<SpatialGlassButton>() != null ? -0.02f : 0f;
+                bool body = _comments != null && _comments.IsViewportCollider(col);
+                if (body && !_comments.Viewport.rect.Contains(_comments.Viewport.InverseTransformPoint(hits[i].point))) continue;
+                // The card's thick backdrop extends in front of the text canvas.
+                bool button = col.GetComponentInParent<SpatialGlassButton>() != null;
+                float bias = button ? (body ? -.04f : -.02f) : body ? -.02f : 0f;
                 float score = hits[i].distance + bias;
                 if (score < bestDist)
                 {
@@ -1272,16 +1453,31 @@ namespace PhotonVR.UI
             return found;
         }
 
-        private static bool TryGetHandDevice(XRNode node, List<InputDevice> buf, out InputDevice dev)
+        internal static bool IsTrackedController(InputDevice device) =>
+            device.isValid && (device.characteristics & InputDeviceCharacteristics.Controller) != 0 &&
+            (device.characteristics & InputDeviceCharacteristics.HandTracking) == 0 &&
+            (!device.TryGetFeatureValue(CommonUsages.isTracked, out bool tracked) || tracked);
+
+        internal static bool TryGetHandDevice(XRNode node, List<InputDevice> buf, out InputDevice dev, out Pose pose)
         {
             buf.Clear();
             InputDevices.GetDevicesAtXRNode(node, buf);
-            if (buf.Count > 0 && buf[0].isValid)
+            foreach (var candidate in buf)
             {
-                dev = buf[0];
+                if (!IsTrackedController(candidate)) continue;
+                if (!candidate.TryGetFeatureValue(UsagePointerPosition, out Vector3 pos) ||
+                    !candidate.TryGetFeatureValue(UsagePointerRotation, out Quaternion rot) || pos.sqrMagnitude < .0001f)
+                {
+                    if (!candidate.TryGetFeatureValue(CommonUsages.devicePosition, out pos) ||
+                        !candidate.TryGetFeatureValue(CommonUsages.deviceRotation, out rot) || pos.sqrMagnitude < .0001f) continue;
+                    rot *= Quaternion.Euler(32f, 0f, 0f);
+                }
+                dev = candidate;
+                pose = new Pose(pos, rot);
                 return true;
             }
-            dev = default(InputDevice);
+            dev = default;
+            pose = default;
             return false;
         }
 

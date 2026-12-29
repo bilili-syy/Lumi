@@ -52,6 +52,7 @@ namespace PhotonVR.Tests
         public void StopAudioImmediately() { StopAudioCalls++; }
         public void Seek(double seconds) { CurrentTimeSeconds = seconds; }
         public void SetMuted(bool muted) { }
+        public void SetPlaybackSpeed(float speed) { }
         public void Release() { }
 
         public void Complete(long request) { PlaybackCompleted(request); }

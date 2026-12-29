@@ -39,14 +39,19 @@ namespace PhotonVR.Playback
         private const int MaxPooledRenderTextures = 4;
 
         private VideoPlayer _videoPlayer;
+        private float _preferredSpeed = 1f;
+        internal float PlaybackSpeed => _activeItem?.IsLive == true ? 1f : _preferredSpeed;
         private AudioSource _audioSource;
         private VideoPlayer _standby;
         private AudioSource _standbyAudio;
         private MediaItem _standbyItem;
         private float _standbyDeadline;
-        private bool _standbyFailed;
+        private bool _standbyPreparing;
+        private string _standbyFailedItemId;
+        private static string PreloadKey(MediaItem item) => string.IsNullOrEmpty(item.Id) ? item.Uri : item.Id;
+        private bool StandbyFailed => _standbyItem != null && _standbyFailedItemId == PreloadKey(_standbyItem);
         public int PreloadHits { get; private set; }
-        public bool NextPrepared => _standbyItem != null && !_standbyFailed && _standby != null && _standby.isPrepared;
+        public bool NextPrepared => _standbyItem != null && !StandbyFailed && _standby != null && _standby.isPrepared;
         private RenderTexture _renderTexture;
         private bool _underlaySampling;
         private bool _videoMipsDirty;
@@ -201,6 +206,8 @@ namespace PhotonVR.Playback
         private double _pendingSeekTargetSec;
         private float _pendingSeekElapsed;
         private const float MaxPendingSeekHoldSeconds = 2.2f;
+
+        public bool IsSeeking => _isSeeking;
 
         public double CurrentTimeSeconds
         {
@@ -400,9 +407,9 @@ namespace PhotonVR.Playback
         // the foreground Range stream. Prepare without Play, a target texture or audible audio.
         public void PreloadLocal(MediaItem next)
         {
-            if (!_firstFrameReported || !IsPlaying || _standbyFailed || _standbyItem != null || next == null ||
+            if (!_firstFrameReported || !IsPlaying || _standbyItem != null || next == null ||
                 next.IsLive || (_activeItem != null && _activeItem.IsLive) ||
-                string.IsNullOrEmpty(next.Uri)) return;
+                string.IsNullOrEmpty(next.Uri) || _standbyFailedItemId == PreloadKey(next)) return;
             string localPath = next.Uri.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
                 ? next.Uri.Substring("file://".Length)
                 : next.Uri;
@@ -421,19 +428,23 @@ namespace PhotonVR.Playback
             _standbyItem = next;
             _standbyDeadline = Time.unscaledTime + 4f;
             _standby.url = FormatUrl(localPath);
+            _standbyFailedItemId = null;
+            _standbyPreparing = true;
             _standby.Prepare();
         }
 
         private void OnStandbyError(VideoPlayer player, string message)
         {
-            if (player == _standby && _standbyItem != null) _standbyFailed = true;
+            if (player == _standby && _standbyItem != null) _standbyFailedItemId = PreloadKey(_standbyItem);
         }
 
         public void CancelLocalPreload()
         {
-            if (_standbyItem == null) return;
+            if (_standbyItem == null && !_standbyPreparing) return;
+            bool preparing = _standbyPreparing;
+            _standbyPreparing = false;
             _standbyItem = null;
-            if (_standby != null && (_standby.isPlaying || _standby.isPrepared)) _standby.Stop();
+            if (_standby != null && (preparing || _standby.isPlaying || _standby.isPrepared)) _standby.Stop();
         }
 
         private bool PromoteStandby(string formatted)
@@ -451,6 +462,7 @@ namespace PhotonVR.Playback
             if (previousForegroundActive || _standby.isPlaying) _standby.Stop();
             _standby.errorReceived += OnStandbyError;
             _standbyItem = null;
+            _standbyPreparing = false;
             _videoPlayerActive = true;
             BindForeground();
             PreloadHits++;
@@ -460,8 +472,11 @@ namespace PhotonVR.Playback
 
         private void Update()
         {
-            if (_standbyItem != null && (_standbyFailed || (!NextPrepared && Time.unscaledTime >= _standbyDeadline)))
-                CancelLocalPreload();
+            if (_standbyItem != null)
+            {
+                if (NextPrepared) _standbyPreparing = false;
+                else if (StandbyFailed || Time.unscaledTime >= _standbyDeadline) CancelLocalPreload();
+            }
             // Let the input frame present first. All VideoPlayer calls stay on Unity's main thread.
             if (_stopRequestedFrame >= 0 && Time.frameCount != _stopRequestedFrame)
             {
@@ -595,6 +610,7 @@ namespace PhotonVR.Playback
             _boundTargetUrl = "";
             _resolvedPlayUri = "";
             _activeItem = item;
+            if (item.IsLive) ApplyPlaybackSpeed();
             _preparing = true;
             _awaitingFirstFrame = false;
             _isSeeking = false;
@@ -675,7 +691,7 @@ namespace PhotonVR.Playback
 
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
             // Fast Live -> Live switch (room swipe or quality switch): skip redundant stop() and 1-frame delay.
-            // AndroidLivePlayer.prepare(url) supersedes generation and asynchronously tears down the prior MediaPlayer.
+            // AndroidLivePlayer.prepare supersedes generation and asynchronously tears down the prior MediaPlayer.
             if (_usingNativeLivePlayer && ShouldUseNativeLivePlayer(_activeItem, formatted))
             {
                 _stopRequestedFrame = -1;
@@ -1086,13 +1102,13 @@ namespace PhotonVR.Playback
                 Destroy(_nativeLiveTexture);
                 _nativeLiveTexture = null;
             }
-            for (int i = 0; i < _liveTexturePool.Count; i++)
-            {
-                if (_liveTexturePool[i] != null)
-                {
-                    Destroy(_liveTexturePool[i]);
-                }
-            }
+            TrimIdleLiveTextures();
+        }
+
+        private void TrimIdleLiveTextures()
+        {
+            foreach (Texture2D texture in _liveTexturePool)
+                if (texture != null && texture != _nativeLiveTexture) Destroy(texture);
             _liveTexturePool.Clear();
         }
 
@@ -1123,8 +1139,8 @@ namespace PhotonVR.Playback
                 _nativeLiveIsPlaying = false;
                 _nativeLiveFrameSeq = 0;
                 _expectedLiveGeneration = 0;
-                ApplyNativeLiveVolume();
-                _androidLivePlayer.Call("prepare", url);
+                // Only PlaybackSession may start audio, after Prepared and the focus/intent checks.
+                _androidLivePlayer.Call("prepare", url, false);
                 Thread.MemoryBarrier();
                 _expectedLiveGeneration = _stateInts[LiveStateGenerationIdx];
                 EnsureLiveDirectCoordinator();
@@ -1752,6 +1768,19 @@ namespace PhotonVR.Playback
             _isSeeking = false;
         }
 
+        public void SetPlaybackSpeed(float speed)
+        {
+            if (_activeItem?.IsLive == true) return;
+            _preferredSpeed = float.IsNaN(speed) ? 1f : Mathf.Clamp(speed, .75f, 2f);
+            ApplyPlaybackSpeed();
+        }
+
+        private void ApplyPlaybackSpeed()
+        {
+            if (_videoPlayer != null && _videoPlayer.canSetPlaybackSpeed)
+                _videoPlayer.playbackSpeed = PlaybackSpeed;
+        }
+
         public void SetMuted(bool muted)
         {
             _muted = muted;
@@ -1807,15 +1836,22 @@ namespace PhotonVR.Playback
                 Destroy(_renderTexture);
                 _renderTexture = null;
             }
-            for (int i = 0; i < _rtPool.Count; i++)
+            TrimIdleVideoTexturePools();
+        }
+
+        public void TrimIdleVideoTexturePools()
+        {
+            foreach (RenderTexture rt in _rtPool)
             {
-                if (_rtPool[i] != null)
-                {
-                    _rtPool[i].Release();
-                    Destroy(_rtPool[i]);
-                }
+                if (rt == null || rt == _renderTexture || (_videoPlayer != null && rt == _videoPlayer.targetTexture) ||
+                    (_standby != null && rt == _standby.targetTexture)) continue;
+                rt.Release();
+                Destroy(rt);
             }
             _rtPool.Clear();
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+            TrimIdleLiveTextures();
+#endif
         }
 
         private void UnbindForeground()
@@ -1859,6 +1895,7 @@ namespace PhotonVR.Playback
             _boundPreparedRequestId = req;
             _awaitingFirstFrame = true;
             _firstFrameElapsed = 0f;
+            ApplyPlaybackSpeed(); // Also runs after promoting the preloaded player.
 
             if (Telemetry != null)
             {

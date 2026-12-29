@@ -216,6 +216,16 @@ namespace PhotonVR.Sources
         private bool _hasCachedLoginState;
         private bool _cachedLoggedIn;
         private string _cachedIdentityKey = "";
+        internal string LegacyIdentityKey { get; private set; } = "";
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+        [Serializable]
+        private sealed class IdentitySummary
+        {
+            public bool loggedIn;
+            public string identityHash;
+            public string secUid;
+        }
+#endif
 #if UNITY_EDITOR
         public string PreviewIdentityKey;
 #endif
@@ -231,13 +241,20 @@ namespace PhotonVR.Sources
                 if (!string.IsNullOrEmpty(PreviewIdentityKey)) return "u_" + SanitizeIdentityToken(PreviewIdentityKey);
 #endif
                 if (!string.IsNullOrEmpty(_cachedIdentityKey)) return _cachedIdentityKey;
-                DouyinAccountSummary summary = GetAccountSummary();
-                if (summary != null && summary.loggedIn && !string.IsNullOrEmpty(summary.identityHash))
+#if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
+                try
                 {
+                    if (!EnsureInitialized()) return "";
+                    var summary = JsonUtility.FromJson<IdentitySummary>(_bridge.Call<string>("getAccountSummaryJson", true));
+                    if (summary == null || !summary.loggedIn || string.IsNullOrEmpty(summary.identityHash)) return "";
                     _cachedIdentityKey = "u_" + SanitizeIdentityToken(summary.identityHash);
-                    return _cachedIdentityKey;
+                    // Never persist the raw secUid or associate a legacy key with a nickname-derived partition.
+                    LegacyIdentityKey = ComputeLocalIdentityKey(summary.secUid) == _cachedIdentityKey
+                        ? ComputeLegacyHash128IdentityKey(summary.secUid) : "";
                 }
-                return "";
+                catch (Exception ex) { Debug.LogWarning("[Douyin] Identity lookup failed: " + ex.GetType().Name); }
+#endif
+                return _cachedIdentityKey;
             }
         }
 
@@ -256,6 +273,18 @@ namespace PhotonVR.Sources
         internal static string ComputeLocalIdentityKey(string secUid)
         {
             if (string.IsNullOrEmpty(secUid)) return "";
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes("photonvr.id:sec:" + secUid));
+                var key = new System.Text.StringBuilder("u_", 18);
+                for (int i = 0; i < 8; i++) key.Append(hash[i].ToString("x2", System.Globalization.CultureInfo.InvariantCulture));
+                return key.ToString();
+            }
+        }
+
+        internal static string ComputeLegacyHash128IdentityKey(string secUid)
+        {
+            if (string.IsNullOrEmpty(secUid)) return "";
             Hash128 h = Hash128.Compute("photonvr.id:" + secUid);
             string hex = h.ToString();
             return "u_" + (hex.Length > 16 ? hex.Substring(0, 16) : hex);
@@ -265,7 +294,7 @@ namespace PhotonVR.Sources
         {
             _hasCachedLoginState = true;
             _cachedLoggedIn = false;
-            _cachedIdentityKey = "";
+            _cachedIdentityKey = LegacyIdentityKey = "";
             AuthSessionExpired?.Invoke();
         }
 
@@ -273,9 +302,10 @@ namespace PhotonVR.Sources
         {
             if (selfProfile == null || !selfProfile.self || string.IsNullOrEmpty(selfProfile.secUid)) return;
             string key = ComputeLocalIdentityKey(selfProfile.secUid);
-            if (!string.IsNullOrEmpty(key) && _cachedIdentityKey != key)
+            if (_cachedIdentityKey != key || string.IsNullOrEmpty(LegacyIdentityKey))
             {
                 _cachedIdentityKey = key;
+                LegacyIdentityKey = ComputeLegacyHash128IdentityKey(selfProfile.secUid);
                 IdentityResolved?.Invoke(key);
             }
         }
@@ -369,7 +399,7 @@ namespace PhotonVR.Sources
         public void InvalidateLoginCache()
         {
             _hasCachedLoginState = false;
-            _cachedIdentityKey = "";
+            _cachedIdentityKey = LegacyIdentityKey = "";
         }
 
         public bool GetCachedLoggedIn(bool forceRefresh = false)

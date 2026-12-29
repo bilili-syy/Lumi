@@ -68,7 +68,13 @@ public final class LocalStreamProxy {
                     return size() > MAX_REGISTERED_ITEMS;
                 }
             });
-    private final Map<String, ResolvedEntry> resolvedUrlCache = new ConcurrentHashMap<String, ResolvedEntry>();
+    private final Map<String, ResolvedEntry> resolvedUrlCache = Collections.synchronizedMap(
+            new LinkedHashMap<String, ResolvedEntry>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, ResolvedEntry> eldest) {
+                    return size() > 256;
+                }
+            });
     private final Map<String, Set<HttpURLConnection>> activeUpstreams = new ConcurrentHashMap<String, Set<HttpURLConnection>>();
     private volatile StreamPrefix prefix;
     private volatile WarmRequest warming;
@@ -130,7 +136,9 @@ public final class LocalStreamProxy {
             t.setDaemon(true);
             return t;
         });
-        workerPool.execute(this::acceptLoop);
+        ServerSocket listener = serverSocket;
+        ExecutorService pool = workerPool;
+        pool.execute(() -> acceptLoop(listener, pool));
         Diag.i("proxy", "LocalStreamProxy started on 127.0.0.1:" + localPort);
     }
 
@@ -200,7 +208,14 @@ public final class LocalStreamProxy {
         warming = null;
         if (prefix != null && (keepId == null || !prefix.matches(candidateMap.get(keepId)))) prefix = null;
         HttpURLConnection connection = old == null ? null : old.connection;
-        if (connection != null && workerPool != null) workerPool.execute(connection::disconnect);
+        if (connection == null) return;
+        if (running && workerPool != null) {
+            try {
+                workerPool.execute(connection::disconnect);
+                return;
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {}
+        }
+        connection.disconnect();
     }
 
     public synchronized void warmUpEdgeUrlAsync(final String itemId) {
@@ -212,7 +227,7 @@ public final class LocalStreamProxy {
         cancelWarmUp(null);
         WarmRequest job = new WarmRequest(registration);
         warming = job;
-        warmUpPool.execute(() -> {
+        Runnable warmUp = () -> {
             HttpURLConnection conn = null;
             try {
                 if (warming != job) return;
@@ -262,7 +277,12 @@ public final class LocalStreamProxy {
                 if (conn != null) conn.disconnect();
                 synchronized (this) { if (warming == job) warming = null; }
             }
-        });
+        };
+        try {
+            warmUpPool.execute(warmUp);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            warming = null;
+        }
     }
 
     private void trackUpstream(String itemId, HttpURLConnection conn) {
@@ -300,17 +320,18 @@ public final class LocalStreamProxy {
         return "http://127.0.0.1:" + localPort + "/video/" + itemId;
     }
 
-    private void acceptLoop() {
-        while (running) {
+    private void acceptLoop(ServerSocket listener, ExecutorService pool) {
+        while (!listener.isClosed()) {
             try {
-                Socket client = serverSocket.accept();
-                if (!running) {
+                Socket client = listener.accept();
+                try {
+                    pool.execute(() -> handleClient(client));
+                } catch (java.util.concurrent.RejectedExecutionException shuttingDown) {
                     client.close();
                     break;
                 }
-                workerPool.execute(() -> handleClient(client));
             } catch (IOException e) {
-                if (!running) break;
+                if (listener.isClosed()) break;
             }
         }
     }
@@ -751,7 +772,7 @@ public final class LocalStreamProxy {
     private HttpURLConnection openFollowingRedirects(String urlStr, String method, String rangeHeader, int depth,
                                                      WarmRequest job, String trackItemId)
             throws IOException {
-        if (depth > 5) return null;
+        if (depth > 5 || !Http.isHttpOrHttps(urlStr)) return null;
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         if (job != null) {
             job.connection = conn;
@@ -770,8 +791,8 @@ public final class LocalStreamProxy {
         if (rangeHeader != null && !rangeHeader.isEmpty()) {
             conn.setRequestProperty("Range", rangeHeader);
         }
-        if (cookies != null && urlStr.contains("douyin.com")) {
-            String ck = cookies.header();
+        if (cookies != null && Http.isDouyinHost(urlStr)) {
+            String ck = cookies.headerFor(conn.getURL().getHost());
             if (ck != null && !ck.isEmpty()) {
                 conn.setRequestProperty("Cookie", ck);
             }

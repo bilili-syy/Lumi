@@ -16,6 +16,8 @@ namespace PhotonVR.Tests
         public bool IsPlaying { get; private set; }
 
         public int StopAudioCount { get; private set; }
+        public int PauseCount { get; private set; }
+        public bool DelayStop { get; set; }
         public int PrepareCount { get; private set; }
         public long LastRequestId { get; private set; }
         public MediaItem LastPreparedItem { get; private set; }
@@ -62,11 +64,15 @@ namespace PhotonVR.Tests
             if (PlaybackCompleted != null) PlaybackCompleted(reqId);
         }
 
+        public void EmitPrepared() { Prepared(LastRequestId); }
+        public void EmitSubmitted() { FirstFrameSubmitted(LastRequestId); }
+        public void EmitDisplayed() { FirstFrameDisplayed(LastRequestId); }
         public void Play() { IsPlaying = true; }
-        public void Pause() { IsPlaying = false; }
-        public void StopAudioImmediately() { IsPlaying = false; StopAudioCount++; }
+        public void Pause() { IsPlaying = false; PauseCount++; }
+        public void StopAudioImmediately() { if (!DelayStop) IsPlaying = false; StopAudioCount++; }
         public void Seek(double seconds) { CurrentTimeSeconds = seconds; }
         public void SetMuted(bool muted) { }
+        public void SetPlaybackSpeed(float speed) { }
         public void Release() { IsPlaying = false; }
     }
 
@@ -150,6 +156,141 @@ namespace PhotonVR.Tests
             Assert.AreEqual(PlaybackState.Playing, session.State);
             Assert.AreEqual("demo_p0_i1", session.CommittedItem.Id);
             session.Dispose();
+        }
+
+        [Test]
+        public void DelayedStop_ReturnToAAlwaysPreparesANewRequest()
+        {
+            var backend = new FakePlaybackBackend { DelayStop = true };
+            using (var session = new PlaybackSession(backend))
+            {
+                session.SetSourceAsync(new DemoFeedMediaSource(CreateSeedItems()) { MaxPages = 1 }).GetAwaiter().GetResult();
+                var first = session.CommittedItem;
+                backend.AutoCompletePrepare = false;
+                session.SelectIndex(1);
+                long stale = backend.LastRequestId;
+                int stops = backend.StopAudioCount;
+                long started = 0;
+                session.SwitchStarted += (item, request) => started = request;
+                Assert.IsTrue(backend.IsPlaying);
+                Assert.IsTrue(session.SelectIndex(0));
+                Assert.AreEqual(stops + 1, backend.StopAudioCount);
+                Assert.AreEqual(3, backend.PrepareCount);
+                Assert.AreEqual(stale + 1, started);
+                Assert.AreEqual(started, backend.LastRequestId);
+                Assert.AreEqual(first, backend.LastPreparedItem);
+                backend.EmitFullReady(stale);
+                Assert.AreEqual(PlaybackState.Preparing, session.State);
+                backend.EmitFullReady(started);
+                Assert.AreEqual(first, session.CommittedItem);
+                Assert.AreEqual(PlaybackState.Playing, session.State);
+            }
+        }
+
+        [Test]
+        public void FocusLostDuringPreparedOrSubmitted_PausesAndResumesAfterAllFocusReturns()
+        {
+            foreach (bool submitted in new[] { false, true })
+            {
+                var backend = new FakePlaybackBackend { AutoCompletePrepare = false };
+                using (var session = new PlaybackSession(backend))
+                {
+                    session.SetSourceAsync(new DemoFeedMediaSource(CreateSeedItems())).GetAwaiter().GetResult();
+                    backend.EmitPrepared();
+                    if (submitted) backend.EmitSubmitted();
+                    Assert.IsTrue(backend.IsPlaying);
+                    session.SetAppFocus(false);
+                    Assert.AreEqual(1, backend.PauseCount);
+                    Assert.IsTrue(session.WasPlayingBeforeInterruption);
+                    Assert.AreEqual(PlaybackState.Paused, session.State);
+                    session.SetAudioFocus(false);
+                    backend.EmitDisplayed();
+                    Assert.AreEqual(2, backend.PauseCount);
+                    session.SetAppFocus(true);
+                    Assert.IsFalse(backend.IsPlaying);
+                    session.SetAudioFocus(true);
+                    Assert.AreEqual(PlaybackState.Playing, session.State);
+                    Assert.IsTrue(backend.IsPlaying);
+                }
+            }
+        }
+
+        [Test]
+        public void StartPaused_PreparedAndLateFirstFrameBothEnforcePause()
+        {
+            var backend = new FakePlaybackBackend { AutoCompletePrepare = false };
+            using (var session = new PlaybackSession(backend))
+            {
+                session.SetSourceWithInitialSelectionAsync(new DemoFeedMediaSource(CreateSeedItems()), 3, null, 0, true)
+                    .GetAwaiter().GetResult();
+                backend.Play();
+                backend.EmitPrepared();
+                Assert.AreEqual(1, backend.PauseCount);
+                Assert.IsFalse(backend.IsPlaying);
+                Assert.AreEqual(PlaybackState.Paused, session.State);
+                backend.Play();
+                backend.EmitDisplayed();
+                Assert.AreEqual(2, backend.PauseCount);
+                session.SetAppFocus(false);
+                session.SetAppFocus(true);
+                Assert.IsFalse(backend.IsPlaying);
+                Assert.IsFalse(session.WasPlayingBeforeInterruption);
+            }
+        }
+
+        private static ControlledAsyncSource OnlinePages(params string[] itemIds)
+        {
+            var source = new ControlledAsyncSource("online");
+            source.OnLoadPage = (cursor, count, token) =>
+            {
+                int index = cursor == "" ? 0 : int.Parse(cursor);
+                var page = new MediaPageResult { HasMore = true, NextCursor = (index + 1).ToString() };
+                if (itemIds[index] != null) page.Items.Add(new MediaItem { Id = itemIds[index] });
+                return System.Threading.Tasks.Task.FromResult(page);
+            };
+            return source;
+        }
+
+        [Test]
+        public void AdvancingEmptyPages_KeepFeedOpenAndResetOnValidItem()
+        {
+            var source = OnlinePages("A", "A", null, "B", "B", null, "C");
+            using (var session = new PlaybackSession(new FakePlaybackBackend()))
+            {
+                Assert.IsTrue(session.SetSourceAsync(source).GetAwaiter().GetResult());
+                Assert.IsFalse(session.LoadNextPageAsync().GetAwaiter().GetResult());
+                Assert.IsTrue(session.HasMorePages);
+                Assert.AreEqual("2", session.NextCursor);
+                session.Next();
+                Assert.AreEqual("B", session.CommittedItem.Id);
+                session.Next();
+                Assert.AreEqual("C", session.CommittedItem.Id);
+                Assert.AreEqual(3, session.QueueCount);
+                Assert.AreEqual(7, source.LoadPageCalls);
+            }
+        }
+
+        [Test]
+        public void EmptyTail_StopsAtThreeOrImmediatelyOnRepeatedCursor()
+        {
+            using (var session = new PlaybackSession(new FakePlaybackBackend()))
+            {
+                var source = OnlinePages("A", "A", null, "A", "B");
+                session.SetSourceAsync(source).GetAwaiter().GetResult();
+                session.Next();
+                Assert.AreEqual(4, source.LoadPageCalls);
+                Assert.IsFalse(session.HasMorePages);
+                Assert.IsFalse(session.IsWaitingForNextPage);
+                Assert.AreEqual("A", session.CommittedItem.Id);
+                session.Next();
+                Assert.AreEqual(4, source.LoadPageCalls);
+
+                var repeated = new ControlledAsyncSource("online");
+                session.SetSourceAsync(repeated).GetAwaiter().GetResult();
+                Assert.IsFalse(session.LoadNextPageAsync().GetAwaiter().GetResult());
+                Assert.IsFalse(session.HasMorePages);
+                Assert.AreEqual(2, repeated.LoadPageCalls);
+            }
         }
 
         [Test]

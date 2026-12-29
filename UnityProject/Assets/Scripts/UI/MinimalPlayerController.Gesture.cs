@@ -13,6 +13,7 @@ namespace PhotonVR.UI
         private HandGestureSettingsStore _gestureSettingsStore;
         private bool _handGestureEnabled = HandGestureSettingsStore.DefaultEnabled;
         private bool _handGestureBound;
+        private bool _keepHudHiddenForGesture;
 
         public XRHandGestureInputSource HandGestureInput => handGestureInput;
         public bool IsHandGestureEnabled => _handGestureEnabled;
@@ -85,7 +86,7 @@ namespace PhotonVR.UI
             RefreshHandGestureButton();
             if (showToast)
             {
-                ShowToast(enabled ? "已开启手势控制" : "已关闭手势控制");
+                ShowToast(enabled ? "已开启手势：上/下挥手切播 · 亮掌悬停暂停 · 捏合点击" : "已关闭手势控制");
             }
         }
 
@@ -107,17 +108,18 @@ namespace PhotonVR.UI
             if (!_handGestureEnabled || ShouldSuppressHandGestures()) return;
             if (_inputResolver != null && _inputResolver.IsHandGestureBlocked) return;
 
+            _keepHudHiddenForGesture = hudVisibility != null && hudVisibility.IsHiddenOrFadingOut;
             switch (command)
             {
                 case HandGestureCommand.NextVideo:
-                    if (TriggerNextVideo())
+                    if (TriggerNextVideo() && !_keepHudHiddenForGesture)
                     {
                         ShowToast("手势：下一条", FeedbackPriority.Info, 1.4f);
                     }
                     break;
 
                 case HandGestureCommand.PreviousVideo:
-                    if (TriggerPreviousVideo())
+                    if (TriggerPreviousVideo() && !_keepHudHiddenForGesture)
                     {
                         ShowToast("手势：上一条", FeedbackPriority.Info, 1.4f);
                     }
@@ -145,8 +147,7 @@ namespace PhotonVR.UI
                 return;
             }
 
-            // Wake HUD even if currently hidden so the user immediately sees playback state without an extra tap.
-            WakeHud(pausing ? "gesture_pause" : "gesture_play");
+            if (!_keepHudHiddenForGesture) WakeHud(pausing ? "gesture_pause" : "gesture_play");
             if (playbackToast != null && screenController != null)
             {
                 screenController.GetCurrentSizeMeters(out _, out float height);

@@ -10,5 +10,8 @@
 | Unity OpenXR Meta (`com.unity.xr.meta-openxr`) | 通过 Package Manager 获取 | Unity Companion License / Meta 条款 |
 | 测试样片 `StreamingAssets/Samples/*.mp4` | 由 `tools/generate_samples.py` 用 FFmpeg 程序化生成 | 本项目，GPL-3.0 |
 | 应用图标 `Assets/Branding/LumiIcon.png` 与播放器底板 `Top/Rail/Creator/Corner/Grab.png` | 本项目原创 | 本项目，GPL-3.0 |
+| [Alibaba MNN](https://github.com/alibaba/MNN) 3.6.2 推理运行时 (`libMNN.so` / `libMNN_CL.so`) | `UnityProject/Assets/Plugins/Android/libs/arm64-v8a/` | Apache-2.0 |
+| [ZipDepth](https://github.com/facebookresearch/ZipDepth) 实时单目深度模型 (`zipdepth_320x192.mnn`) | `UnityProject/Assets/StreamingAssets/Depth3D/` | MIT |
+| Unity XR Hands 官方示例手部骨骼模型 (`LeftHand.fbx` / `RightHand.fbx`) | `UnityProject/Assets/Models/XR/Hands/` | Unity Package Distribution License v2.1，原文见同目录 `LICENSE.md` |
 
 关于 GPL-3.0 与 Unity 运行时：源码以 GPL-3.0 发布。若你对外分发包含 `source-bridge` 的 APK，请自行评估 GPL-3.0 与 Unity / Meta 闭源运行时组合分发的兼容性。执行 `python tools/sync_personal_douyin_plugin.py disable` 可构建不含 GPL 代码的纯本地播放器。

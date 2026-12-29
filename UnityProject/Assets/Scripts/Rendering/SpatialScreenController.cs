@@ -23,6 +23,18 @@ namespace PhotonVR.Rendering
         private static readonly int PropEdgeSoftness = Shader.PropertyToID("_EdgeSoftness");
         private static readonly int PropTintColor = Shader.PropertyToID("_TintColor");
         private static readonly int PropSpinnerAlpha = Shader.PropertyToID("_SpinnerAlpha");
+        private static readonly int PropDepthTex = Shader.PropertyToID("_DepthTex");
+        private static readonly int PropMatteTex = Shader.PropertyToID("_MatteTex");
+        private static readonly int PropReliefTex = Shader.PropertyToID("_PortraitReliefTex");
+        private static readonly int PropReliefDiopter = Shader.PropertyToID("_PortraitReliefDiopter");
+        private static readonly int PropReliefMeters = Shader.PropertyToID("_PortraitReliefMeters");
+        private static readonly int PropMaxRecess = Shader.PropertyToID("_DepthMaxRecessMeters");
+        private static readonly int PropEyeLocal = Shader.PropertyToID("_DepthEyeLocalPos");
+        private static readonly int PropMatteStrength = Shader.PropertyToID("_MatteStrength");
+        private static readonly int PropDepth2D3DStrength = Shader.PropertyToID("_Depth2D3DStrength");
+        private static readonly int PropDepthConvergence = Shader.PropertyToID("_DepthConvergence");
+        private static readonly int PropDepthRotated = Shader.PropertyToID("_DepthRotated");
+        private static readonly int PropDepthDebugView = Shader.PropertyToID("_DepthDebugView");
 
         [Header("Scene References")]
         [SerializeField] private Transform screenQuadTransform;
@@ -405,6 +417,54 @@ namespace PhotonVR.Rendering
             }
         }
 
+        private bool _portraitMatteVisible;
+
+        private bool _depthVisible, _debugPreview, _denseActive;
+        public bool Is3DDisplacementActive => !PanoramaActive && _layout < VideoStereoLayout.SideBySide &&
+            !_debugPreview && (_portraitMatteVisible || _depthVisible);
+
+        public void SetPortraitMattingVisuals(Texture matteTex, float strength, Texture reliefTex = null, float reliefMeters = 0f)
+        {
+            if (videoScreenMaterial == null || !videoScreenMaterial.HasProperty(PropMatteStrength)) return;
+            videoScreenMaterial.SetTexture(PropMatteTex, matteTex != null ? matteTex : Texture2D.whiteTexture);
+            videoScreenMaterial.SetFloat(PropMatteStrength, matteTex != null ? Mathf.Clamp01(strength) : 0f);
+            // The hollow ambilight ring would otherwise outline the discarded video rectangle.
+            _portraitMatteVisible = matteTex != null && strength > 0.001f;
+            bool hasRelief = _portraitMatteVisible && reliefTex != null;
+            videoScreenMaterial.SetTexture(PropReliefTex, hasRelief ? reliefTex : Texture2D.blackTexture);
+            // At 2.26 m the full-height dome projects 48 cm forward, independent of ZipDepth.
+            videoScreenMaterial.SetFloat(PropReliefDiopter, hasRelief ? 0.12f * Mathf.Clamp01(strength) : 0f);
+            videoScreenMaterial.SetFloat(PropReliefMeters, hasRelief ? Mathf.Clamp(reliefMeters, 0f, 0.52f) : 0f);
+            if (glowQuadTransform != null) glowQuadTransform.gameObject.SetActive(!PanoramaActive && !_portraitMatteVisible);
+        }
+
+        public void SetDepth3DVisuals(Texture depthTex, float strength, float convergence, bool rotated, int debugView)
+        {
+            if (videoScreenMaterial == null) return;
+            _depthVisible = depthTex != null && strength > 0.0005f;
+            _debugPreview = debugView > 0;
+            if (videoScreenMaterial.HasProperty(PropDepthTex))
+            {
+                videoScreenMaterial.SetTexture(PropDepthTex, depthTex != null ? depthTex : Texture2D.grayTexture);
+            }
+            if (videoScreenMaterial.HasProperty(PropDepth2D3DStrength))
+            {
+                videoScreenMaterial.SetFloat(PropDepth2D3DStrength, Mathf.Clamp(strength, 0f, 1.5f));
+            }
+            if (videoScreenMaterial.HasProperty(PropDepthConvergence))
+            {
+                videoScreenMaterial.SetFloat(PropDepthConvergence, Mathf.Clamp01(convergence));
+            }
+            if (videoScreenMaterial.HasProperty(PropDepthRotated))
+            {
+                videoScreenMaterial.SetFloat(PropDepthRotated, rotated ? 1f : 0f);
+            }
+            if (videoScreenMaterial.HasProperty(PropDepthDebugView))
+            {
+                videoScreenMaterial.SetFloat(PropDepthDebugView, Mathf.Clamp(debugView, 0, 2));
+            }
+        }
+
         public void ConfigureTransitionLayer(
             Transform snapshotQuad,
             Material snapshotMat,
@@ -765,7 +825,7 @@ namespace PhotonVR.Rendering
             PanoramaActive = panorama;
             _layout = layout;
             if (screenQuadTransform != null) screenQuadTransform.gameObject.SetActive(!panorama);
-            if (glowQuadTransform != null) glowQuadTransform.gameObject.SetActive(!panorama);
+            if (glowQuadTransform != null) glowQuadTransform.gameObject.SetActive(!panorama && !_portraitMatteVisible);
             if (panorama)
             {
                 if (snapshotQuadTransform != null) snapshotQuadTransform.gameObject.SetActive(false);
@@ -956,10 +1016,29 @@ namespace PhotonVR.Rendering
             ApplyScaleImmediate(_currentAspect);
         }
 
+        private void UpdateDisplacement()
+        {
+            bool active = Is3DDisplacementActive;
+            if (_denseActive != active)
+            {
+                screenCurveMesh?.SetDenseReliefMode(active);
+                _denseActive = active;
+            }
+            if (!active || videoScreenMaterial == null || screenQuadTransform == null) return;
+            Camera camera = Camera.main;
+            Vector3 eye = camera != null ? screenQuadTransform.InverseTransformPoint(camera.transform.position)
+                : new Vector3(0f, 0f, -2f);
+            eye.z = Mathf.Min(-0.45f, eye.z);
+            videoScreenMaterial.SetVector(PropEyeLocal, eye);
+            // The home-theater display sits just 15 mm in front of the glass.
+            videoScreenMaterial.SetFloat(PropMaxRecess, IsDocked ? 0.008f : SpatialCurvedMeshGenerator.MaxRecessMeters);
+        }
+
         private void LateUpdate()
         {
             PhotonFeatherState.Tick(Time.unscaledDeltaTime);
             if (_dockAnchor != null) MaintainDock();
+            if (_depthVisible || _portraitMatteVisible || _denseActive) UpdateDisplacement();
             // A slow native decode tick should not consume the entire visual transition.
             float motionDt = Mathf.Min(Time.unscaledDeltaTime, 1f / 40f);
             if (!_swipePreview && _directionKickOffset != 0f)
@@ -1123,14 +1202,14 @@ namespace PhotonVR.Rendering
                 float cx = halfW + pad;
                 float cy = halfH + pad;
                 float radTotal = _currentCurvature * Mathf.Deg2Rad;
-                float cornerZ = -0.012f;
+                float cornerZ = -0.002f;
                 float cornerX = cx;
                 if (radTotal >= 0.002f)
                 {
                     float cylR = w / radTotal;
                     float ang = cx / cylR;
                     cornerX = Mathf.Sin(ang) * cylR;
-                    cornerZ = -(cylR - Mathf.Cos(ang) * cylR) - 0.012f;
+                    cornerZ -= cylR - Mathf.Cos(ang) * cylR;
                 }
                 if (cornerHandleTransforms[0] != null) cornerHandleTransforms[0].localPosition = new Vector3(-cornerX, cy, cornerZ);  // TopLeft
                 if (cornerHandleTransforms[1] != null) cornerHandleTransforms[1].localPosition = new Vector3(cornerX, cy, cornerZ);   // TopRight

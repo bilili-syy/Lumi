@@ -8,6 +8,56 @@ namespace PhotonVR.Tests
     public sealed class Round3LayoutTests
     {
         [Test]
+        public void SystemRecenter_Stationary90HzBurstOnlyRepeatsAfterOneSecond()
+        {
+            var gate = new SystemRecenterGate();
+            int applied = 0;
+            for (int frame = 0; frame < 180; ++frame)
+            {
+                gate.Notify(frame, true);
+                gate.Notify(frame, true);
+                if (gate.TryConsume(frame / 90.0, frame, true, 0f, 1.6f, 0f, 0f)) ++applied;
+                if (frame < 91) Assert.AreEqual(frame == 0 ? 0 : 1, applied);
+            }
+            Assert.AreEqual(2, applied);
+        }
+
+        [Test]
+        public void SystemRecenter_ContinuousNoiseDoesNotPostponePositionOrYawJump()
+        {
+            var gate = new SystemRecenterGate();
+            gate.Notify(0, true);
+            Assert.IsTrue(gate.TryConsume(0.0, 1, true, 0f, 0f, 0f, 179f));
+            for (int frame = 2; frame <= 60; ++frame)
+            {
+                gate.Notify(frame, true);
+                float x = frame < 30 ? 0.01f : 0.03f;
+                float yaw = frame < 55 ? -179f : -175f;
+                bool applied = gate.TryConsume(frame / 90.0, frame, true, x, 0f, 0f, yaw);
+                Assert.AreEqual(frame == 30 || frame == 55, applied);
+            }
+        }
+
+        [Test]
+        public void SystemRecenter_PreservesSingleJumpDuringCooldownAndResetsOnFocusLoss()
+        {
+            var gate = new SystemRecenterGate();
+            gate.Notify(0, true);
+            Assert.IsFalse(gate.TryConsume(0.0, 0, true, 0f, 0f, 0f, 0f));
+            Assert.IsTrue(gate.TryConsume(0.01, 1, true, 0f, 0f, 0f, 0f));
+            gate.Notify(2, true);
+            Assert.IsFalse(gate.TryConsume(0.20, 18, true, 0f, 0f, 0f, 3f));
+            Assert.IsTrue(gate.TryConsume(0.26, 24, true, 0f, 0f, 0f, 3f));
+            Assert.IsFalse(gate.TryConsume(0.26, 24, true, 0f, 0f, 0f, 3f));
+            gate.Notify(25, true);
+            Assert.IsFalse(gate.TryConsume(0.30, 27, false, 0f, 0f, 0f, 3f));
+            gate.Notify(28, false);
+            Assert.IsFalse(gate.TryConsume(0.33, 30, true, 0f, 0f, 0f, 3f));
+            gate.Notify(31, true);
+            Assert.IsTrue(gate.TryConsume(0.36, 32, true, 0f, 0f, 0f, 3f));
+        }
+
+        [Test]
         public void PostureAwareRecenter_ClampsPitchAndPreservesDirection()
         {
             float fx, fy, fz, pitch;

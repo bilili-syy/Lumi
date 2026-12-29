@@ -650,7 +650,7 @@ namespace PhotonVR.UI
                     {
                         if (key == "search")
                         {
-                            if (!append) Filter(argument);
+                            ShowSearchCooldown();
                         }
                         else if (!append)
                         {
@@ -1145,12 +1145,13 @@ namespace PhotonVR.UI
             RenderSearchControls();
             RenderFooter();
         }
-        private void EndEdit()
+        internal void EndEdit(bool refresh = false)
         {
             var previous = keyboard;
             keyboard=null; Editing=false;
             if (previous != null) previous.active = false;
             if (feedback == KeyboardUnsupportedNotice) feedback = null;
+            if (refresh) Render();
         }
         private static string ClampSearchTerm(string input)
         {
@@ -1198,6 +1199,13 @@ namespace PhotonVR.UI
             if (Search) CaptureSearchSnapshot();
             Render();
         }
+        private const string SearchCooldownNotice = "搜索过快，请稍后再试";
+        private void ShowSearchCooldown()
+        {
+            feedback = SearchCooldownNotice;
+            Render();
+        }
+
         private void Submit(string query)
         {
             EndEdit();
@@ -1211,7 +1219,7 @@ namespace PhotonVR.UI
             }
             if (IsVideoSearch && !_videoSearch.CanSubmit(Time.unscaledTime))
             {
-                Filter(term);
+                ShowSearchCooldown();
                 return;
             }
             owner.RememberSearch(term);
@@ -1298,6 +1306,7 @@ namespace PhotonVR.UI
             }
             if ((IsVideoSearch || IsFormatChannelSection) && _renderedCooldownSec != _videoSearch.RemainingSeconds(Time.unscaledTime))
             {
+                if (feedback == SearchCooldownNotice && _videoSearch.CanSubmit(Time.unscaledTime)) feedback = null;
                 RenderSearchControls();
                 RenderFooter();
             }

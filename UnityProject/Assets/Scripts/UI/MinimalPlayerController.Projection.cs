@@ -95,7 +95,7 @@ namespace PhotonVR.UI
             bool packed = item.ResolvedStereo == VideoStereoLayout.SideBySide || item.ResolvedStereo == VideoStereoLayout.TopBottom;
             if (spherical && _manualImmersiveActive) ToggleManualImmersiveMode();
             if (InPanorama != spherical) rayInteractor?.ForceCancelActiveInteraction();
-            videoCompositionController?.SetProjectionContext(spherical, packed);
+            videoCompositionController?.SetProjectionContext(spherical, packed || ShouldForceVideoEffectsMesh());
             videoBackend?.SetPackedStereo(packed);
             ambientSampler?.SetPanorama(spherical);
             environmentController?.SetPanorama(mode, _rearMr);

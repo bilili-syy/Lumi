@@ -1104,13 +1104,90 @@ public class PlayerSmokeTests
                 int n = startIdx + i;
                 string body = Mode == "short" ? "好喜欢这个画面" :
                     Mode == "lines" ? "第一行\n第二行\n第三行" :
-                    Mode == "long" ? "这是一条非常长的测试评论，包含表情😀🎉🚀以及多段细节说明，用于验证默认折叠显示并在点击展开全文后动态重新计算高度且不会溢出底部提示栏或卡片边界。" :
+                    Mode == "long" ? "这是一条非常长的测试评论，包含表情😀🎉🚀以及多段细节说明，用于验证默认折叠显示并在点击展开全文后动态重新计算高度且不会溢出底部提示栏或卡片边界。\n第四行以外的内容\n更多详情\n结束段落\n最后一行。" :
                     Mode == "markup" ? "<b>喜欢</b> <color=red>纯文本</color> 😀🎉" :
                     "周末和朋友一起去了这里，沿着小路一直走就能看到湖边的落日。";
                 list.Add(new CommentEntry { CommentId = "c_" + n, Author = "观众" + n, LikeCount = n * 5, Text = body });
             }
             return list;
         }
+    }
+
+    // Inject the post-sampling pinch edges into the same dispatcher as the headset.
+    private static void Pinch(SpatialRayInteractor pointer, Ray ray, bool down, bool held)
+    {
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        var type = typeof(SpatialRayInteractor).GetNestedType("HandSample", flags);
+        object right = System.Activator.CreateInstance(type);
+        type.GetField("Node").SetValue(right, UnityEngine.XR.XRNode.RightHand);
+        type.GetField("Valid").SetValue(right, true);
+        type.GetField("Bare").SetValue(right, true);
+        type.GetField("Ray").SetValue(right, ray);
+        type.GetField("WorldPos").SetValue(right, ray.origin);
+        type.GetField("TrigDown").SetValue(right, down);
+        type.GetField("TrigHeld").SetValue(right, held);
+        type.GetField("TrigUp").SetValue(right, !held);
+        typeof(SpatialRayInteractor).GetMethod("ProcessHands", flags).Invoke(pointer,
+            new[] { System.Activator.CreateInstance(type), right });
+    }
+
+    [UnityTest]
+    public IEnumerator BareHandCommentDragAndKeyboardDismissal()
+    {
+        yield return SceneManager.LoadSceneAsync("MinimalPlayer");
+        var backend = Find<UnityVideoPlayerBackend>();
+        double deadline = Time.realtimeSinceStartupAsDouble + 14;
+        while (!backend.HasRenderedFrameForCurrentVideo || Find<SpatialScreenController>().IsTransitionActive)
+        {
+            Assert.Less(Time.realtimeSinceStartupAsDouble, deadline);
+            yield return null;
+        }
+        var pointer = Find<SpatialRayInteractor>();
+        var panel = Find<PlayerQueuePanel>();
+        var drawer = Find<SpatialCommentDrawer>();
+        Find<SpatialHudVisibilityController>().NotifyExplicitActivity("test");
+        Click("Search");
+        Click("Query");
+        Assert.IsTrue(panel.Editing);
+        Vector3 eye = Camera.main.transform.position;
+        var outside = new Ray(eye, Vector3.up);
+        Pinch(pointer, outside, true, true);
+        Pinch(pointer, outside, false, false);
+        Assert.IsFalse(panel.Editing);
+        Assert.IsTrue(panel.gameObject.activeInHierarchy);
+        Pinch(pointer, outside, true, true);
+        Pinch(pointer, outside, false, false);
+        Assert.IsFalse(panel.gameObject.activeInHierarchy);
+        yield return null;
+        Click("Comments");
+        drawer.LoadForMedia("drag", new R15PagedCommentFixture { Mode = "long" });
+        yield return new WaitForSecondsRealtime(.2f);
+        Canvas.ForceUpdateCanvases();
+        Physics.SyncTransforms();
+        var expand = GameObject.Find("Btn_ExpandRow_0").transform;
+        var view = drawer.DrawerRootTransform.Find("CommentBodyCanvas");
+        Assert.IsTrue(drawer.IsViewportCollider(view.GetComponent<Collider>()));
+        float collapsed = drawer.TotalContentPx;
+        var hit = new Ray(eye, expand.position - eye);
+        var small = new Ray(eye, expand.position + view.up * .005f - eye);
+        var drag = new Ray(eye, expand.position + view.up * .06f - eye);
+        Pinch(pointer, hit, true, true);
+        Assert.IsTrue(pointer.IsUsingBareHandPointer);
+        Assert.IsTrue(pointer.GetComponent<LineRenderer>().enabled);
+        Assert.IsNotNull(GameObject.Find("PhotonRayReticle"));
+        Assert.AreEqual(collapsed, drawer.TotalContentPx, 1f);
+        Pinch(pointer, small, false, true);
+        Assert.Zero(drawer.ScrollOffsetPx);
+        Pinch(pointer, drag, false, true);
+        Pinch(pointer, drag, false, false);
+        Assert.Greater(drawer.ScrollOffsetPx, 10f);
+        Assert.AreEqual(collapsed, drawer.TotalContentPx, 1f);
+        drawer.ScrollPixels(-drawer.MaxScrollPx);
+        Physics.SyncTransforms();
+        Pinch(pointer, hit, true, true);
+        Pinch(pointer, hit, false, false);
+        Assert.Greater(drawer.TotalContentPx, collapsed);
+        drawer.Close();
     }
 
     [UnityTest]
@@ -1221,7 +1298,9 @@ public class PlayerSmokeTests
             if (mode == "wrap" || mode == "lines")
             {
                 drawer.Scroll(100);
-                yield return null;
+                double scrollDeadline = Time.realtimeSinceStartupAsDouble + 2;
+                while (drawer.MaxScrollPx - drawer.ScrollOffsetPx > 1f && Time.realtimeSinceStartupAsDouble < scrollDeadline)
+                    yield return null;
                 Canvas.ForceUpdateCanvases();
                 Assert.AreEqual(drawer.MaxScrollPx, drawer.ScrollOffsetPx, 1f);
                 bool foundLast = false;
@@ -1254,17 +1333,26 @@ public class PlayerSmokeTests
         drawer.Close();
         yield return null;
 
-        // === 3. P2 Immersive moved to More menu (enter/exit restores scale, dist, scene & danmaku intent) ===
+        // Immersive and playback speed live in More > Advanced.
         bool dmBefore = dm.DanmakuEnabled;
         float scaleBefore = screen.UserScaleMultiplier;
         Click("More");
+        Click("Advanced");
         yield return null;
+        CheckRay("PlaybackSpeed");
+        var player = backend.GetComponent<UnityEngine.Video.VideoPlayer>();
+        foreach (float rate in new[] { 1.25f, 1.5f, 2f, .75f, 1f })
+        {
+            Click("PlaybackSpeed");
+            Assert.AreEqual(rate, player.playbackSpeed, .001f);
+        }
         CheckRay("Immersive");
         Click("Immersive");
         yield return new WaitForSecondsRealtime(0.35f);
         Assert.IsFalse(dm.DanmakuEnabled);
         Assert.Greater(screen.UserScaleMultiplier, scaleBefore);
         Click("More");
+        Click("Advanced");
         yield return null;
         Assert.AreEqual("退出沉浸", GameObject.Find("Btn_Immersive").GetComponentInChildren<UnityEngine.UI.Text>().text);
         Click("Immersive");

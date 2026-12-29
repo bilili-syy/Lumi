@@ -1,4 +1,6 @@
+using System.Linq;
 using NUnit.Framework;
+using UnityEditor.SceneManagement;
 using PhotonVR.Core;
 using PhotonVR.Rendering;
 using PhotonVR.UI;
@@ -9,6 +11,39 @@ namespace PhotonVR.Tests.Rendering
 {
     public sealed class AmbientAndVideoTapTests
     {
+        [Test]
+        public void MinimalPlayer_HiddenHudOrModal_DeactivatesAllCornerColliders()
+        {
+            var scene = EditorSceneManager.OpenPreviewScene("Assets/Scenes/MinimalPlayer.unity");
+            try
+            {
+                var roots = scene.GetRootGameObjects();
+                var hud = roots.SelectMany(r => r.GetComponentsInChildren<SpatialHudVisibilityController>(true)).Single();
+                var corners = roots.SelectMany(r => r.GetComponentsInChildren<SpatialCornerHandle>(true)).ToArray();
+                Assert.AreEqual(4, corners.Length);
+                void AssertCorners(bool active)
+                {
+                    foreach (var corner in corners)
+                    {
+                        var box = corner.GetComponent<BoxCollider>();
+                        Assert.AreEqual(active, box.gameObject.activeInHierarchy, corner.name);
+                        if (active) Assert.IsTrue(box.enabled, corner.name);
+                    }
+                }
+
+                AssertCorners(true);
+                hud.SetModalOverlayActive(true);
+                AssertCorners(false);
+                hud.SetModalOverlayActive(false);
+                AssertCorners(true);
+                hud.RequestManualHide("test", false);
+                hud.TickVisibility(false, 0.2f);
+                Assert.IsTrue(hud.IsHidden);
+                AssertCorners(false);
+            }
+            finally { EditorSceneManager.ClosePreviewScene(scene); }
+        }
+
         [Test]
         public void Tap_IncludesRadiusAndTimeLimits_WithoutPreview()
         {

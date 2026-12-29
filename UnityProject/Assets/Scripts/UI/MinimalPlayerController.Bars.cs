@@ -182,6 +182,27 @@ namespace PhotonVR.UI
             }
         }
 
+        [SerializeField] private SpatialGlassButton btnPlaybackSpeed;
+        private static readonly float[] PlaybackRates = { .75f, 1f, 1.25f, 1.5f, 2f };
+
+        public void WirePlaybackSpeed(SpatialGlassButton button) => btnPlaybackSpeed = button;
+
+        private void CyclePlaybackSpeed()
+        {
+            if (videoBackend == null || IsPlayingLive) return;
+            int next = (System.Array.IndexOf(PlaybackRates, videoBackend.PlaybackSpeed) + 1) % PlaybackRates.Length;
+            videoBackend.SetPlaybackSpeed(PlaybackRates[next]);
+            RefreshPlaybackSpeed();
+            WakeHud("playback_speed");
+        }
+
+        private void RefreshPlaybackSpeed()
+        {
+            if (btnPlaybackSpeed == null || videoBackend == null) return;
+            btnPlaybackSpeed.Interactable = !IsPlayingLive;
+            btnPlaybackSpeed.SetLabel(IsPlayingLive ? "直播：1.0×" : "倍速：" + videoBackend.PlaybackSpeed.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture) + "×");
+        }
+
         private void BindPlayerBars()
         {
             if (home==null) return;
@@ -193,6 +214,8 @@ namespace PhotonVR.UI
             profile.Clicked += () => Browse("me");
             creator.Clicked += () => Browse("author");
             if (btnImmersive != null) btnImmersive.Clicked += ToggleManualImmersiveMode;
+            if (btnPlaybackSpeed != null) btnPlaybackSpeed.Clicked += CyclePlaybackSpeed;
+            if (rayInteractor != null) rayInteractor.ConsumeOutsidePress = EndSearchOnOutsidePress;
             if (btnAdvanced != null && advancedMenuRoot != null) btnAdvanced.Clicked += () => ShowTools(advancedMenuRoot);
             if (btnAdvancedBack != null && moreMenuRoot != null) btnAdvancedBack.Clicked += () => ShowTools(moreMenuRoot);
             brightness.Clicked += () => ToggleTools(lightSlider.transform.parent.gameObject);
@@ -317,6 +340,13 @@ namespace PhotonVR.UI
             if (profile != null) profile.IsActive = browsing && view == "me";
         }
 
+        private bool EndSearchOnOutsidePress()
+        {
+            if (queuePanel == null || !queuePanel.gameObject.activeInHierarchy || !queuePanel.Editing) return false;
+            queuePanel.EndEdit(refresh: true);
+            return true;
+        }
+
         private bool HandleToolBack()
         {
             if (queuePanel != null && _openTools == queuePanel.gameObject)
@@ -324,8 +354,13 @@ namespace PhotonVR.UI
                 queuePanel.Back();
                 return true;
             }
-            if (displaySettingsPanel != null && _openTools == displaySettingsPanel.gameObject)
-                return displaySettingsPanel.HandleBack();
+            bool display = displaySettingsPanel != null && _openTools == displaySettingsPanel.gameObject;
+            if (display && displaySettingsPanel.HandleBack()) return true;
+            if (advancedMenuRoot != null && (display || (visualDiagPanel != null && _openTools == visualDiagPanel.gameObject)))
+            {
+                ShowTools(advancedMenuRoot);
+                return true;
+            }
             if (danmakuPanel != null && _openTools == danmakuPanel.gameObject)
                 return danmakuPanel.HandleBack();
             if (advancedMenuRoot != null && _openTools == advancedMenuRoot && moreMenuRoot != null)
@@ -341,6 +376,7 @@ namespace PhotonVR.UI
         private float LayoutAdvancedMenu()
         {
             if (btnCheckUpdate != null) btnCheckUpdate.SetLabel("检查更新 v" + Application.version);
+            RefreshPlaybackSpeed();
             Transform root = advancedMenuRoot.transform;
             // The panel is still inactive here. Only direct children with activeSelf count as rows.
             bool IsRow(Transform child) => child.gameObject.activeSelf && child.TryGetComponent<SpatialGlassButton>(out _);
@@ -419,7 +455,7 @@ namespace PhotonVR.UI
                 else if (queuePanel != null && panel == queuePanel.gameObject)
                 {
                     UpdateBrowserScale();
-                    panel.transform.localPosition = new Vector3(0,0,-.09f);
+                    if (!_browserWorldPlaced) panel.transform.localPosition = new Vector3(0,0,-.09f);
                 }
                 else if (visualDiagPanel != null && panel == visualDiagPanel.gameObject)
                 {

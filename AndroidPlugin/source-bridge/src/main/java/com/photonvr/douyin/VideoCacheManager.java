@@ -307,7 +307,7 @@ public final class VideoCacheManager {
     }
 
     private HttpURLConnection openFollowingRedirects(String urlStr, int depth) throws IOException {
-        if (depth > 5) return null;
+        if (depth > 5 || !Http.isHttpOrHttps(urlStr)) return null;
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout(8000);
@@ -319,8 +319,8 @@ public final class VideoCacheManager {
         conn.setRequestProperty("Accept", "*/*");
         conn.setRequestProperty("Accept-Encoding", "identity");
 
-        if (cookies != null && urlStr.contains("douyin.com")) {
-            String ck = cookies.header();
+        if (cookies != null && Http.isDouyinHost(urlStr)) {
+            String ck = cookies.headerFor(conn.getURL().getHost());
             if (ck != null && !ck.isEmpty()) {
                 conn.setRequestProperty("Cookie", ck);
             }

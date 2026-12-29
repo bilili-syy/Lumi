@@ -20,6 +20,51 @@ namespace PhotonVR.Rendering
         [SerializeField] private float curvatureDegrees = 0f;
         [SerializeField] private bool isHollowGlowRing = false;
 
+        private const int ReliefLongSegments = 96;
+        private const int ReliefShortSegments = 54;
+        internal const float MaxRecessMeters = 1.45f;
+        private bool _dense;
+        private float _depthMargin;
+        private ScreenGrid _lightGrid, _landscapeGrid, _portraitGrid;
+
+        private sealed class ScreenGrid
+        {
+            public readonly Vector3[] Vertices, Normals;
+            public readonly Vector2[] Uvs;
+            public readonly int[] Triangles;
+
+            public ScreenGrid(int cols, int rows)
+            {
+                int vCount = cols * rows;
+
+                Vertices = new Vector3[vCount];
+                Normals = new Vector3[vCount];
+                Uvs = new Vector2[vCount];
+                Triangles = new int[(cols - 1) * (rows - 1) * 6];
+
+                int ti = 0;
+                for (int y = 0; y < rows; y++)
+                {
+                    float v = (float)y / (rows - 1);
+                    for (int x = 0; x < cols; x++)
+                    {
+                        float u = (float)x / (cols - 1);
+                        int idx = y * cols + x;
+                        Uvs[idx] = new Vector2(u, v);
+                        if (x < cols - 1 && y < rows - 1)
+                        {
+                            Triangles[ti++] = idx;
+                            Triangles[ti++] = idx + cols;
+                            Triangles[ti++] = idx + 1;
+                            Triangles[ti++] = idx + 1;
+                            Triangles[ti++] = idx + cols;
+                            Triangles[ti++] = idx + cols + 1;
+                        }
+                    }
+                }
+            }
+        }
+
         private Mesh _mesh;
         private bool _builtAsRing;
         private Vector3[] _vertices;
@@ -105,39 +150,7 @@ namespace PhotonVR.Rendering
 
             if (!isHollowGlowRing)
             {
-                int cols = Mathf.Max(2, horizontalSegments) + 1;
-                int rows = Mathf.Max(1, verticalSegments) + 1;
-                int vCount = cols * rows;
-
-                _vertices = new Vector3[vCount];
-                _normals = new Vector3[vCount];
-                _uvs = new Vector2[vCount];
-                _tris = new int[(cols - 1) * (rows - 1) * 6];
-
-                int ti = 0;
-                for (int y = 0; y < rows; y++)
-                {
-                    float v = (float)y / (rows - 1);
-                    for (int x = 0; x < cols; x++)
-                    {
-                        float u = (float)x / (cols - 1);
-                        int idx = y * cols + x;
-                        _uvs[idx] = new Vector2(u, v);
-                        if (x < cols - 1 && y < rows - 1)
-                        {
-                            _tris[ti++] = idx;
-                            _tris[ti++] = idx + cols;
-                            _tris[ti++] = idx + 1;
-                            _tris[ti++] = idx + 1;
-                            _tris[ti++] = idx + cols;
-                            _tris[ti++] = idx + cols + 1;
-                        }
-                    }
-                }
-
-                RebuildMetricScreen(_metricWidth, _metricHeight, curvatureDegrees);
-                _mesh.uv = _uvs;
-                _mesh.triangles = _tris;
+                BindScreenGrid();
             }
             else
             {
@@ -183,15 +196,53 @@ namespace PhotonVR.Rendering
             mf.sharedMesh = _mesh;
         }
 
+        public void SetDenseReliefMode(bool enabled, float depthMarginMeters = 2.5f)
+        {
+            if (isHollowGlowRing) return;
+            float margin = enabled ? Mathf.Max(MaxRecessMeters, depthMarginMeters) : 0f;
+            if (_dense == enabled && _depthMargin == margin) return;
+            _dense = enabled;
+            _depthMargin = margin;
+            if (_mesh == null) EnsureMesh();
+            else BindScreenGrid();
+        }
+
+        private bool IsLandscape => _metricWidth >= _metricHeight;
+        private int Columns => (_dense ? (IsLandscape ? ReliefLongSegments : ReliefShortSegments) : Mathf.Max(2, horizontalSegments)) + 1;
+        private int Rows => (_dense ? (IsLandscape ? ReliefShortSegments : ReliefLongSegments) : Mathf.Max(1, verticalSegments)) + 1;
+
+        private void BindScreenGrid()
+        {
+            ScreenGrid grid;
+            if (_dense)
+            {
+                // Warm both topologies together so the first orientation flip allocates nothing.
+                _landscapeGrid ??= new ScreenGrid(ReliefLongSegments + 1, ReliefShortSegments + 1);
+                _portraitGrid ??= new ScreenGrid(ReliefShortSegments + 1, ReliefLongSegments + 1);
+                grid = IsLandscape ? _landscapeGrid : _portraitGrid;
+            }
+            else
+            {
+                grid = _lightGrid ??= new ScreenGrid(Columns, Rows);
+            }
+            // Equal-size orientation flips can reuse the mesh buffers, but must rebind UVs and indices.
+            if (_mesh.vertexCount != grid.Vertices.Length) _mesh.Clear();
+            _vertices = grid.Vertices;
+            _normals = grid.Normals;
+            RebuildMetricScreen(_metricWidth, _metricHeight, curvatureDegrees, grid);
+        }
+
         public void UpdateMetricScreen(float screenWidth, float screenHeight, float deg)
         {
             if (_mesh != null && !_builtAsRing && _metricWidth == screenWidth && _metricHeight == screenHeight && _appliedCurvature == deg) return;
+            bool wasLandscape = IsLandscape;
             isHollowGlowRing = false;
             _metricWidth = Mathf.Max(0.1f, screenWidth);
             _metricHeight = Mathf.Max(0.1f, screenHeight);
             curvatureDegrees = Mathf.Clamp(deg, 0f, 36f);
-            EnsureMesh();
-            RebuildMetricScreen(_metricWidth, _metricHeight, curvatureDegrees);
+            if (_mesh == null || _builtAsRing) EnsureMesh();
+            else if (_dense && wasLandscape != IsLandscape) BindScreenGrid();
+            else RebuildMetricScreen(_metricWidth, _metricHeight, curvatureDegrees);
         }
 
         public void UpdatePerimeterRing(float screenWidth, float screenHeight, float marginShortFrac, float deg, float featherWidthNorm = 0.016f)
@@ -208,13 +259,13 @@ namespace PhotonVR.Rendering
             RebuildHollowRing(_metricWidth, _metricHeight, _ringMarginNorm, _featherNorm, curvatureDegrees);
         }
 
-        private void RebuildMetricScreen(float w, float h, float deg)
+        private void RebuildMetricScreen(float w, float h, float deg, ScreenGrid bindGrid = null)
         {
             if (_mesh == null || _vertices == null) return;
             _appliedCurvature = deg;
 
-            int cols = Mathf.Max(2, horizontalSegments) + 1;
-            int rows = Mathf.Max(1, verticalSegments) + 1;
+            int cols = Columns;
+            int rows = Rows;
             float radTotal = deg * Mathf.Deg2Rad;
             bool flat = radTotal < 0.002f;
             float cylRadius = flat ? 0f : (w / radTotal);
@@ -234,7 +285,19 @@ namespace PhotonVR.Rendering
 
             _mesh.vertices = _vertices;
             _mesh.normals = _normals;
-            _mesh.RecalculateBounds();
+            if (bindGrid != null)
+            {
+                // Compute submesh bounds with the new indices before expanding the screen bounds.
+                _mesh.uv = bindGrid.Uvs;
+                _mesh.SetTriangles(bindGrid.Triangles, 0, calculateBounds: true);
+            }
+            else _mesh.RecalculateBounds();
+            if (_dense)
+            {
+                Bounds bounds = _mesh.bounds;
+                bounds.Expand(2f * _depthMargin);
+                _mesh.bounds = bounds;
+            }
         }
 
         private void RebuildHollowRing(float w, float h, float marginShortFrac, float featherNorm, float deg)
@@ -329,7 +392,8 @@ namespace PhotonVR.Rendering
         {
             if (_mesh != null)
             {
-                Destroy(_mesh);
+                if (Application.isPlaying) Destroy(_mesh);
+                else DestroyImmediate(_mesh);
                 _mesh = null;
             }
         }

@@ -5,6 +5,7 @@ Shader "PhotonVR/CenterPlaybackToast"
         Tags { "RenderPipeline"="UniversalPipeline" "Queue"="Transparent+190" "RenderType"="Transparent" }
         Blend SrcAlpha OneMinusSrcAlpha, One OneMinusSrcAlpha
         ZWrite Off
+        ZTest Always
         Cull Off
         Pass
         {

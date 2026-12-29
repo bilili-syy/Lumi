@@ -144,6 +144,28 @@ jobs:
           print("Verified APK signer SHA-256:", certs)
           if EXPECTED not in certs:
               raise SystemExit(f"ERROR: Signing cert mismatch! expected={EXPECTED}, got={certs}")
+
+          import zipfile
+          with zipfile.ZipFile(path) as zf:
+              names = set(zf.namelist())
+              required = [
+                  "lib/arm64-v8a/libMNN.so",
+                  "lib/arm64-v8a/libMNN_CL.so",
+                  "lib/arm64-v8a/libc++_shared.so",
+                  "lib/arm64-v8a/libphoton_depth.so",
+                  "assets/Depth3D/zipdepth_320x192.mnn",
+                  "assets/Depth3D/zipdepth_320x192.mnn.sha256",
+              ]
+              missing = [r for r in required if r not in names]
+              if missing:
+                  raise SystemExit(f"ERROR: Missing required 2D-to-3D assets in APK: {missing}")
+              bloat = [n for n in names if n.endswith(".onnx") or "rvm_" in n]
+              if bloat:
+                  raise SystemExit(f"ERROR: Unexpected model bloat in APK: {bloat}")
+              manifest = zf.read("AndroidManifest.xml")
+              if b"libOpenCL.so" not in manifest and "libOpenCL.so".encode("utf-16-le") not in manifest:
+                  raise SystemExit("ERROR: Missing libOpenCL.so uses-native-library in AndroidManifest.xml")
+          print("Verified all 6 ARM64 2D-to-3D runtime assets and clean APK layout.")
           PY
 
           (cd dist && sha256sum "${APK_NAME}" > SHA256SUMS.txt)

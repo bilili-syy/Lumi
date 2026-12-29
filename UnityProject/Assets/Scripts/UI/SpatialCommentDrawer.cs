@@ -78,7 +78,9 @@ namespace PhotonVR.UI
 
         private RectTransform _viewportRect;
         private RectTransform _contentRect;
-        private float _scrollPx;
+        private float _scrollPx, _targetScrollPx;
+        internal RectTransform Viewport => _viewportRect;
+        public bool IsViewportCollider(Collider col) => col != null && _viewportRect != null && col.transform.IsChildOf(_viewportRect);
         private float _totalContentPx;
         private float _maxScrollPx;
 
@@ -229,7 +231,7 @@ namespace PhotonVR.UI
                 if (_isLiveChatMode && _liveScrollToBottomPending)
                 {
                     RebuildRowLayout(preserveScrollRatio: false);
-                    _scrollPx = _maxScrollPx;
+                    _scrollPx = _targetScrollPx = _maxScrollPx;
                     ApplyScrollAndVisibleRows();
                     if (_relayoutFrames <= 0) _liveScrollToBottomPending = false;
                     UpdateHeaderAndFooter();
@@ -239,6 +241,19 @@ namespace PhotonVR.UI
                     RebuildRowLayout(preserveScrollRatio: true);
                 }
             }
+            if (_scrollPx != _targetScrollPx)
+            {
+                _scrollPx = DampScroll(_scrollPx, _targetScrollPx, _maxScrollPx, Time.unscaledDeltaTime);
+                ApplyScrollAndVisibleRows();
+                UpdateHeaderAndFooter();
+            }
+        }
+
+        private static float DampScroll(float current, float target, float maximum, float dt)
+        {
+            target = Mathf.Clamp(target, 0f, maximum);
+            float next = Mathf.Lerp(Mathf.Clamp(current, 0f, maximum), target, 1f - Mathf.Exp(-18f * dt));
+            return Mathf.Abs(next - target) < .1f ? target : next;
         }
 
         public void OpenForMedia(string mediaId, ICommentCapability source, Action onClosed)
@@ -282,7 +297,7 @@ namespace PhotonVR.UI
             _isLoading = false;
             _isLoadingMore = false;
             _errorMessage = null;
-            _scrollPx = 0f;
+            _scrollPx = _targetScrollPx = 0f;
             _totalContentPx = 0f;
             _maxScrollPx = 0f;
             _liveScrollToBottomPending = true;
@@ -314,7 +329,7 @@ namespace PhotonVR.UI
             {
                 HideStatusText();
                 RebuildRowLayout(preserveScrollRatio: false);
-                _scrollPx = _maxScrollPx;
+                _scrollPx = _targetScrollPx = _maxScrollPx;
                 ApplyScrollAndVisibleRows();
             }
             UpdateHeaderAndFooter();
@@ -324,7 +339,7 @@ namespace PhotonVR.UI
         {
             if (!_isLiveChatMode || msg == null || string.IsNullOrWhiteSpace(msg.Text)) return;
 
-            bool wasNearBottom = _comments.Count == 0 || (_maxScrollPx - _scrollPx) <= LiveAutoScrollThresholdPx;
+            bool wasNearBottom = _comments.Count == 0 || (_maxScrollPx - _targetScrollPx) <= LiveAutoScrollThresholdPx;
             _comments.Add(ToLiveCommentEntry(msg));
 
             int removed = 0;
@@ -360,13 +375,14 @@ namespace PhotonVR.UI
             RebuildRowLayout(preserveScrollRatio: false);
             if (wasNearBottom)
             {
-                _scrollPx = _maxScrollPx;
+                _scrollPx = _targetScrollPx = _maxScrollPx;
                 _liveScrollToBottomPending = true;
                 ApplyScrollAndVisibleRows();
             }
             else if (removedHeight > 0f)
             {
                 _scrollPx = Mathf.Clamp(_scrollPx - removedHeight, 0f, _maxScrollPx);
+                _targetScrollPx = Mathf.Clamp(_targetScrollPx - removedHeight, 0f, _maxScrollPx);
                 ApplyScrollAndVisibleRows();
             }
             UpdateHeaderAndFooter();
@@ -447,7 +463,7 @@ namespace PhotonVR.UI
             _isLoading = false;
             _isLoadingMore = false;
             _errorMessage = null;
-            _scrollPx = 0f;
+            _scrollPx = _targetScrollPx = 0f;
             _totalContentPx = 0f;
             _maxScrollPx = 0f;
             HideAllRows();
@@ -468,7 +484,7 @@ namespace PhotonVR.UI
             _nextCursor = "";
             _hasMore = false;
             _errorMessage = null;
-            _scrollPx = 0f;
+            _scrollPx = _targetScrollPx = 0f;
             _totalContentPx = 0f;
             _maxScrollPx = 0f;
             _activeMediaId = mediaId ?? "";
@@ -515,7 +531,7 @@ namespace PhotonVR.UI
                 _totalCommentCount = page.Total >= _comments.Count ? page.Total : -1;
                 _nextCursor = page.NextCursor ?? "";
                 _hasMore = page.HasMore && !string.IsNullOrEmpty(_nextCursor);
-                _scrollPx = 0f;
+                _scrollPx = _targetScrollPx = 0f;
 
                 if (_comments.Count == 0)
                 {
@@ -635,10 +651,8 @@ namespace PhotonVR.UI
             if (_comments.Count == 0) return;
             EnsureLayoutUpToDate();
             if (_maxScrollPx <= 0.5f) return;
-            _scrollPx = Mathf.Clamp(_scrollPx + deltaRows * ScrollStepCanvasPx, 0f, _maxScrollPx);
-            if (_isLiveChatMode) _liveScrollToBottomPending = (_maxScrollPx - _scrollPx) <= LiveAutoScrollThresholdPx;
-            ApplyScrollAndVisibleRows();
-            UpdateHeaderAndFooter();
+            _targetScrollPx = Mathf.Clamp(_targetScrollPx + deltaRows * ScrollStepCanvasPx, 0f, _maxScrollPx);
+            _liveScrollToBottomPending = false;
         }
 
         public void ScrollPixels(float deltaCanvasPx)
@@ -646,8 +660,8 @@ namespace PhotonVR.UI
             if (_comments.Count == 0) return;
             EnsureLayoutUpToDate();
             if (_maxScrollPx <= 0.5f) return;
-            _scrollPx = Mathf.Clamp(_scrollPx + deltaCanvasPx, 0f, _maxScrollPx);
-            if (_isLiveChatMode) _liveScrollToBottomPending = (_maxScrollPx - _scrollPx) <= LiveAutoScrollThresholdPx;
+            _scrollPx = _targetScrollPx = Mathf.Clamp(_scrollPx + deltaCanvasPx, 0f, _maxScrollPx);
+            _liveScrollToBottomPending = false;
             ApplyScrollAndVisibleRows();
             UpdateHeaderAndFooter();
         }
@@ -677,6 +691,11 @@ namespace PhotonVR.UI
             _viewportRect = bodyLabel.transform.parent as RectTransform;
             if (_viewportRect == null) return;
 
+            if (!_viewportRect.TryGetComponent<BoxCollider>(out var viewportHit))
+                viewportHit = _viewportRect.gameObject.AddComponent<BoxCollider>();
+            Rect bounds = _viewportRect.rect;
+            viewportHit.center = bounds.center;
+            viewportHit.size = new Vector3(bounds.width, bounds.height, 2f);
             var mask = _viewportRect.GetComponent<RectMask2D>();
             if (mask == null)
             {
@@ -712,6 +731,7 @@ namespace PhotonVR.UI
             _lastScaleMult = SpatialCrispText.GlobalScaleMultiplier;
 
             float prevRatio = preserveScrollRatio && _maxScrollPx > 1f ? Mathf.Clamp01(_scrollPx / _maxScrollPx) : -1f;
+            float targetRatio = prevRatio >= 0f ? Mathf.Clamp01(_targetScrollPx / _maxScrollPx) : -1f;
             float viewportW = Mathf.Max(200f, _viewportRect.rect.width);
             float viewportH = Mathf.Max(200f, _viewportRect.rect.height);
             float innerW = Mathf.Max(120f, viewportW - RowHorizontalInset * 2f);
@@ -752,6 +772,7 @@ namespace PhotonVR.UI
 
             if (prevRatio >= 0f) _scrollPx = Mathf.Clamp(prevRatio * _maxScrollPx, 0f, _maxScrollPx);
             else _scrollPx = Mathf.Clamp(_scrollPx, 0f, _maxScrollPx);
+            _targetScrollPx = targetRatio >= 0f ? targetRatio * _maxScrollPx : Mathf.Clamp(_targetScrollPx, 0f, _maxScrollPx);
 
             ApplyScrollAndVisibleRows();
         }
@@ -1167,7 +1188,7 @@ namespace PhotonVR.UI
         {
             if (_isLiveChatMode)
             {
-                _scrollPx = _maxScrollPx;
+                _scrollPx = _targetScrollPx = _maxScrollPx;
                 _liveScrollToBottomPending = true;
                 ApplyScrollAndVisibleRows();
                 UpdateHeaderAndFooter();

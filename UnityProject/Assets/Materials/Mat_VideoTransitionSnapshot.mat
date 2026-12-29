@@ -23,7 +23,19 @@ Material:
   m_SavedProperties:
     serializedVersion: 3
     m_TexEnvs:
+    - _DepthTex:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
     - _MainTex:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _MatteTex:
+        m_Texture: {fileID: 0}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    - _PortraitReliefTex:
         m_Texture: {fileID: 0}
         m_Scale: {x: 1, y: 1}
         m_Offset: {x: 0, y: 0}
@@ -32,14 +44,23 @@ Material:
     - _AspectRatio: 0.5625
     - _Brightness: 1
     - _CornerRadius: 0.042
+    - _Depth2D3DStrength: 0
+    - _DepthConvergence: 0.5
+    - _DepthDebugView: 0
+    - _DepthRotated: 0
     - _EdgeSoftness: 0.0018
     - _FadeAlpha: 0.005484998
     - _FeatherWidth: 0.01
     - _FlipY: 0
+    - _MatteStrength: 0
+    - _PortraitReliefDiopter: 0
+    - _PortraitReliefMeters: 0
     - _RotationDeg: 0
     - _Sharpness: 0.38
     - _StereoLayout: 1
     - _SwapEyes: 0
-    m_Colors: []
+    m_Colors:
+    - _DepthEyeLocalPos: {r: 0, g: 0, b: -2, a: 0}
+    - _MatteEdgeRange: {r: 0.08, g: 0.92, b: 0, a: 0}
   m_BuildTextureStacks: []
   m_AllowLocking: 1

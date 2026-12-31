@@ -97,12 +97,15 @@ namespace PhotonVR.Rendering
             _lightSource = source;
         }
 
+        public static bool VerboseLogs = false;
+
         private void ReportLighting()
         {
             double now = Time.unscaledTimeAsDouble;
             if (now < _nextLightLog) return;
             _nextLightLog = now + .35;
             _lightLogPending = false;
+            if (!VerboseLogs) return;
             bool wash = washDome != null && washDome.enabled && washDome.gameObject.activeInHierarchy;
             bool glow = ambientGlowRenderer != null && ambientGlowRenderer.enabled && ambientGlowRenderer.gameObject.activeInHierarchy;
             Debug.Log($"[PhotonLight] intensity={_intensity:F2} dimming={_dimming:F2} isMr={_isMrMode} washEnabled={wash} glowEnabled={glow} mode={glowMode} source={_lightSource}");

@@ -119,9 +119,48 @@ namespace PhotonVR.Core
             return TryParseKey(key, out ignored);
         }
 
+        public static bool IsPortraitIncompatibleWithPanorama(MediaItem item)
+        {
+            if (item == null || !item.SizeKnown || item.Width <= 0 || item.Height <= 0 ||
+                item.HasManualFormat || item.DetectedFormat.HasMp4Metadata || item.FormatSource == FormatSource.Mp4Box)
+                return false;
+            return MediaFormatClassifier.FullFrameAspect(item) < .95;
+        }
+
+        private static bool IsPanoramaChannel(FormatChannelId channel)
+        {
+            return channel == FormatChannelId.Vr180 || channel == FormatChannelId.Vr360;
+        }
+
+        // Both discovery and the queue must rank the original result before applying a hint.
+        public static bool MatchAndApplyChannelHint(MediaItem item, FormatChannelId channel)
+        {
+            bool matches = MatchesChannel(item, channel);
+            if (IsPanoramaChannel(channel) && !matches)
+            {
+                // A title/tag may have already classified a portrait clip before it reached this channel.
+                if (IsPortraitIncompatibleWithPanorama(item) && item.IsPanorama &&
+                    (item.ChannelFormatHinted || item.FormatSource == FormatSource.Title || item.FormatSource == FormatSource.Hashtag))
+                {
+                    item.DetectedFormat.Projection = VideoProjectionMode.Flat2D;
+                    item.ChannelFormatHinted = false;
+                    item.FormatBadge = MediaFormatClassifier.Badge(item.DetectedFormat);
+                    if (item.ResolvedStereo == VideoStereoLayout.Mono)
+                    {
+                        item.FormatConfidence = FormatConfidence.None;
+                        item.FormatSource = FormatSource.None;
+                    }
+                }
+                return false;
+            }
+            if (channel != FormatChannelId.Flat2DLandscape) ApplyChannelHint(item, channel);
+            return matches;
+        }
+
         public static bool MatchesChannel(MediaItem item, FormatChannelId channel)
         {
             if (item == null || item.IsLive) return false;
+            if (IsPanoramaChannel(channel) && IsPortraitIncompatibleWithPanorama(item)) return false;
             switch (channel)
             {
                 case FormatChannelId.Vr180:
@@ -155,6 +194,7 @@ namespace PhotonVR.Core
         public static bool ApplyChannelHint(MediaItem item, FormatChannelId channel)
         {
             if (item == null || item.IsLive) return false;
+            if (IsPanoramaChannel(channel) && IsPortraitIncompatibleWithPanorama(item)) return false;
             if (item.HasManualFormat) return false;
             if (item.DetectedFormat.HasMp4Metadata || item.FormatSource == FormatSource.Mp4Box) return false;
             if (item.FormatConfidence == FormatConfidence.High) return false;

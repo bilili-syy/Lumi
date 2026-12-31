@@ -316,19 +316,19 @@ namespace PhotonVR.Editor
 
         private static PbrTexSet ConfigureAndLoadTextures()
         {
-            ConfigureTexImporter(EnvTexDir + "/DarkWood_BaseColor_2K.jpg", isNormal: false, sRGB: true, maxSize: 2048, aniso: 8, clampV: false);
-            ConfigureTexImporter(EnvTexDir + "/DarkWood_Normal_2K.jpg", isNormal: true, sRGB: false, maxSize: 2048, aniso: 8, clampV: false);
-            ConfigureTexImporter(EnvTexDir + "/DarkWood_Roughness_2K.jpg", isNormal: false, sRGB: false, maxSize: 2048, aniso: 8, clampV: false);
-            ConfigureTexImporter(EnvTexDir + "/SofaFabric_BaseColor_512.png", isNormal: false, sRGB: true, maxSize: 512, aniso: 8, clampV: false);
-            ConfigureTexImporter(EnvTexDir + "/SofaFabric_Normal_512.png", isNormal: true, sRGB: false, maxSize: 512, aniso: 8, clampV: false);
-            ConfigureTexImporter(EnvTexDir + "/SnowDrift_BaseColor_512.png", isNormal: false, sRGB: true, maxSize: 512, aniso: 8, clampV: false);
-            ConfigureTexImporter(EnvTexDir + "/SnowDrift_Normal_512.png", isNormal: true, sRGB: false, maxSize: 512, aniso: 8, clampV: false);
-            ConfigureTexImporter(EnvTexDir + "/AlpineRock_BaseColor_512.png", isNormal: false, sRGB: true, maxSize: 512, aniso: 8, clampV: false);
-            ConfigureTexImporter(EnvTexDir + "/AlpineRock_Normal_512.png", isNormal: true, sRGB: false, maxSize: 512, aniso: 8, clampV: false);
+            ConfigureTexImporter(EnvTexDir + "/DarkWood_BaseColor_2K.jpg", isNormal: false, sRGB: true, maxSize: 2048, aniso: 8, clampV: false, androidMaxSize: 1024);
+            ConfigureTexImporter(EnvTexDir + "/DarkWood_Normal_2K.jpg", isNormal: true, sRGB: false, maxSize: 2048, aniso: 8, clampV: false, androidMaxSize: 1024);
+            ConfigureTexImporter(EnvTexDir + "/DarkWood_Roughness_2K.jpg", isNormal: false, sRGB: false, maxSize: 2048, aniso: 8, clampV: false, androidMaxSize: 1024);
+            ConfigureTexImporter(EnvTexDir + "/SofaFabric_BaseColor_512.png", isNormal: false, sRGB: true, maxSize: 512, aniso: 8, clampV: false, androidMaxSize: 512);
+            ConfigureTexImporter(EnvTexDir + "/SofaFabric_Normal_512.png", isNormal: true, sRGB: false, maxSize: 512, aniso: 8, clampV: false, androidMaxSize: 512);
+            ConfigureTexImporter(EnvTexDir + "/SnowDrift_BaseColor_512.png", isNormal: false, sRGB: true, maxSize: 512, aniso: 8, clampV: false, androidMaxSize: 512);
+            ConfigureTexImporter(EnvTexDir + "/SnowDrift_Normal_512.png", isNormal: true, sRGB: false, maxSize: 512, aniso: 8, clampV: false, androidMaxSize: 512);
+            ConfigureTexImporter(EnvTexDir + "/AlpineRock_BaseColor_512.png", isNormal: false, sRGB: true, maxSize: 512, aniso: 8, clampV: false, androidMaxSize: 512);
+            ConfigureTexImporter(EnvTexDir + "/AlpineRock_Normal_512.png", isNormal: true, sRGB: false, maxSize: 512, aniso: 8, clampV: false, androidMaxSize: 512);
 
-            ConfigureTexImporter(EnvTexDir + "/Sky_TwilightCabin_4K.png", isNormal: false, sRGB: true, maxSize: 4096, aniso: 4, clampV: true);
-            ConfigureTexImporter(EnvTexDir + "/Sky_LakesidePier_4K.png", isNormal: false, sRGB: true, maxSize: 4096, aniso: 4, clampV: true);
-            ConfigureTexImporter(EnvTexDir + "/Sky_MoonlitRidge_4K.png", isNormal: false, sRGB: true, maxSize: 4096, aniso: 4, clampV: true);
+            ConfigureTexImporter(EnvTexDir + "/Sky_TwilightCabin_4K.png", isNormal: false, sRGB: true, maxSize: 4096, aniso: 4, clampV: true, androidMaxSize: 4096);
+            ConfigureTexImporter(EnvTexDir + "/Sky_LakesidePier_4K.png", isNormal: false, sRGB: true, maxSize: 4096, aniso: 4, clampV: true, androidMaxSize: 4096);
+            ConfigureTexImporter(EnvTexDir + "/Sky_MoonlitRidge_4K.png", isNormal: false, sRGB: true, maxSize: 4096, aniso: 4, clampV: true, androidMaxSize: 4096);
 
             return new PbrTexSet
             {
@@ -349,7 +349,7 @@ namespace PhotonVR.Editor
             };
         }
 
-        private static void ConfigureTexImporter(string path, bool isNormal, bool sRGB, int maxSize, int aniso, bool clampV)
+        private static void ConfigureTexImporter(string path, bool isNormal, bool sRGB, int maxSize, int aniso, bool clampV, int androidMaxSize = -1)
         {
             if (!File.Exists(Path.GetFullPath(path))) return;
             var importer = AssetImporter.GetAtPath(path) as TextureImporter;
@@ -375,6 +375,20 @@ namespace PhotonVR.Editor
             if (importer.textureCompression != TextureImporterCompression.CompressedHQ)
             {
                 importer.textureCompression = TextureImporterCompression.CompressedHQ;
+                dirty = true;
+            }
+
+            // Explicit Android ASTC 6x6 override keeps Quest 3 VRAM & APK size tight without harming visual quality.
+            int targetAndroidSize = androidMaxSize > 0 ? androidMaxSize : maxSize;
+            TextureImporterPlatformSettings android = importer.GetPlatformTextureSettings("Android");
+            if (!android.overridden || android.maxTextureSize != targetAndroidSize || android.format != TextureImporterFormat.ASTC_6x6)
+            {
+                android.name = "Android";
+                android.overridden = true;
+                android.maxTextureSize = targetAndroidSize;
+                android.format = TextureImporterFormat.ASTC_6x6;
+                android.compressionQuality = 50;
+                importer.SetPlatformTextureSettings(android);
                 dirty = true;
             }
 
@@ -1521,11 +1535,11 @@ namespace PhotonVR.Editor
         private static void AddOrganicAlpineSpruce(MeshBuilder mb, Vector3 basePos, float height, float baseRadius, float seed)
         {
             // Grounded weathered trunk nestled inside full lower bough skirt (no bare black stick legs!)
-            mb.AddCylinder(basePos, baseRadius * 0.10f, baseRadius * 0.03f, height * 0.45f, 10, aoBot: 0.68f, aoTop: 0.85f, capTop: false);
+            mb.AddCylinder(basePos, baseRadius * 0.10f, baseRadius * 0.03f, height * 0.45f, 8, aoBot: 0.68f, aoTop: 0.85f, capTop: false);
 
-            // 16 Dense, smooth 2-ring snow-laden alpine spruce bough whorls (24 radial segs -> soft organic silhouette, deep evergreen undersides + moonlit snow tops!)
-            const int whorls = 16;
-            const int segs = 24;
+            // 10 2-ring snow-laden alpine spruce bough whorls (14 radial segs: smooth organic silhouette at ~37% vertex/tri cost)
+            const int whorls = 10;
+            const int segs = 14;
             for (int w = 0; w < whorls; w++)
             {
                 float f = (float)w / (whorls - 1);
@@ -1927,6 +1941,17 @@ namespace PhotonVR.Editor
             }
             AssetDatabase.CreateAsset(generated, path);
             return generated;
+        }
+
+        public static void RebuildOptimizedEnvironmentAssets()
+        {
+            EnsureDir(EnvAssetDir);
+            ConfigureAndLoadTextures();
+            GameObject marsTemp = BuildMars();
+            if (marsTemp != null) Object.DestroyImmediate(marsTemp);
+            SaveOrUpdateMesh("Mesh_Snow_PineForest.asset", BuildAlpinePineForestMesh());
+            AssetDatabase.SaveAssets();
+            AssetDatabase.Refresh();
         }
 
         private static void EnsureDir(string assetDir)

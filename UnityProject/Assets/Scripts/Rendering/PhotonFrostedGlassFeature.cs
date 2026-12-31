@@ -24,6 +24,16 @@ namespace PhotonVR.Rendering
 
         // Default to drawing for scenes without the player and before its first LateUpdate.
         public static bool IsHudLayerVisible { get; set; } = true;
+        public static bool IsModalLayerVisible { get; set; } = true;
+        public static bool IsPointerOnlyVisible { get; set; }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStaticVisibility()
+        {
+            IsHudLayerVisible = true;
+            IsModalLayerVisible = true;
+            IsPointerOnlyVisible = false;
+        }
 
         private static readonly int PropGlassCaptureEnabled = Shader.PropertyToID("_PhotonGlassCaptureEnabled");
         private static readonly int PropBackdropAvailable = Shader.PropertyToID("_PhotonGlassBackdropAvailable");
@@ -60,11 +70,13 @@ namespace PhotonVR.Rendering
         {
             if (renderingData.cameraData.isPreviewCamera) return;
             bool visible = IsHudLayerVisible || renderingData.cameraData.cameraType != CameraType.Game;
+            bool modalVisible = IsModalLayerVisible || renderingData.cameraData.cameraType != CameraType.Game;
             bool backdrop = Shader.GetGlobalFloat(PropBackdropAvailable) > .5f;
             // MR shares the native color attachment with ARBackground. Keep the same raster
             // passes across HUD transitions, but issue no hidden UI draws or color copies.
-            if (backdrop && !visible) return;
-            if (_blurMaterial == null)
+            bool pointerOnly = !visible && IsPointerOnlyVisible;
+            if (backdrop && !visible && !pointerOnly) return;
+            if (visible && _blurMaterial == null)
             {
                 if (blurShader == null) blurShader = Shader.Find("Hidden/PhotonVR/GlassBackdropBlur");
                 if (blurShader != null) _blurMaterial = CoreUtils.CreateEngineMaterial(blurShader);
@@ -75,7 +87,7 @@ namespace PhotonVR.Rendering
                 _pass.requiresIntermediateTexture = visible && backdrop && _blurMaterial != null
                     && Shader.GetGlobalFloat(PropGlassCaptureEnabled) > 0.5f
                     && Shader.GetGlobalFloat(PropGlassDebugMode) < 0.5f;
-                _pass.ConfigureHud(_blurMaterial, visible, !backdrop);
+                _pass.ConfigureHud(_blurMaterial, visible, modalVisible, pointerOnly, !backdrop);
                 renderer.EnqueuePass(_pass);
             }
         }
@@ -112,12 +124,14 @@ namespace PhotonVR.Rendering
                 profilingSampler = new ProfilingSampler("PhotonFrostedGlass");
             }
 
-            private bool _drawHud, _keepAttachments;
+            private bool _drawHud, _drawModal, _pointerOnly, _keepAttachments;
 
-            public void ConfigureHud(Material blurMat, bool drawHud, bool keepAttachments)
+            public void ConfigureHud(Material blurMat, bool drawHud, bool drawModal, bool pointerOnly, bool keepAttachments)
             {
                 _blurMat = blurMat;
                 _drawHud = drawHud;
+                _drawModal = drawHud && drawModal;
+                _pointerOnly = pointerOnly;
                 _keepAttachments = keepAttachments;
             }
 
@@ -147,6 +161,20 @@ namespace PhotonVR.Rendering
                 TextureHandle activeColor = resourceData.activeColorTexture;
                 TextureHandle activeDepth = resourceData.activeDepthTexture;
                 if (!activeColor.IsValid()) return;
+
+                // Layer 5 is excluded from URP's ordinary passes even while the HUD is hidden.
+                void DrawPointer()
+                {
+                    AddDrawPass(renderGraph, renderingData, cameraData, lightData, activeColor, activeDepth,
+                        "PhotonGlass_PointerForeground", ForegroundTags, new RenderQueueRange(UiLayer.Pointer, UiLayer.Reticle),
+                        false, TextureHandle.nullHandle, TextureHandle.nullHandle, _drawHud || _pointerOnly);
+                }
+
+                if (_pointerOnly)
+                {
+                    DrawPointer();
+                    return;
+                }
 
                 TextureHandle toolbarBlur = TextureHandle.nullHandle;
                 TextureHandle modalBlur = TextureHandle.nullHandle;
@@ -184,16 +212,18 @@ namespace PhotonVR.Rendering
                     blurDesc.name = "PhotonGlass_ToolbarBlur";
                     toolbarBlur = renderGraph.CreateTexture(blurDesc);
 
-                    blurDesc.name = "PhotonGlass_ModalBlur";
-                    modalBlur = renderGraph.CreateTexture(blurDesc);
-
                     Vector4 srcTexel = new Vector4(1f / Mathf.Max(1, srcDesc.width), 1f / Mathf.Max(1, srcDesc.height), srcDesc.width, srcDesc.height);
                     Vector4 qTexel = new Vector4(1f / qW, 1f / qH, qW, qH);
 
                     AddBlitPass(renderGraph, "PhotonGlass_Downsample", activeColor, quarterA, 0, 1.0f, srcTexel, 0);
                     AddBlitPass(renderGraph, "PhotonGlass_Kawase1", quarterA, quarterB, 1, 1.45f * blurScale, qTexel, 0);
                     AddBlitPass(renderGraph, "PhotonGlass_ToolbarBlur", quarterB, toolbarBlur, 1, 2.75f * blurScale, qTexel, PropBlurTex);
-                    AddBlitPass(renderGraph, "PhotonGlass_ModalBlur", toolbarBlur, modalBlur, 1, 4.85f * blurScale, qTexel, PropModalBlurTex);
+                    if (_drawModal)
+                    {
+                        blurDesc.name = "PhotonGlass_ModalBlur";
+                        modalBlur = renderGraph.CreateTexture(blurDesc);
+                        AddBlitPass(renderGraph, "PhotonGlass_ModalBlur", toolbarBlur, modalBlur, 1, 4.85f * blurScale, qTexel, PropModalBlurTex);
+                    }
                     hasBlur = true;
                 }
 
@@ -204,19 +234,30 @@ namespace PhotonVR.Rendering
                 // UniversalForward thumbnail and badge. Only the lower range samples blur.
                 AddDrawPass(renderGraph, renderingData, cameraData, lightData, activeColor, activeDepth,
                     "PhotonGlass_ToolbarSurfaces", GlassTags, new RenderQueueRange(2500, UiLayer.ModalStart - 1),
-                    hasBlur, toolbarBlur, modalBlur);
+                    hasBlur, toolbarBlur, modalBlur, _drawHud);
 
                 AddDrawPass(renderGraph, renderingData, cameraData, lightData, activeColor, activeDepth,
                     "PhotonGlass_ToolbarForeground", ForegroundTags, new RenderQueueRange(2500, UiLayer.ModalStart - 1),
-                    false, TextureHandle.nullHandle, TextureHandle.nullHandle);
+                    false, TextureHandle.nullHandle, TextureHandle.nullHandle, _drawHud);
 
-                AddDrawPass(renderGraph, renderingData, cameraData, lightData, activeColor, activeDepth,
-                    "PhotonGlass_ModalSurfaces", ModalTags, new RenderQueueRange(UiLayer.ModalStart, UiLayer.Thumbnail - 1),
-                    hasBlur, toolbarBlur, modalBlur);
+                if (_drawModal || _keepAttachments)
+                {
+                    AddDrawPass(renderGraph, renderingData, cameraData, lightData, activeColor, activeDepth,
+                        "PhotonGlass_ModalSurfaces", ModalTags, new RenderQueueRange(UiLayer.ModalStart, UiLayer.Thumbnail - 1),
+                        hasBlur, toolbarBlur, modalBlur, _drawHud && _drawModal);
+                }
 
-                AddDrawPass(renderGraph, renderingData, cameraData, lightData, activeColor, activeDepth,
-                    "PhotonGlass_ModalForeground", ModalTags, new RenderQueueRange(UiLayer.Thumbnail, 3300),
-                    false, TextureHandle.nullHandle, TextureHandle.nullHandle);
+                // The modal foreground range already includes the pointer and reticle.
+                if (_drawModal)
+                {
+                    AddDrawPass(renderGraph, renderingData, cameraData, lightData, activeColor, activeDepth,
+                        "PhotonGlass_ModalForeground", ModalTags, new RenderQueueRange(UiLayer.Thumbnail, 3300),
+                        false, TextureHandle.nullHandle, TextureHandle.nullHandle, true);
+                }
+                else
+                {
+                    DrawPointer();
+                }
             }
 
             private void AddBlitPass(
@@ -272,7 +313,8 @@ namespace PhotonVR.Rendering
                 RenderQueueRange queueRange,
                 bool bindBackdrop,
                 TextureHandle toolbarBlur,
-                TextureHandle modalBlur)
+                TextureHandle modalBlur,
+                bool drawEnabled)
             {
                 var filter = new FilteringSettings(queueRange, HudLayerMask);
                 var drawSettings = RenderingUtils.CreateDrawingSettings(
@@ -288,7 +330,7 @@ namespace PhotonVR.Rendering
                 using (var builder = renderGraph.AddRasterRenderPass<DrawLayerPassData>(passName, out var data))
                 {
                     data.RendererList = rlHandle;
-                    data.Draw = _drawHud;
+                    data.Draw = drawEnabled;
                     if (_keepAttachments) builder.AllowPassCulling(false);
                     builder.UseRendererList(rlHandle);
                     // Match URP DrawObjectsPass color/depth access + XR foveation flags so Layer 5 merges

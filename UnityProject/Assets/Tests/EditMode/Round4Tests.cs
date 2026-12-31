@@ -65,9 +65,9 @@ namespace PhotonVR.Tests
                 LastRequestId = requestId;
                 if (AutoCompletePrepare) EmitFullReady(requestId, item.Width, item.Height);
             }
-            public void EmitGeometryOnly(long reqId, int w, int h)
+            public void EmitGeometryOnly(long reqId, int w, int h, int rotation = 0, float pixelAspect = 1f)
             {
-                if (VideoGeometryReady != null) VideoGeometryReady(reqId, w, h, 0, 1.0f);
+                if (VideoGeometryReady != null) VideoGeometryReady(reqId, w, h, rotation, pixelAspect);
             }
             public void EmitFullReady(long reqId, int w = 1080, int h = 1920)
             {
@@ -109,6 +109,51 @@ namespace PhotonVR.Tests
             int before = tel.RecordedEventCount;
             tel.Record(TelemetryStage.InputAccepted, 999);
             Assert.AreEqual(before, tel.RecordedEventCount);
+        }
+
+        [Test]
+        public void PortraitDecoderGeometryKeepsStereoChannelHint()
+        {
+            var backend = new StagedGeoBackend { AutoCompletePrepare = false };
+            using (var session = new PlaybackSession(backend))
+            {
+                Assert.IsTrue(session.SetSourceAsync(new EmptySecondPageSource(), 2).GetAwaiter().GetResult());
+                var item = session.PendingItem;
+                Assert.IsFalse(item.SizeKnown);
+                Assert.IsTrue(FormatChannelCatalog.ApplyChannelHint(item, FormatChannelId.Stereo3D));
+                backend.EmitFullReady(backend.LastRequestId, 720, 1280);
+                Assert.IsTrue(session.CommittedItem.SizeKnown && session.CommittedItem.ChannelFormatHinted);
+                Assert.AreEqual(VideoProjectionMode.Flat2D, session.CommittedItem.ResolvedProjection);
+                Assert.AreEqual(VideoStereoLayout.SideBySide, session.CommittedItem.ResolvedStereo);
+            }
+        }
+
+        [Test]
+        public void DecoderGeometryRevokesOnlyIncompatibleWeakPanoramaHints()
+        {
+            var backend = new StagedGeoBackend { AutoCompletePrepare = false };
+            using (var session = new PlaybackSession(backend))
+            {
+                Assert.IsTrue(session.SetSourceAsync(new EmptySecondPageSource(), 2).GetAwaiter().GetResult());
+                var item = session.PendingItem;
+                Assert.IsFalse(item.SizeKnown);
+                item.Title = "全景漫游";
+                MediaFormatClassifier.Classify(item);
+                Assert.IsTrue(FormatChannelCatalog.MatchAndApplyChannelHint(item, FormatChannelId.Vr360));
+                Assert.IsTrue(item.ChannelFormatHinted && item.IsPanorama);
+                long request = backend.LastRequestId;
+                backend.EmitGeometryOnly(request - 1, 720, 1280);
+                Assert.IsFalse(item.SizeKnown);
+                backend.EmitGeometryOnly(request, 720, 1280, 90);
+                Assert.IsTrue(item.SizeKnown && item.ChannelFormatHinted && item.IsPanorama);
+                backend.EmitGeometryOnly(request, 720, 1280, 0, 2f);
+                Assert.IsTrue(item.ChannelFormatHinted && item.IsPanorama);
+                backend.EmitFullReady(request, 720, 1280);
+                Assert.IsFalse(session.CommittedItem.ChannelFormatHinted);
+                Assert.AreEqual(VideoProjectionMode.Flat2D, session.CommittedItem.ResolvedProjection);
+                Assert.AreEqual(VideoStereoLayout.Mono, session.CommittedItem.ResolvedStereo);
+                Assert.AreEqual("", session.CommittedItem.FormatBadge);
+            }
         }
 
         [Test]

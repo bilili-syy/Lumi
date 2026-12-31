@@ -25,6 +25,9 @@ namespace PhotonVR.UI
             "手机号登录透视看手机关闭空白处点击搜索视频发现继续观看收藏喜欢作品粉丝获赞个人中心作者主页" +
             "播放队列最近看过分类快捷控制清晰度诊断热门历史清空本机返回重试取消确认全站当前亮度设置" +
             "字号速度密度标准稀疏密集小大慢快输入关键词" +
+            "的一是不了人我在有他这为之大来以个中上们到说国和地也子时道出而要于就下得可你年生自会那后能对着事其里所去行过家十用发天如然作方成者多日都三小军二无同么经法当起与好看学进种将还分此心前面又定见只主没公从" +
+            "赞哇哈太吧啊呢嘛哦牛绝拍画质真棒效果不错超级好看厉害喜欢支持感谢分享哈哈哈哈" +
+            "，。！？、；“”‘’—《》【】~@#￥&*_.,?!" +
             "0123456789:：·…×✓›+-/%()（）ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
         private static Font _cachedCjkFont;
@@ -269,6 +272,9 @@ namespace PhotonVR.UI
             if (asset == null) return false;
             asset.name = "PhotonR14_CJK_SDF";
             asset.isMultiAtlasTexturesEnabled = true;
+            // CJK ideographs do not rely on OpenType GPOS pair kerning; disabling font feature extraction
+            // prevents O(N^2) FontEngine.GetPairAdjustmentRecords stalls when dynamically adding CJK glyphs.
+            asset.getFontFeatures = false;
 
             if (asset.material != null && _tmpSdfMobileShader != null)
             {

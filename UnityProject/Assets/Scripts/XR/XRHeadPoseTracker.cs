@@ -10,9 +10,6 @@ namespace PhotonVR.XR
     /// </summary>
     public sealed class XRHeadPoseTracker : MonoBehaviour
     {
-        private readonly List<InputDevice> _eyeDevices = new List<InputDevice>();
-        private readonly List<InputDevice> _headDevices = new List<InputDevice>();
-
         public bool HasValidPose { get; private set; }
 
         private void OnEnable()
@@ -37,20 +34,19 @@ namespace PhotonVR.XR
 
         private void UpdatePose()
         {
-            if (TryApplyFromNode(XRNode.CenterEye, _eyeDevices))
+            if (TryApplyFromNode(XRNode.CenterEye))
             {
                 return;
             }
-            TryApplyFromNode(XRNode.Head, _headDevices);
+            TryApplyFromNode(XRNode.Head);
         }
 
-        private bool TryApplyFromNode(XRNode node, List<InputDevice> buffer)
+        private bool TryApplyFromNode(XRNode node)
         {
-            buffer.Clear();
-            InputDevices.GetDevicesAtXRNode(node, buffer);
-            if (buffer.Count == 0) return false;
+            IReadOnlyList<InputDevice> devices = XRInputDeviceCache.GetDevices(node);
+            if (devices.Count == 0) return false;
 
-            InputDevice dev = buffer[0];
+            InputDevice dev = devices[0];
             bool gotPos = dev.TryGetFeatureValue(CommonUsages.centerEyePosition, out Vector3 pos)
                        || dev.TryGetFeatureValue(CommonUsages.devicePosition, out pos);
             bool gotRot = dev.TryGetFeatureValue(CommonUsages.centerEyeRotation, out Quaternion rot)

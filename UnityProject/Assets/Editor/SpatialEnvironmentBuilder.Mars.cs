@@ -10,8 +10,8 @@ namespace PhotonVR.Editor
             var root = new GameObject("Env_Mars");
             var shader = Shader.Find("PhotonVR/SpatialEnvMars");
             const string ridge = EnvTexDir + "/Mars_Jezero.jpg", grit = EnvTexDir + "/Mars_Dust.jpg";
-            ConfigureTexImporter(ridge, false, true, 8192, 2, true);
-            ConfigureTexImporter(grit, false, true, 1024, 8, false);
+            ConfigureTexImporter(ridge, false, true, 8192, 2, true, androidMaxSize: 4096);
+            ConfigureTexImporter(grit, false, true, 1024, 8, false, androidMaxSize: 1024);
             void Batch(string name, Mesh mesh, int mode)
             {
                 var mat = CreateEnvMat("Mat_Mars_" + name + ".mat", shader, 2000);
@@ -32,8 +32,8 @@ namespace PhotonVR.Editor
             var random = new System.Random(26699);
             float Rand() => (float)random.NextDouble();
             float Height(float x, float z) => .07f * Mathf.Sin(x*1.61f+z*.8f) * Mathf.Cos(z*1.13f) + .017f*Mathf.Sin(z*4+x*2);
-            const int n = 160;
-            const float step = .095f;
+            const int n = 72;
+            const float step = .095f * 160f / n;
             var shade = new float[n+1,n+1];
             void Shadow(Vector3 pos, float radius, float weight)
             {
@@ -89,7 +89,7 @@ namespace PhotonVR.Editor
                 for (int j=0;j<7;j++)
                 {
                     int k=(j+1)%7;
-                    int depth = r>.36f ? 3 : r>.15f ? 1 : 0;
+                    int depth = r>.36f ? 2 : 0;
                     Face(ring[j],rim[j],ring[k],depth); Face(ring[k],rim[j],rim[k],depth); Face(rim[j],tip,rim[k],depth);
                 }
                 Shadow(p,r*.9f,.91f);

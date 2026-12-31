@@ -89,6 +89,9 @@ namespace PhotonVR.Rendering
             _angles = _target = DirectionAngles(viewer.transform.forward);
             AnchorHud();
         }
+        internal bool HudOutsideView => Vector3.Angle(viewer.transform.forward,
+            _anchor.position - viewer.transform.position) > 45f;
+
         public void AnchorHud()
         {
             Vector2 gaze = DirectionAngles(viewer.transform.forward);
@@ -125,6 +128,21 @@ namespace PhotonVR.Rendering
             _material.SetFloat(Sharpness, _layout.CurrentSharpness);
         }
 
+        private const float DomeRadius = 25f;
+
+        // The viewer is inside a collider-free sphere. Only the outgoing intersection is visible.
+        internal bool TryGetSurfacePoint(Ray ray, out Vector3 point)
+        {
+            Vector3 offset = ray.origin - transform.position;
+            float projection = Vector3.Dot(offset, ray.direction);
+            float discriminant = projection * projection + DomeRadius * DomeRadius - offset.sqrMagnitude;
+            point = default;
+            if (discriminant < 0f) return false;
+            float distance = Mathf.Sqrt(discriminant) - projection;
+            point = ray.GetPoint(distance);
+            return distance > 0f && Covers(point - transform.position);
+        }
+
         public static Mesh BuildSphere(bool half, bool inward = false)
         {
             const int rows = 32;
@@ -139,7 +157,7 @@ namespace PhotonVR.Rendering
                 {
                     float lon = (x/(float)cols-.5f)*Mathf.PI*(half ? 1 : 2);
                     int v = y*(cols+1)+x;
-                    points[v] = new Vector3(Mathf.Cos(lat)*Mathf.Sin(lon), Mathf.Sin(lat), Mathf.Cos(lat)*Mathf.Cos(lon))*25f;
+                    points[v] = new Vector3(Mathf.Cos(lat)*Mathf.Sin(lon), Mathf.Sin(lat), Mathf.Cos(lat)*Mathf.Cos(lon))*DomeRadius;
                     if (!half && x==cols) points[v] = points[v-cols];
                     if (x==cols || y==rows) continue;
                     indices[n++]=v; indices[n++]=v+1; indices[n++]=v+cols+1;

@@ -42,6 +42,18 @@ namespace PhotonVR.UI
         private const float LiveAutoScrollThresholdPx = 120f;
         private static readonly float[] CandidateYawOffsetsDeg = { 12f, 8f, 4f, 0f };
 
+        private struct RowLayoutEntry
+        {
+            public string AuthorLine;
+            public string DisplayBody;
+            public bool Expandable;
+            public bool Expanded;
+            public float AuthorHeight;
+            public float BodyHeight;
+            public float TopY;
+            public float RowHeight;
+        }
+
         private sealed class RowVisual
         {
             public GameObject Root;
@@ -57,9 +69,9 @@ namespace PhotonVR.UI
             public BoxCollider ExpandCollider;
             public SpatialGlassButton ExpandButton;
             public Text ExpandLabel;
-            public Transform CardTf;
-            public Material CardMat;
             public int BoundCommentIndex = -1;
+            public int BoundLayoutVersion = -1;
+            public bool BoundExpanded;
         }
 
         [SerializeField] private GameObject drawerRoot;
@@ -70,11 +82,29 @@ namespace PhotonVR.UI
         [SerializeField] private SpatialGlassButton btnAction;
 
         private Camera _mainCamera;
+        private PhotonVR.Rendering.SpatialScreenController _cachedScreen;
         private readonly List<CommentEntry> _comments = new List<CommentEntry>();
         private readonly HashSet<int> _expandedIndices = new HashSet<int>();
-        private readonly List<float> _rowTops = new List<float>();
-        private readonly List<float> _rowHeights = new List<float>();
+        private readonly List<RowLayoutEntry> _rowLayouts = new List<RowLayoutEntry>(64);
         private readonly List<RowVisual> _rowPool = new List<RowVisual>();
+        private readonly List<int> _freePoolSlots = new List<int>(16);
+        private readonly List<int> _shiftedExpandedScratch = new List<int>(16);
+        private bool[] _visibleBound = Array.Empty<bool>();
+        private int _layoutVersion;
+
+        // Cached header/footer state to avoid per-scroll-pixel string allocations when unchanged.
+        private bool _footerCacheValid;
+        private bool _cachedFooterLive;
+        private bool _cachedFooterScrolledUp;
+        private int _cachedFooterFirst;
+        private int _cachedFooterLast;
+        private int _cachedFooterCount;
+        private bool _cachedFooterScrollable;
+        private long _cachedHeaderTotal = long.MinValue;
+        private int _cachedHeaderCount = -1;
+        private long _cachedHeaderViewers = -1;
+        private bool _cachedHeaderLive;
+        private bool _headerCacheValid;
 
         private RectTransform _viewportRect;
         private RectTransform _contentRect;
@@ -174,6 +204,15 @@ namespace PhotonVR.UI
         private Quaternion _userLocalRot = Quaternion.identity;
         private float _userScale = 1f;
 
+        private PhotonVR.Rendering.SpatialScreenController GetScreenController()
+        {
+            if (_cachedScreen == null)
+            {
+                _cachedScreen = FindFirstObjectByType<PhotonVR.Rendering.SpatialScreenController>();
+            }
+            return _cachedScreen;
+        }
+
         private void TrackUserDrag()
         {
             if (_grab == null && drawerRoot != null) _grab = drawerRoot.GetComponentInChildren<SpatialWindowGrabBar>(true);
@@ -181,7 +220,7 @@ namespace PhotonVR.UI
             bool dragging = _grab.IsDragging;
             if (_wasDragging && !dragging)
             {
-                var screen = FindFirstObjectByType<PhotonVR.Rendering.SpatialScreenController>();
+                var screen = GetScreenController();
                 if (screen != null)
                 {
                     Transform st = screen.transform;
@@ -198,7 +237,7 @@ namespace PhotonVR.UI
         private bool TryRestoreUserPlacement()
         {
             if (!_userPlaced) return false;
-            var screen = FindFirstObjectByType<PhotonVR.Rendering.SpatialScreenController>();
+            var screen = GetScreenController();
             if (screen == null || !screen.isActiveAndEnabled) return false;
             Transform st = screen.transform;
             drawerRoot.transform.position = st.TransformPoint(_userLocalPos);
@@ -215,10 +254,10 @@ namespace PhotonVR.UI
             if (!IsOpen) return;
             TrackUserDrag();
             FollowScreen();
-            // R20: SDF text measures correctly only after its first sync, so re-measure a few frames after rows
-            // change; otherwise long comments overlap the next row on the headset.
-            if (_comments.Count != _lastLaidOutCount) { _lastLaidOutCount = _comments.Count; _relayoutFrames = 4; }
-            if (_relayoutFrames > 0) { _relayoutFrames--; _layoutDirty = true; }
+            // R20: SDF text measures accurately once synced; one next-frame pass after row count changes
+            // catches initial atlas/SDF metric sync without re-measuring on the same frame or for 4 consecutive frames.
+            if (_comments.Count != _lastLaidOutCount) { _lastLaidOutCount = _comments.Count; _relayoutFrames = 1; }
+            else if (_relayoutFrames > 0) { _relayoutFrames--; _layoutDirty = true; }
             if (_lastUseSdf != SpatialCrispText.UseSdf || !Mathf.Approximately(_lastScaleMult, SpatialCrispText.GlobalScaleMultiplier))
             {
                 _lastUseSdf = SpatialCrispText.UseSdf;
@@ -291,6 +330,13 @@ namespace PhotonVR.UI
             _activeSource = null;
             _comments.Clear();
             _expandedIndices.Clear();
+            _rowLayouts.Clear();
+            // Reserve MaxLiveChatRows + 1 on _comments because AppendLiveMessage adds before evicting.
+            if (_comments.Capacity < MaxLiveChatRows + 1) _comments.Capacity = MaxLiveChatRows + 1;
+            if (_rowLayouts.Capacity < MaxLiveChatRows) _rowLayouts.Capacity = MaxLiveChatRows;
+            _layoutVersion++;
+            _headerCacheValid = false;
+            _footerCacheValid = false;
             _totalCommentCount = -1;
             _nextCursor = "";
             _hasMore = false;
@@ -350,13 +396,13 @@ namespace PhotonVR.UI
             }
             if (removed > 0 && _expandedIndices.Count > 0)
             {
-                var shifted = new HashSet<int>();
+                _shiftedExpandedScratch.Clear();
                 foreach (int idx in _expandedIndices)
                 {
-                    if (idx >= removed) shifted.Add(idx - removed);
+                    if (idx >= removed) _shiftedExpandedScratch.Add(idx - removed);
                 }
                 _expandedIndices.Clear();
-                foreach (int idx in shifted) _expandedIndices.Add(idx);
+                for (int i = 0; i < _shiftedExpandedScratch.Count; i++) _expandedIndices.Add(_shiftedExpandedScratch[i]);
             }
 
             if (!IsOpen)
@@ -368,7 +414,7 @@ namespace PhotonVR.UI
             float removedHeight = 0f;
             if (!wasNearBottom && removed > 0)
             {
-                for (int r = 0; r < removed && r < _rowHeights.Count; r++) removedHeight += _rowHeights[r];
+                for (int r = 0; r < removed && r < _rowLayouts.Count; r++) removedHeight += _rowLayouts[r].RowHeight;
             }
 
             HideStatusText();
@@ -457,6 +503,10 @@ namespace PhotonVR.UI
             _activeSource = null;
             _comments.Clear();
             _expandedIndices.Clear();
+            _rowLayouts.Clear();
+            _layoutVersion++;
+            _headerCacheValid = false;
+            _footerCacheValid = false;
             _totalCommentCount = -1;
             _nextCursor = "";
             _hasMore = false;
@@ -480,6 +530,10 @@ namespace PhotonVR.UI
             _liveScrollToBottomPending = false;
             _comments.Clear();
             _expandedIndices.Clear();
+            _rowLayouts.Clear();
+            _layoutVersion++;
+            _headerCacheValid = false;
+            _footerCacheValid = false;
             _totalCommentCount = -1;
             _nextCursor = "";
             _hasMore = false;
@@ -741,8 +795,7 @@ namespace PhotonVR.UI
             EnsureRowPoolCount(Mathf.Min(_comments.Count, 12));
             RowVisual measurer = EnsureRowPoolCount(1);
 
-            _rowTops.Clear();
-            _rowHeights.Clear();
+            _rowLayouts.Clear();
             float cursorY = 0f;
             float scaleMult = Mathf.Clamp(SpatialCrispText.GlobalScaleMultiplier, 0.85f, 1.35f);
             int authorSize = UiType.WorldSize(UiType.Caption);
@@ -761,11 +814,22 @@ namespace PhotonVR.UI
                 float expandH = expandable ? (ExpandHitHeight + 8f) : 0f;
                 float rowH = RowTopPad + authorH + RowAuthorBodyGap + bodyH + expandH + RowBottomPad;
 
-                _rowTops.Add(cursorY);
-                _rowHeights.Add(rowH);
+                _rowLayouts.Add(new RowLayoutEntry
+                {
+                    AuthorLine = authorLine,
+                    DisplayBody = displayBody,
+                    Expandable = expandable,
+                    Expanded = expanded,
+                    AuthorHeight = authorH,
+                    BodyHeight = bodyH,
+                    TopY = cursorY,
+                    RowHeight = rowH
+                });
                 cursorY += rowH;
             }
 
+            _layoutVersion++;
+            _footerCacheValid = false;
             _totalContentPx = cursorY;
             _maxScrollPx = Mathf.Max(0f, _totalContentPx - viewportH);
             _contentRect.sizeDelta = new Vector2(0f, Mathf.Max(viewportH, _totalContentPx));
@@ -777,87 +841,147 @@ namespace PhotonVR.UI
             ApplyScrollAndVisibleRows();
         }
 
+        private void FindVisibleRange(float viewTop, float viewBot, out int firstVisible, out int lastVisible)
+        {
+            int count = _rowLayouts.Count;
+            if (count == 0)
+            {
+                firstVisible = 0;
+                lastVisible = -1;
+                return;
+            }
+
+            // First row whose bottom > viewTop (binary search on monotonic TopY + RowHeight).
+            int lo = 0, hi = count;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                RowLayoutEntry e = _rowLayouts[mid];
+                if (e.TopY + e.RowHeight <= viewTop) lo = mid + 1;
+                else hi = mid;
+            }
+            firstVisible = lo;
+
+            // Last row whose top < viewBot (binary search on monotonic TopY).
+            lo = firstVisible;
+            hi = count;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (_rowLayouts[mid].TopY < viewBot) lo = mid + 1;
+                else hi = mid;
+            }
+            lastVisible = lo - 1;
+        }
+
         private void ApplyScrollAndVisibleRows()
         {
             if (_viewportRect == null || _contentRect == null) return;
+            int count = _rowLayouts.Count;
+            if (count == 0)
+            {
+                HideAllRows();
+                return;
+            }
+
             float viewportW = Mathf.Max(200f, _viewportRect.rect.width);
             float viewportH = Mathf.Max(200f, _viewportRect.rect.height);
             float innerW = Mathf.Max(120f, viewportW - RowHorizontalInset * 2f);
-            float scaleMult = Mathf.Clamp(SpatialCrispText.GlobalScaleMultiplier, 0.85f, 1.35f);
             int authorSize = UiType.WorldSize(UiType.Caption);
             int bodySize = UiType.WorldSize(UiType.Caption);
 
             _contentRect.anchoredPosition = new Vector2(0f, _scrollPx);
 
-            // Identify visible range [firstVisible..lastVisible] intersecting [_scrollPx, _scrollPx + viewportH]
-            float viewTop = _scrollPx;
-            float viewBot = _scrollPx + viewportH;
-            int poolIdx = 0;
-
-            for (int i = 0; i < _comments.Count; i++)
+            FindVisibleRange(_scrollPx - 2f, _scrollPx + viewportH + 2f, out int firstVisible, out int lastVisible);
+            int visibleCount = lastVisible >= firstVisible ? (lastVisible - firstVisible + 1) : 0;
+            if (visibleCount == 0)
             {
-                float rTop = _rowTops[i];
-                float rH = _rowHeights[i];
-                float rBot = rTop + rH;
-                if (rBot <= viewTop - 2f || rTop >= viewBot + 2f) continue;
-
-                RowVisual row = EnsureRowAtIndex(poolIdx++);
-                BindRowVisual(row, i, rTop, rH, innerW, authorSize, bodySize, scaleMult);
+                HideAllRows();
+                return;
             }
 
-            for (int p = poolIdx; p < _rowPool.Count; p++)
+            if (_visibleBound.Length < visibleCount)
             {
-                _rowPool[p].Root.SetActive(false);
-                _rowPool[p].BoundCommentIndex = -1;
+                _visibleBound = new bool[Mathf.NextPowerOfTwo(visibleCount)];
+            }
+            Array.Clear(_visibleBound, 0, visibleCount);
+            _freePoolSlots.Clear();
+
+            // Keep rows already bound to visible comments in place; defer deactivation of retired slots
+            // until after newly visible rows claim recycled slots so active rows reused on the same scroll
+            // frame do not churn SetActive(false -> true) / TextMeshProUGUI.OnEnable GC bursts.
+            for (int p = 0; p < _rowPool.Count; p++)
+            {
+                RowVisual row = _rowPool[p];
+                int idx = row.BoundCommentIndex;
+                if (idx >= firstVisible && idx <= lastVisible && !_visibleBound[idx - firstVisible])
+                {
+                    _visibleBound[idx - firstVisible] = true;
+                    RowLayoutEntry entry = _rowLayouts[idx];
+                    if (!row.Root.activeSelf || row.BoundLayoutVersion != _layoutVersion || row.BoundExpanded != entry.Expanded)
+                    {
+                        BindRowVisual(row, idx, in entry, innerW, authorSize, bodySize);
+                    }
+                }
+                else
+                {
+                    row.BoundCommentIndex = -1;
+                    _freePoolSlots.Add(p);
+                }
+            }
+
+            int freeCursor = 0;
+            for (int i = firstVisible; i <= lastVisible; i++)
+            {
+                if (_visibleBound[i - firstVisible]) continue;
+                RowVisual row = freeCursor < _freePoolSlots.Count
+                    ? _rowPool[_freePoolSlots[freeCursor++]]
+                    : EnsureRowAtIndex(_rowPool.Count);
+                RowLayoutEntry entry = _rowLayouts[i];
+                BindRowVisual(row, i, in entry, innerW, authorSize, bodySize);
+            }
+
+            for (int f = freeCursor; f < _freePoolSlots.Count; f++)
+            {
+                RowVisual unused = _rowPool[_freePoolSlots[f]];
+                if (unused.Root.activeSelf) unused.Root.SetActive(false);
             }
         }
 
         private void BindRowVisual(
-            RowVisual row, int commentIndex, float topY, float rowH, float innerW,
-            int authorSize, int bodySize, float scaleMult)
+            RowVisual row, int commentIndex, in RowLayoutEntry entry, float innerW,
+            int authorSize, int bodySize)
         {
-            CommentEntry c = _comments[commentIndex];
-            string authorLine = FormatAuthorLine(c);
-            bool expandable = IsLongComment(c.Text);
-            bool expanded = _expandedIndices.Contains(commentIndex);
-            string displayBody = expandable && !expanded ? BuildCollapsedPreview(c.Text) : SanitizePlainBody(c.Text);
-
             row.BoundCommentIndex = commentIndex;
-            row.Root.SetActive(true);
-            row.Rect.anchoredPosition = new Vector2(0f, -topY);
-            row.Rect.sizeDelta = new Vector2(0f, rowH);
-            if (row.CardTf != null)
-            {
-                float cardW = Mathf.Max(40f, innerW + RowHorizontalInset * 2f - RowCardInset * 2f);
-                float cardH = Mathf.Max(20f, rowH - RowCardGap);
-                row.CardTf.localPosition = new Vector3(0f, -cardH * 0.5f, 3f);
-                row.CardTf.localScale = new Vector3(cardW, cardH, 1f);
-                if (row.CardMat != null) row.CardMat.SetFloat("_AspectRatio", cardW / cardH);
-            }
+            row.BoundLayoutVersion = _layoutVersion;
+            row.BoundExpanded = entry.Expanded;
+            if (!row.Root.activeSelf) row.Root.SetActive(true);
+            row.Rect.anchoredPosition = new Vector2(0f, -entry.TopY);
+            row.Rect.sizeDelta = new Vector2(0f, entry.RowHeight);
 
-            float authorH = MeasureHeight(row.AuthorText, row.AuthorCrisp, authorLine, authorSize, innerW, scaleMult);
+            float authorH = entry.AuthorHeight;
             row.AuthorRect.anchoredPosition = new Vector2(RowHorizontalInset, -RowTopPad);
             row.AuthorRect.sizeDelta = new Vector2(innerW, authorH + 4f);
             row.AuthorText.fontSize = authorSize;
-            row.AuthorText.text = authorLine;
+            row.AuthorText.text = entry.AuthorLine;
             row.AuthorCrisp?.Sync(force: false);
 
             float bodyTop = RowTopPad + authorH + RowAuthorBodyGap;
-            float bodyH = MeasureHeight(row.BodyText, row.BodyCrisp, displayBody, bodySize, innerW, scaleMult);
+            float bodyH = entry.BodyHeight;
             row.BodyRect.anchoredPosition = new Vector2(RowHorizontalInset, -bodyTop);
             row.BodyRect.sizeDelta = new Vector2(innerW, bodyH + 6f);
             row.BodyText.fontSize = bodySize;
-            row.BodyText.text = displayBody;
+            row.BodyText.text = entry.DisplayBody;
             row.BodyCrisp?.Sync(force: false);
 
             if (row.ExpandObj != null)
             {
-                row.ExpandObj.SetActive(expandable);
-                if (expandable)
+                if (row.ExpandObj.activeSelf != entry.Expandable) row.ExpandObj.SetActive(entry.Expandable);
+                if (entry.Expandable)
                 {
                     float btnTop = bodyTop + bodyH + 6f;
                     row.ExpandRect.anchoredPosition = new Vector2(RowHorizontalInset + ExpandButtonWidth * .5f, -(btnTop + ExpandHitHeight * 0.5f));
-                    row.ExpandLabel.SetCrispText(expanded ? "收起" : "展开全文");
+                    row.ExpandLabel.SetCrispText(entry.Expanded ? "收起" : "展开全文");
                 }
             }
         }
@@ -934,28 +1058,6 @@ namespace PhotonVR.UI
                 return txt;
             }
 
-            // R19: each comment is its own soft glass card, neutral like the player chrome.
-            var card = GameObject.CreatePrimitive(PrimitiveType.Quad);
-            card.name = "RowCard";
-            card.layer = layer;
-            card.transform.SetParent(rect, false);
-            Destroy(card.GetComponent<Collider>());
-            Shader cardShader = Shader.Find("PhotonVR/SpatialModalGlass");
-            Material cardMat = null;
-            if (cardShader != null)
-            {
-                cardMat = new Material(cardShader);
-                cardMat.SetColor("_TintColor", UiColor.SurfaceCard);
-                cardMat.SetColor("_RimColor", UiColor.Rim);
-                cardMat.SetFloat("_BorderWidth", 0.004f);
-                cardMat.SetFloat("_UseBackdrop", 0f);
-                cardMat.SetFloat("_CornerRadius", UiRadius.Card);
-                cardMat.renderQueue = UiLayer.Modal + 5;
-                card.GetComponent<MeshRenderer>().sharedMaterial = cardMat;
-            }
-            else card.SetActive(false);
-            card.SetActive(false); // R20: Photon rows are flat, no per-row card
-
             var author = MakeLabel("Author", UiType.WorldSize(UiType.Caption), UiColor.TextSecondary, out var authorRect, out var authorCrisp);
             var body = MakeLabel("Body", UiType.WorldSize(UiType.Caption), UiColor.TextPrimary, out var bodyRect, out var bodyCrisp);
 
@@ -982,7 +1084,7 @@ namespace PhotonVR.UI
             bg.transform.SetParent(visual.transform, false);
             bg.transform.localPosition = new Vector3(0f, 0f, 2f);
             bg.transform.localScale = new Vector3(ExpandButtonWidth, ExpandButtonHeight, 1f);
-            Destroy(bg.GetComponent<Collider>());
+            DestroyUnityObject(bg.GetComponent<Collider>());
             EnsureExpandButtonMaterial();
             var bgMr = bg.GetComponent<MeshRenderer>();
             bgMr.sharedMaterial = _expandBtnMat;
@@ -1029,9 +1131,7 @@ namespace PhotonVR.UI
                 ExpandRect = expandRect,
                 ExpandCollider = col,
                 ExpandButton = btn,
-                ExpandLabel = expandLabel,
-                CardTf = card.transform,
-                CardMat = cardMat
+                ExpandLabel = expandLabel
             };
             btn.Clicked += () =>
             {
@@ -1089,8 +1189,11 @@ namespace PhotonVR.UI
             const string compactHints = UiStrings.ScrollHint + UiStrings.Sep + "B 关闭";
             if (_isLiveChatMode)
             {
-                if (headerLabel != null)
+                if (headerLabel != null && (!_headerCacheValid || !_cachedHeaderLive || _cachedHeaderViewers != _liveViewerCount))
                 {
+                    _headerCacheValid = true;
+                    _cachedHeaderLive = true;
+                    _cachedHeaderViewers = _liveViewerCount;
                     headerLabel.SetCrispText(_liveViewerCount > 0
                         ? "直播聊天" + UiStrings.Sep + UiFormat.Count(_liveViewerCount) + "人"
                         : "直播聊天");
@@ -1099,7 +1202,7 @@ namespace PhotonVR.UI
                 bool scrolledUp = _comments.Count > 0 && (_maxScrollPx - _scrollPx) > LiveAutoScrollThresholdPx;
                 if (btnAction != null)
                 {
-                    btnAction.gameObject.SetActive(scrolledUp);
+                    if (btnAction.gameObject.activeSelf != scrolledUp) btnAction.gameObject.SetActive(scrolledUp);
                     if (scrolledUp)
                     {
                         btnAction.SetLabel("回到底部");
@@ -1107,8 +1210,12 @@ namespace PhotonVR.UI
                     }
                 }
 
-                if (footerLabel != null)
+                if (footerLabel != null && (!_footerCacheValid || !_cachedFooterLive || _cachedFooterCount != _comments.Count || _cachedFooterScrolledUp != scrolledUp))
                 {
+                    _footerCacheValid = true;
+                    _cachedFooterLive = true;
+                    _cachedFooterCount = _comments.Count;
+                    _cachedFooterScrolledUp = scrolledUp;
                     if (_comments.Count > 0)
                     {
                         string status = scrolledUp ? "暂停滚动" : "实时滚动";
@@ -1122,8 +1229,12 @@ namespace PhotonVR.UI
                 return;
             }
 
-            if (headerLabel != null)
+            if (headerLabel != null && (!_headerCacheValid || _cachedHeaderLive || _cachedHeaderCount != _comments.Count || _cachedHeaderTotal != _totalCommentCount))
             {
+                _headerCacheValid = true;
+                _cachedHeaderLive = false;
+                _cachedHeaderCount = _comments.Count;
+                _cachedHeaderTotal = _totalCommentCount;
                 if (_totalCommentCount > 0 && _totalCommentCount > _comments.Count)
                 {
                     headerLabel.SetCrispText($"评论（{_comments.Count} / {_totalCommentCount}）");
@@ -1142,7 +1253,8 @@ namespace PhotonVR.UI
             {
                 bool showRetry = !_isLoading && !_isLoadingMore && !string.IsNullOrEmpty(_errorMessage);
                 bool showMore = !showRetry && !_isLoading && _hasMore && _comments.Count > 0;
-                btnAction.gameObject.SetActive(showRetry || showMore);
+                bool showAction = showRetry || showMore;
+                if (btnAction.gameObject.activeSelf != showAction) btnAction.gameObject.SetActive(showAction);
                 if (showRetry)
                 {
                     btnAction.SetLabel(_comments.Count > 0 ? "重试加载更多" : UiStrings.Retry);
@@ -1157,28 +1269,40 @@ namespace PhotonVR.UI
 
             if (footerLabel != null)
             {
-                if (_comments.Count > 0 && _rowTops.Count == _comments.Count && _viewportRect != null)
+                int first = 0;
+                int last = -1;
+                bool scrollable = _maxScrollPx > 1f;
+                if (_comments.Count > 0 && _rowLayouts.Count == _comments.Count && _viewportRect != null)
                 {
                     float viewTop = _scrollPx;
                     float viewBot = _scrollPx + Mathf.Max(1f, _viewportRect.rect.height);
-                    int first = _comments.Count;
-                    int last = 0;
-                    for (int i = 0; i < _comments.Count; i++)
+                    FindVisibleRange(viewTop + 4f, viewBot - 4f, out int fIdx, out int lIdx);
+                    if (lIdx >= fIdx)
                     {
-                        float rTop = _rowTops[i];
-                        float rBot = rTop + _rowHeights[i];
-                        if (rBot > viewTop + 4f && rTop < viewBot - 4f)
-                        {
-                            if (i + 1 < first) first = i + 1;
-                            if (i + 1 > last) last = i + 1;
-                        }
+                        first = fIdx + 1;
+                        last = lIdx + 1;
                     }
-                    if (last >= first)
-                    {
-                        string range = _maxScrollPx > 1f ? $"{first}–{last}/{_comments.Count} 条" : $"共 {_comments.Count} 条";
-                        footerLabel.SetCrispText(range + UiStrings.Sep + compactHints);
-                        return;
-                    }
+                }
+
+                if (_footerCacheValid && !_cachedFooterLive &&
+                    _cachedFooterFirst == first && _cachedFooterLast == last &&
+                    _cachedFooterCount == _comments.Count && _cachedFooterScrollable == scrollable)
+                {
+                    return;
+                }
+
+                _footerCacheValid = true;
+                _cachedFooterLive = false;
+                _cachedFooterFirst = first;
+                _cachedFooterLast = last;
+                _cachedFooterCount = _comments.Count;
+                _cachedFooterScrollable = scrollable;
+
+                if (last >= first && first > 0)
+                {
+                    string range = scrollable ? $"{first}–{last}/{_comments.Count} 条" : $"共 {_comments.Count} 条";
+                    footerLabel.SetCrispText(range + UiStrings.Sep + compactHints);
+                    return;
                 }
                 footerLabel.SetCrispText(UiStrings.ScrollHint + UiStrings.Sep + UiStrings.CloseHint);
             }
@@ -1273,7 +1397,7 @@ namespace PhotonVR.UI
         private bool TryDockBesideScreen(Vector3 eyePos, out float chosenYawDeg, out float relAngleDeg, out bool bothEyesInMargin, out bool closeBtnVisible)
         {
             chosenYawDeg = 0f; relAngleDeg = 0f; bothEyesInMargin = true; closeBtnVisible = true;
-            var screen = FindFirstObjectByType<PhotonVR.Rendering.SpatialScreenController>();
+            var screen = GetScreenController();
             if (screen == null || !screen.isActiveAndEnabled) return false;
             Vector2 size = screen.CurrentWorldSize;
             if (size.x < 0.1f || size.y < 0.1f) return false;
@@ -1335,6 +1459,13 @@ namespace PhotonVR.UI
             }
         }
 
+        private static void DestroyUnityObject(UnityEngine.Object obj)
+        {
+            if (obj == null) return;
+            if (Application.isPlaying) Destroy(obj);
+            else DestroyImmediate(obj);
+        }
+
         private void OnDestroy()
         {
             CancelPendingLoad();
@@ -1342,12 +1473,12 @@ namespace PhotonVR.UI
             if (btnAction != null) btnAction.Clicked -= HandleActionClicked;
             if (_commentTextMat != null)
             {
-                Destroy(_commentTextMat);
+                DestroyUnityObject(_commentTextMat);
                 _commentTextMat = null;
             }
             if (_expandBtnMat != null)
             {
-                Destroy(_expandBtnMat);
+                DestroyUnityObject(_expandBtnMat);
                 _expandBtnMat = null;
             }
         }

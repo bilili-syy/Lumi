@@ -4,6 +4,8 @@
   "references": [
     "PhotonVR.Core",
     "PhotonVR.Runtime",
+    "Unity.InputSystem",
+    "Unity.XR.Hands",
     "UnityEngine.TestRunner",
     "UnityEditor.TestRunner"
   ],

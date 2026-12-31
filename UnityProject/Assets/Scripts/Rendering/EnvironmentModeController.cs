@@ -324,7 +324,7 @@ namespace PhotonVR.Rendering
                 DeactivateAllVirtualRoots();
                 Shader.SetGlobalFloat(PropGlassBackdropAvailable, 0f);
                 ScheduleBoundarySuppressionForMr();
-                Debug.Log("[PhotonEnv] Switch reason=" + reason + " scene=PassthroughMR");
+                if (VerboseLogs) Debug.Log("[PhotonEnv] Switch reason=" + reason + " scene=PassthroughMR");
                 NotifySceneOrEdgeChanged();
                 return;
             }
@@ -349,7 +349,7 @@ namespace PhotonVR.Rendering
                 ? _renderedVirtualScene
                 : target;
             _crossFadeCoroutine = StartCoroutine(CrossFadeVirtualCoroutine(outgoing, target, previous == SpatialSceneId.PassthroughMR));
-            Debug.Log("[PhotonEnv] Switch reason=" + reason + " prev=" + previous + " target=" + target + " lastVirtual=" + LastVirtualScene);
+            if (VerboseLogs) Debug.Log("[PhotonEnv] Switch reason=" + reason + " prev=" + previous + " target=" + target + " lastVirtual=" + LastVirtualScene);
             NotifySceneOrEdgeChanged();
         }
 
@@ -374,7 +374,7 @@ namespace PhotonVR.Rendering
                     DeactivateAllVirtualRoots();
                     Shader.SetGlobalFloat(PropGlassBackdropAvailable, 0f);
                     ScheduleBoundarySuppressionForMr();
-                    Debug.Log("[PhotonEnv] Immediate reason=" + reason + " scene=PassthroughMR");
+                    if (VerboseLogs) Debug.Log("[PhotonEnv] Immediate reason=" + reason + " scene=PassthroughMR");
                     NotifySceneOrEdgeChanged();
                     return;
                 }
@@ -400,7 +400,7 @@ namespace PhotonVR.Rendering
                 _hasRenderedVirtual = true;
             }
             Shader.SetGlobalFloat(PropGlassBackdropAvailable, 1f);
-            Debug.Log("[PhotonEnv] Immediate reason=" + reason + " scene=" + target);
+            if (VerboseLogs) Debug.Log("[PhotonEnv] Immediate reason=" + reason + " scene=" + target);
             NotifySceneOrEdgeChanged();
         }
 
@@ -568,6 +568,8 @@ namespace PhotonVR.Rendering
             }
         }
 
+        public static bool VerboseLogs = false;
+
         private void ScheduleBoundarySuppressionForMr()
         {
             StopBoundaryRetry();
@@ -576,7 +578,7 @@ namespace PhotonVR.Rendering
             string reason;
             bool ok = _adapter.TrySetBoundarySuppressed(true, out reason);
             LastBoundaryReason = reason;
-            Debug.Log("[PhotonR3] BoundaryVisibility request=Suppress ok=" + ok + " reason=" + reason + " current=" + _adapter.CurrentBoundaryVisibility);
+            if (VerboseLogs) Debug.Log("[PhotonR3] BoundaryVisibility request=Suppress ok=" + ok + " reason=" + reason + " current=" + _adapter.CurrentBoundaryVisibility);
 
             if (!ok && isActiveAndEnabled && _adapter.Capabilities.IsRealHeadset &&
                 (reason == "XR_BOUNDARY_VISIBILITY_SUPPRESSION_NOT_ALLOWED_META" || reason == "passthrough_not_active"))
@@ -601,7 +603,7 @@ namespace PhotonVR.Rendering
                 LastBoundaryReason = reason;
                 if (ok || attempt == maxAttempts)
                 {
-                    Debug.Log("[PhotonR3] BoundaryVisibility retry=" + attempt + " request=Suppress ok=" + ok + " reason=" + reason + " current=" + _adapter.CurrentBoundaryVisibility);
+                    if (VerboseLogs) Debug.Log("[PhotonR3] BoundaryVisibility retry=" + attempt + " request=Suppress ok=" + ok + " reason=" + reason + " current=" + _adapter.CurrentBoundaryVisibility);
                     _boundaryRetryCoroutine = null;
                     yield break;
                 }
@@ -617,7 +619,7 @@ namespace PhotonVR.Rendering
             string reason;
             bool ok = _adapter.TrySetBoundarySuppressed(false, out reason);
             LastBoundaryReason = reason;
-            Debug.Log("[PhotonR3] BoundaryVisibility request=NotSuppressed trigger=" + triggerReason + " ok=" + ok + " reason=" + reason + " current=" + _adapter.CurrentBoundaryVisibility);
+            if (VerboseLogs) Debug.Log("[PhotonR3] BoundaryVisibility request=NotSuppressed trigger=" + triggerReason + " ok=" + ok + " reason=" + reason + " current=" + _adapter.CurrentBoundaryVisibility);
         }
 
         private void StopBoundaryRetry()

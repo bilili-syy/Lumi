@@ -376,7 +376,6 @@ namespace PhotonVR.Editor
             var btnCurved = advanced.Button("Curved", "曲面屏", 0, .16f, .315f, .06f);
             var btnDanmakuSettings = advanced.Button("DanmakuSettings", "弹幕设置", 0, .08f, .315f, .06f);
             var btnPlaybackSpeed = advanced.Button("PlaybackSpeed", "倍速：1.0×", 0, .04f, .315f, .06f);
-            var btnHandGesture = advanced.Button("HandGesture", "手势控制：开", 0, 0f, .315f, .06f);
             var btnDepth2D3D = advanced.Button("Depth2D3D", "2D转3D：关", 0, -.04f, .315f, .06f);
             var btnDepth3DStrength = advanced.Button("Depth3DStrength", "3D强度：适中", 0, 0, .315f, .06f);
             btnDepth3DStrength.gameObject.SetActive(false);
@@ -738,7 +737,6 @@ namespace PhotonVR.Editor
             scenePickerModal.Configure(scenePickerRoot, btnPickerClose, sceneCardButtons, sceneRings, sceneBadges);
 
             var rayInteractor = sysObj.AddComponent<SpatialRayInteractor>();
-            var handGestureInput = sysObj.AddComponent<XRHandGestureInputSource>();
             var handShader = Shader.Find("PhotonVR/SpatialHandVisual");
             if (handShader == null) throw new System.InvalidOperationException("Missing SpatialHandVisual shader");
             var handVisuals = camOffset.AddComponent<SpatialHandVisualController>();
@@ -812,7 +810,6 @@ namespace PhotonVR.Editor
                 btnPrev, chrome.Play, btnNext, btnMute, btnScaleDown, btnScaleUp, btnRecenter);
             playerCtrl.WireDanmaku(danmakuPanel, btnDanmakuSettings);
             playerCtrl.WireDisplaySettings(displaySettingsPanel, btnDisplaySettings, videoCompCtrl);
-            playerCtrl.WireHandGesture(handGestureInput, btnHandGesture);
             playerCtrl.WirePlaybackSpeed(btnPlaybackSpeed);
             playerCtrl.WireMatting(mattingCtrl, btnMatting);
             playerCtrl.WireDepth3D(depth3DCtrl, btnDepth2D3D, btnDepth3DStrength, btnDepth3DConvergence);

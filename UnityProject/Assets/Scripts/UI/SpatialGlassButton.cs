@@ -19,6 +19,8 @@ namespace PhotonVR.UI
         private static readonly int PropAspectRatio = Shader.PropertyToID("_AspectRatio");
         private static readonly int PropCornerRadius = Shader.PropertyToID("_CornerRadius");
         private static readonly int PropBorderWidth = Shader.PropertyToID("_BorderWidth");
+        private static readonly int PropUseBackdrop = Shader.PropertyToID("_UseBackdrop");
+        private static readonly int PropPlayDome = Shader.PropertyToID("_PlayDome");
 
         private static readonly int PropIconColor = Shader.PropertyToID("_Color");
         private static readonly int PropIconId = Shader.PropertyToID("_IconId");
@@ -53,6 +55,7 @@ namespace PhotonVR.UI
 
         private Material _instanceMat;
         private Material _iconInstanceMat;
+        private bool _canCullTransparentPlate;
         private Vector3 _baseVisualScale = Vector3.one;
         private Vector3 _glyphOrigin;
         private float _scaleFactor = 1f;
@@ -267,6 +270,12 @@ namespace PhotonVR.UI
                 {
                     _instanceMat.renderQueue = renderQueueOverride;
                 }
+                string shName = _instanceMat.shader != null ? _instanceMat.shader.name : string.Empty;
+                bool isSpatialGlass = string.Equals(shName, "PhotonVR/SpatialGlass", StringComparison.Ordinal)
+                    || string.Equals(shName, "PhotonVR/SpatialModalGlass", StringComparison.Ordinal);
+                bool hasBackdrop = _instanceMat.HasProperty(PropUseBackdrop) && _instanceMat.GetFloat(PropUseBackdrop) >= 0.5f;
+                bool hasPlayDome = _instanceMat.HasProperty(PropPlayDome) && _instanceMat.GetFloat(PropPlayDome) >= 0.5f;
+                _canCullTransparentPlate = isSpatialGlass && !hasBackdrop && !hasPlayDome;
                 glassRenderer.sharedMaterial = _instanceMat;
             }
             if (_iconInstanceMat == null && iconRenderer != null && iconRenderer.sharedMaterial != null)
@@ -341,12 +350,28 @@ namespace PhotonVR.UI
             float baseRim = showActiveFill ? .40f : .20f;
             float rimAlpha = borderWidthOverride > 0.0005f ? Mathf.Min(.72f, baseRim + .28f * _hoverLerp) : 0f;
             _instanceMat.SetColor(PropRimColor, UiColor.WithAlpha(UiColor.Rim, rimAlpha));
+
+            if (_canCullTransparentPlate && glassRenderer != null)
+            {
+                bool plateVisible = rimAlpha > 0.0001f || targetTint.a > 0.0001f || _hoverLerp > 0.0001f || _press > 0.0001f;
+                if (glassRenderer.enabled != plateVisible) glassRenderer.enabled = plateVisible;
+            }
         }
 
         private void OnDestroy()
         {
-            if (_instanceMat != null) { Destroy(_instanceMat); _instanceMat = null; }
-            if (_iconInstanceMat != null) { Destroy(_iconInstanceMat); _iconInstanceMat = null; }
+            if (_instanceMat != null)
+            {
+                if (Application.isPlaying) Destroy(_instanceMat);
+                else DestroyImmediate(_instanceMat);
+                _instanceMat = null;
+            }
+            if (_iconInstanceMat != null)
+            {
+                if (Application.isPlaying) Destroy(_iconInstanceMat);
+                else DestroyImmediate(_iconInstanceMat);
+                _iconInstanceMat = null;
+            }
         }
     }
 }

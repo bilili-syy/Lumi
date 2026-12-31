@@ -98,7 +98,7 @@ namespace PhotonVR.Sources
                 else
                 {
                     for (int i = 0; i < response.Videos.Items.Count; i++)
-                        FormatChannelCatalog.ApplyChannelHint(response.Videos.Items[i], formatChannel);
+                        FormatChannelCatalog.MatchAndApplyChannelHint(response.Videos.Items[i], formatChannel);
                 }
             }
             return response.Videos;

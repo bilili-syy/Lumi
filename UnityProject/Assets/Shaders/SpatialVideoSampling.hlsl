@@ -1,5 +1,6 @@
 #ifndef PHOTON_VIDEO_SAMPLING
 #define PHOTON_VIDEO_SAMPLING
+float _PhotonVideoNoMips;
 // Layout values mirror VideoStereoLayout. In mono rendering preview the left eye.
 half3 PhotonVideoCAS(float2 localUV, float2 dx, float2 dy, float sharpness)
 {
@@ -19,17 +20,25 @@ half3 PhotonVideoCAS(float2 localUV, float2 dx, float2 dy, float sharpness)
     float2 margin = .5 * texel;
     if (sbs || tb)
     {
-        // A base-level clamp alone still leaks via trilinear filtering. Bound the footprint
-        // of the coarser participating mip. Never sample a mip whose center texel spans eyes.
-        float2 px = dx * _MainTex_TexelSize.zw, py = dy * _MainTex_TexelSize.zw;
-        float span = exp2(ceil(.5 * log2(max(1.0, max(dot(px,px),dot(py,py))))));
         float axis = sbs ? _MainTex_TexelSize.z : _MainTex_TexelSize.w;
-        if (fmod(axis, 2*span) != 0 || span * 4 >= axis)
+        float span = 1.0;
+        if (_PhotonVideoNoMips >= .5)
         {
+            // Bilinear sampling only needs the base texel guard, even under strong minification.
             dx = dy = 0;
-            span = 1;
         }
-        float pad = (span * .5 + .5 * fmod(axis, 2)) / max(axis,1.0);
+        else
+        {
+            // Bound the coarser trilinear footprint without sampling a mip that spans eyes.
+            float2 px = dx * _MainTex_TexelSize.zw, py = dy * _MainTex_TexelSize.zw;
+            span = exp2(ceil(.5 * log2(max(1.0, max(dot(px,px),dot(py,py))))));
+            if (fmod(axis, 2*span) != 0 || span * 4 >= axis)
+            {
+                dx = dy = 0;
+                span = 1;
+            }
+        }
+        float pad = (span * .5 + .5 * fmod(axis, 2)) / max(axis, 1.0);
         if (sbs) margin.x = pad; else margin.y = pad;
     }
     float2 low = origin + margin, high = origin + scale - margin;

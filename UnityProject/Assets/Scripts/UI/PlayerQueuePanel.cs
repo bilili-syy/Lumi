@@ -377,17 +377,8 @@ namespace PhotonVR.UI
             {
                 var item = batch[i];
                 if (item == null || item.IsLive) continue;
-                bool isMatch = FormatChannelCatalog.MatchesChannel(item, channel);
-                if (channel == FormatChannelId.Flat2DLandscape)
-                {
-                    if (isMatch) matched.Add(item);
-                }
-                else
-                {
-                    FormatChannelCatalog.ApplyChannelHint(item, channel);
-                    if (isMatch) matched.Add(item);
-                    else fallback.Add(item);
-                }
+                if (FormatChannelCatalog.MatchAndApplyChannelHint(item, channel)) matched.Add(item);
+                else if (channel != FormatChannelId.Flat2DLandscape) fallback.Add(item);
             }
             if (fallback.Count > 0) matched.AddRange(fallback);
             return matched;

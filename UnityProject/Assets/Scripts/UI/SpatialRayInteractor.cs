@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using PhotonVR.Core;
 using PhotonVR.Rendering;
+using PhotonVR.XR;
 using UnityEngine;
 using UnityEngine.XR;
 using UnityEngine.XR.Hands;
@@ -36,6 +37,40 @@ namespace PhotonVR.UI
         {
             public bool Trigger, Grip, Bare, WaitForRelease;
             public Ray FilteredRay;
+            public float LastAimValidTime;
+
+            public void ResetAfterLoss()
+            {
+                WaitForRelease |= Trigger || Grip;
+                Trigger = Grip = false;
+                FilteredRay = default;
+                LastAimValidTime = -10f;
+                // Preserve Bare so a returning pinch stays on the release side of hysteresis.
+            }
+
+            private bool UseReleaseThreshold => Bare && (Trigger || WaitForRelease);
+            public bool IsPinchingByGap(float gap) => UseReleaseThreshold ? gap <= .040f : gap < .026f;
+
+            public bool TryAim(bool valid, Ray current, float strength, float now, out Ray ray, out bool pinch)
+            {
+                if (valid)
+                {
+                    ray = FilteredRay = current;
+                    LastAimValidTime = now;
+                    pinch = strength >= (UseReleaseThreshold ? .42f : .72f);
+                    return true;
+                }
+                // Only a real capture may bridge invalid aim. Never synthesize a release from stale strength.
+                if (Bare && Trigger && now - LastAimValidTime <= .12f && FilteredRay.direction != Vector3.zero)
+                {
+                    ray = FilteredRay;
+                    pinch = true;
+                    return true;
+                }
+                ray = default;
+                pinch = false;
+                return false;
+            }
         }
 
         private struct HandSample
@@ -165,6 +200,7 @@ namespace PhotonVR.UI
         private float _twoHandStartScale;
         private Vector3 _twoHandWindowOffset;
 
+        private const float HiddenBarePointerAlpha = .45f;
         private float _pointerVisualAlpha = 1f;
 
 
@@ -175,6 +211,7 @@ namespace PhotonVR.UI
         private float _nextHandProbe;
         internal XRNode PointerHand => _pointerHand;
         public bool IsUsingBareHandPointer { get; private set; }
+        public bool HasVisiblePointerVisuals => (_line != null && _line.enabled) || (_reticleDot != null && _reticleDot.activeSelf);
         // Unlike the activity timer, these exclude bare-hand pinches and include idle tracked controllers.
         internal bool LeftControllerTracked { get; private set; }
         internal bool RightControllerTracked { get; private set; }
@@ -272,14 +309,17 @@ namespace PhotonVR.UI
 
         public void SetPointerVisualAlpha(float alpha)
         {
-            _pointerVisualAlpha = Mathf.Clamp01(alpha);
+            // Apply the floor to the final material colors as well as the HUD fade multiplier.
+            float minimum = IsUsingBareHandPointer && _hudVisibility != null && _hudVisibility.IsHidden
+                ? HiddenBarePointerAlpha : 0f;
+            _pointerVisualAlpha = Mathf.Max(minimum, Mathf.Clamp01(alpha));
             if (_lineMat != null)
             {
-                _lineMat.color = UiColor.WithAlpha(UiColor.Pointer, UiColor.Pointer.a * _pointerVisualAlpha);
+                _lineMat.color = UiColor.WithAlpha(UiColor.Pointer, Mathf.Max(minimum, UiColor.Pointer.a * _pointerVisualAlpha));
             }
             if (_reticleMat != null)
             {
-                _reticleMat.color = UiColor.WithAlpha(UiColor.Reticle, UiColor.Reticle.a * _pointerVisualAlpha);
+                _reticleMat.color = UiColor.WithAlpha(UiColor.Reticle, Mathf.Max(minimum, UiColor.Reticle.a * _pointerVisualAlpha));
             }
             if (_pointerVisualAlpha <= 0.005f && !IsModalOpen())
             {
@@ -462,13 +502,18 @@ namespace PhotonVR.UI
                     if (_pointerHand == XRNode.LeftHand && !left.Valid) _pointerHand = XRNode.RightHand;
                 }
                 primary = _pointerHand == XRNode.LeftHand ? left : right;
-                IsUsingBareHandPointer = primary.Valid && primary.Bare;
+                bool barePointer = primary.Valid && primary.Bare;
+                if (barePointer != IsUsingBareHandPointer)
+                {
+                    IsUsingBareHandPointer = barePointer;
+                    if (_hudVisibility != null) SetPointerVisualAlpha(_hudVisibility.CurrentAlpha);
+                }
             }
             else
             {
                 if (IsUsingBareHandPointer || Application.platform == RuntimePlatform.Android || mainCamera == null)
                 {
-                    _waitReleaseAfterTrackingLoss = IsUsingBareHandPointer || Application.platform == RuntimePlatform.Android;
+                    _waitReleaseAfterTrackingLoss |= IsAnyTriggerHeld || IsAnyGripHeld || IsDraggingActive;
                     ClearLostPointer();
                     return;
                 }
@@ -495,8 +540,9 @@ namespace PhotonVR.UI
 
             IsAnyTriggerHeld = anyTrigHeld;
             IsAnyGripHeld = anyGripHeld;
-            if (hasXr && (anyTrigHeld || anyGripHeld || _mode != InteractionMode.None || _modalDragBar != null ||
-                (left.Valid && Mathf.Abs(left.StickY) > 0.20f) || (right.Valid && Mathf.Abs(right.StickY) > 0.20f)))
+            bool ControllerActive(HandSample hand) => hand.Valid && !hand.Bare &&
+                (hand.TrigHeld || hand.GripHeld || Mathf.Abs(hand.StickY) > .20f || IsDraggingActive || _modalDragBar != null);
+            if (ControllerActive(left) || ControllerActive(right))
             {
                 _lastControllerActivityTime = Time.unscaledTime;
             }
@@ -591,9 +637,13 @@ namespace PhotonVR.UI
             bool anyGripDown = (right.Valid && right.GripDown) || (left.Valid && left.GripDown);
             if (_hudVisibility != null)
             {
+                bool wasHidden = _hudVisibility.IsHiddenOrFadingOut;
                 bool swallowedByWake = _hudVisibility.EvaluateWakeBeforeRaycast(anyTrigDown, anyTrigHeld);
                 if (swallowedByWake)
                 {
+                    // Trigger wakes bypass MinimalPlayerController.WakeHud. Anchor just once on the transition.
+                    if (wasHidden && anyTrigDown && !_hudVisibility.IsHiddenOrFadingOut && InPanorama)
+                        Panorama.AnchorHud();
                     if (anyTrigDown && hasXr) SendHaptic(primary.Device, UiHaptics.Subtle);
                     if (hasXr && _pointerVisualAlpha > 0.02f)
                     {
@@ -615,7 +665,14 @@ namespace PhotonVR.UI
                     UpdateHoveredGrabBar(null);
                     _hoveredCorner = null;
                     UpdateCornerHints(false);
-                    HidePointerVisuals();
+                    if (hasXr && primary.Valid && primary.Bare)
+                    {
+                        // The final HUD fade delta may be too small to trigger another alpha update.
+                        if (_pointerVisualAlpha < HiddenBarePointerAlpha) SetPointerVisualAlpha(HiddenBarePointerAlpha);
+                        DrawRay(primary.Ray, HiddenPointerEnd(primary.Ray), false);
+                    }
+                    else
+                        HidePointerVisuals();
                     return;
                 }
             }
@@ -1299,6 +1356,18 @@ namespace PhotonVR.UI
             }
         }
 
+        private Vector3 HiddenPointerEnd(Ray ray)
+        {
+            if (InPanorama)
+            {
+                if (Panorama.TryGetSurfacePoint(ray, out Vector3 point)) return point;
+            }
+            else if (screenController != null && screenController.ScreenQuadTransform != null &&
+                     screenController.ScreenQuadTransform.TryGetComponent<Collider>(out var screen) &&
+                     screen.Raycast(ray, out var hit, maxRayDistance)) return hit.point;
+            return ray.GetPoint(2f);
+        }
+
         private void DrawRay(Ray ray, Vector3 endPoint, bool showReticleInteractive)
         {
             if (_line != null)
@@ -1325,6 +1394,7 @@ namespace PhotonVR.UI
             if (TryGetHandDevice(node, buf, out var device, out var pose))
             {
                 state.FilteredRay = default;
+                state.LastAimValidTime = float.NegativeInfinity;
                 sample.Device = device;
                 sample.Ray = WorldRay(origin, pose.position, pose.rotation * Vector3.forward);
                 trigger = IsTriggerPressed(device, state.Trigger && !state.Bare);
@@ -1337,7 +1407,7 @@ namespace PhotonVR.UI
             }
             else
             {
-                state = new HandState { WaitForRelease = state.Trigger || state.Grip || state.WaitForRelease };
+                state.ResetAfterLoss();
                 return sample;
             }
 
@@ -1370,39 +1440,46 @@ namespace PhotonVR.UI
         private bool TrySampleBareHand(XRNode node, Transform origin, ref HandState state, out Ray ray, out bool pinch)
         {
             bool left = node == XRNode.LeftHand;
-            bool held = state.Bare && state.Trigger;
-            var aim = left ? MetaAimHand.left : MetaAimHand.right;
-            const MetaAimFlags required = MetaAimFlags.Computed | MetaAimFlags.Valid;
-            if (aim != null && aim.added && aim.isTracked.isPressed && ((MetaAimFlags)aim.aimFlags.ReadValue() & required) == required)
-            {
-                ray = WorldRay(origin, aim.devicePosition.ReadValue(), aim.deviceRotation.ReadValue() * Vector3.forward);
-                pinch = aim.pinchStrengthIndex.ReadValue() >= (held ? .45f : .72f);
-                state.FilteredRay = default;
-                return true;
-            }
-
             ray = default;
             pinch = false;
-            if (mainCamera == null) return false;
-            if (_hands == null || !_hands.running)
+            float now = Time.unscaledTime;
+            var aim = left ? MetaAimHand.left : MetaAimHand.right;
+            bool hasAim = aim != null && aim.added;
+            if ((_hands == null || !_hands.running) && (hasAim || now >= _nextHandProbe))
             {
-                if (Time.unscaledTime < _nextHandProbe) return false;
-                _nextHandProbe = Time.unscaledTime + .5f;
+                _nextHandProbe = now + .5f;
                 SubsystemManager.GetSubsystems(_handSubsystems);
                 _hands = _handSubsystems.Find(s => s.running);
-                if (_hands == null) return false;
             }
-            XRHand hand = left ? _hands.leftHand : _hands.rightHand;
-            if (!hand.isTracked || !hand.GetJoint(XRHandJointID.Wrist).TryGetPose(out Pose wrist) ||
-                !hand.GetJoint(XRHandJointID.IndexProximal).TryGetPose(out Pose index) ||
+            bool hasHands = _hands != null && _hands.running;
+            XRHand hand = hasHands ? (left ? _hands.leftHand : _hands.rightHand) : default;
+            // Aim is driven by XRHandSubsystem. Its last sample can outlive both tracking and the subsystem.
+            if (!hasHands || !hand.isTracked)
+            {
+                state.ResetAfterLoss();
+                return false;
+            }
+
+            if (hasAim)
+            {
+                MetaAimFlags flags = (MetaAimFlags)aim.aimFlags.ReadValue();
+                if ((flags & MetaAimFlags.SystemGesture) != 0 || !aim.isTracked.isPressed ||
+                    (flags & MetaAimFlags.Computed) == 0) return false;
+                bool valid = (flags & MetaAimFlags.Valid) != 0;
+                Ray current = valid ? WorldRay(origin, aim.devicePosition.ReadValue(), aim.deviceRotation.ReadValue() * Vector3.forward) : default;
+                return state.TryAim(valid, current, valid ? aim.pinchStrengthIndex.ReadValue() : 0f, now, out ray, out pinch);
+            }
+
+            state.LastAimValidTime = float.NegativeInfinity;
+            if (mainCamera == null || !hand.GetJoint(XRHandJointID.Wrist).TryGetPose(out Pose wrist) ||
                 !hand.GetJoint(XRHandJointID.IndexTip).TryGetPose(out Pose tip) ||
                 !hand.GetJoint(XRHandJointID.ThumbTip).TryGetPose(out Pose thumb)) return false;
 
             Vector3 palm = hand.GetJoint(XRHandJointID.Palm).TryGetPose(out Pose center)
-                ? center.position : (wrist.position + index.position) * .5f;
-            Vector3 anchor = Vector3.Lerp(palm, index.position, .65f);
+                ? center.position : wrist.position;
+            Vector3 anchor = Vector3.Lerp(wrist.position, palm, .75f);
             Transform head = mainCamera.transform;
-            Vector3 shoulder = head.position + head.right * (left ? -.16f : .16f) - Vector3.up * .18f;
+            Vector3 shoulder = head.position + head.right * (left ? -.16f : .16f) - head.up * .18f;
             Vector3 start = origin != null ? origin.TransformPoint(anchor) : anchor;
             Vector3 direction = (start - shoulder).normalized;
             if (direction.sqrMagnitude < .5f) return false;
@@ -1410,7 +1487,7 @@ namespace PhotonVR.UI
             ray = state.FilteredRay = new Ray(Vector3.Lerp(state.FilteredRay.origin, start, blend),
                 Vector3.Lerp(state.FilteredRay.direction, direction, blend));
             float gap = Vector3.Distance(tip.position, thumb.position);
-            pinch = held ? gap <= .040f : gap < .026f;
+            pinch = state.IsPinchingByGap(gap);
             return true;
         }
 
@@ -1425,28 +1502,37 @@ namespace PhotonVR.UI
             _reticleDot.SetActive(true);
         }
 
+        private readonly RaycastHit[] _modalHitBuffer = new RaycastHit[32];
+
         private bool TryRaycastModalOnly(Ray ray, Transform modalRoot, out RaycastHit bestHit)
         {
             bestHit = default(RaycastHit);
-            RaycastHit[] hits = Physics.RaycastAll(ray, maxRayDistance);
-            if (hits == null || hits.Length == 0) return false;
+            int hitCount = Physics.RaycastNonAlloc(ray, _modalHitBuffer, maxRayDistance);
+            if (hitCount <= 0) return false;
+
+            // If the fixed non-alloc buffer saturates, fall back to RaycastAll so no modal hit is silently dropped.
+            RaycastHit[] hits = hitCount >= _modalHitBuffer.Length
+                ? Physics.RaycastAll(ray, maxRayDistance)
+                : _modalHitBuffer;
+            int count = ReferenceEquals(hits, _modalHitBuffer) ? hitCount : (hits != null ? hits.Length : 0);
 
             float bestDist = float.MaxValue;
             bool found = false;
-            for (int i = 0; i < hits.Length; i++)
+            for (int i = 0; i < count; i++)
             {
-                Collider col = hits[i].collider;
+                RaycastHit candidate = hits[i];
+                Collider col = candidate.collider;
                 if (col == null || !col.transform.IsChildOf(modalRoot)) continue;
                 bool body = _comments != null && _comments.IsViewportCollider(col);
-                if (body && !_comments.Viewport.rect.Contains(_comments.Viewport.InverseTransformPoint(hits[i].point))) continue;
+                if (body && !_comments.Viewport.rect.Contains(_comments.Viewport.InverseTransformPoint(candidate.point))) continue;
                 // The card's thick backdrop extends in front of the text canvas.
                 bool button = col.GetComponentInParent<SpatialGlassButton>() != null;
                 float bias = button ? (body ? -.04f : -.02f) : body ? -.02f : 0f;
-                float score = hits[i].distance + bias;
+                float score = candidate.distance + bias;
                 if (score < bestDist)
                 {
                     bestDist = score;
-                    bestHit = hits[i];
+                    bestHit = candidate;
                     found = true;
                 }
             }
@@ -1460,10 +1546,10 @@ namespace PhotonVR.UI
 
         internal static bool TryGetHandDevice(XRNode node, List<InputDevice> buf, out InputDevice dev, out Pose pose)
         {
-            buf.Clear();
-            InputDevices.GetDevicesAtXRNode(node, buf);
-            foreach (var candidate in buf)
+            IReadOnlyList<InputDevice> devices = XRInputDeviceCache.GetDevices(node);
+            for (int i = 0; i < devices.Count; i++)
             {
+                InputDevice candidate = devices[i];
                 if (!IsTrackedController(candidate)) continue;
                 if (!candidate.TryGetFeatureValue(UsagePointerPosition, out Vector3 pos) ||
                     !candidate.TryGetFeatureValue(UsagePointerRotation, out Quaternion rot) || pos.sqrMagnitude < .0001f)

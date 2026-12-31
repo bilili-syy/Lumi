@@ -14,6 +14,73 @@ namespace PhotonVR.Tests.Playback
         private const BindingFlags HiddenStatic = BindingFlags.Static | BindingFlags.NonPublic;
         private const BindingFlags HiddenInstance = BindingFlags.Instance | BindingFlags.NonPublic;
 
+        [TestCase("content://test/1", "HTTP 404", PlaybackErrorKind.FileCorrupted, "本地视频读取失败，请重新导入")]
+        [TestCase("file:///video.mp4", "permission denied", PlaybackErrorKind.FileCorrupted, "本地视频读取失败，请重新导入")]
+        [TestCase("/storage/video.mp4", "not found", PlaybackErrorKind.FileCorrupted, "本地视频读取失败，请重新导入")]
+        [TestCase("https://media/test?format=mp4", "HTTP 404 not found", PlaybackErrorKind.NetworkError, UiStrings.PlaybackFailed)]
+        [TestCase("http://media/test", "403 permission denied", PlaybackErrorKind.NetworkError, UiStrings.PlaybackFailed)]
+        [TestCase("https://media/test", "codec network timeout", PlaybackErrorKind.NetworkError, UiStrings.PlaybackFailed)]
+        [TestCase("https://media/test", "DNS name resolution failed", PlaybackErrorKind.NetworkError, UiStrings.PlaybackFailed)]
+        [TestCase("https://media/test", "decoder init: HTTP 503", PlaybackErrorKind.NetworkError, UiStrings.PlaybackFailed)]
+        [TestCase("https://media/test", "codec fail: socket timed out", PlaybackErrorKind.NetworkError, UiStrings.PlaybackFailed)]
+        [TestCase("https://media/test", "no suitable decoder", PlaybackErrorKind.UnsupportedFormat, "该视频编码或分辨率暂不支持播放")]
+        [TestCase("file:///video.mp4", "format profile level resolution", PlaybackErrorKind.FileCorrupted, UiStrings.PlaybackFailed)]
+        [TestCase("https://media/test", "decoder profile not supported", PlaybackErrorKind.UnsupportedFormat, "该视频编码或分辨率暂不支持播放")]
+        [TestCase("content://test/1", "decoder transient failure", PlaybackErrorKind.FileCorrupted, UiStrings.PlaybackFailed)]
+        public void VideoErrorUsesResolvedSourceBeforeCancellation(string uri, string message, PlaybackErrorKind expected, string hint)
+        {
+            var host = new GameObject("VideoError");
+            try
+            {
+                var backend = host.AddComponent<UnityVideoPlayerBackend>();
+                var type = typeof(UnityVideoPlayerBackend);
+                string bound = uri.StartsWith("content://", StringComparison.Ordinal) ? "http://127.0.0.1:8888/media/token/id" : uri;
+                type.GetField("_resolvedPlayUri", HiddenInstance).SetValue(backend, uri);
+                type.GetField("_boundTargetUrl", HiddenInstance).SetValue(backend, bound);
+                type.GetField("_activeRequestId", HiddenInstance).SetValue(backend, 1L);
+                PlaybackErrorKind kind = PlaybackErrorKind.None;
+                string actual = null;
+                backend.PlaybackFailed += (_, failure, text) => { kind = failure; actual = text; };
+                UnityEngine.TestTools.LogAssert.Expect(LogType.Warning, "[UnityVideoPlayerBackend] VideoPlayer error: " + hint + " req=1");
+                type.GetMethod("OnVideoError", HiddenInstance).Invoke(backend, new object[] { null, message + " " + bound });
+                Assert.AreEqual(expected, kind);
+                Assert.AreEqual(hint, actual);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(host); }
+        }
+
+        [Test]
+        public void UnknownDecoderSizeAllocatesFallbackWithoutReportingPortraitGeometry()
+        {
+            var host = new GameObject("UnknownVideoSize");
+            var backend = host.AddComponent<UnityVideoPlayerBackend>();
+            var source = host.GetComponent<UnityEngine.Video.VideoPlayer>();
+            var type = typeof(UnityVideoPlayerBackend);
+            try
+            {
+                source.source = UnityEngine.Video.VideoSource.Url;
+                source.url = "file:///unknown.mp4";
+                Assert.IsTrue(source.width == 0 || source.height == 0);
+                type.GetField("_boundTargetUrl", HiddenInstance).SetValue(backend, source.url);
+                type.GetField("_activeRequestId", HiddenInstance).SetValue(backend, 1L);
+                type.GetField("_preparing", HiddenInstance).SetValue(backend, true);
+                bool geometryReported = false, prepared = false;
+                backend.VideoGeometryReady += (id, w, h, rotation, par) => geometryReported = true;
+                backend.Prepared += id => prepared = true;
+                type.GetMethod("OnVideoPrepared", HiddenInstance).Invoke(backend, new object[] { source });
+                Assert.IsTrue(prepared);
+                Assert.IsFalse(geometryReported);
+                Assert.AreEqual(1080, source.targetTexture.width);
+                Assert.AreEqual(1920, source.targetTexture.height);
+            }
+            finally
+            {
+                source.targetTexture = null;
+                UnityEngine.Object.DestroyImmediate(backend.OutputTexture);
+                UnityEngine.Object.DestroyImmediate(host);
+            }
+        }
+
         private static string Key(string secUid, bool legacy = false)
         {
             var name = legacy ? "ComputeLegacyHash128IdentityKey" : "ComputeLocalIdentityKey";

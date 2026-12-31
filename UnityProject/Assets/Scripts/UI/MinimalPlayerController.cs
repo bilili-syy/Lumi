@@ -535,7 +535,6 @@ namespace PhotonVR.UI
                 }
 
                 BindGlassButtonEvents();
-                InitializeHandGesture();
                 if (mainCamera != null)
                 {
                     Transform origin = mainCamera.transform.parent;
@@ -738,10 +737,15 @@ namespace PhotonVR.UI
                     hudVisible, modalOpen || _uiStack.Count > 0);
                 ambientSampler?.SetEnvironmentExposure(exposure);
             }
-            bool overlayVisible = modalOpen || (screenController != null && screenController.IsSubtleLoadingVisible)
+            bool anyModalSurfaceOpen = modalOpen || (queuePanel != null && queuePanel.isActiveAndEnabled) || _uiStack.Count > 0;
+            bool overlayVisible = anyModalSurfaceOpen || (screenController != null && screenController.IsSubtleLoadingVisible)
                 || (toastBannerRoot != null && toastBannerRoot.activeSelf)
                 || (errorBannerRoot != null && errorBannerRoot.activeSelf);
-            PhotonFrostedGlassFeature.IsHudLayerVisible = hudVisible || overlayVisible || (playbackToast != null && playbackToast.IsVisible);
+            bool hudLayerVisible = hudVisible || overlayVisible || (playbackToast != null && playbackToast.IsVisible);
+            PhotonFrostedGlassFeature.IsHudLayerVisible = hudLayerVisible;
+            PhotonFrostedGlassFeature.IsModalLayerVisible = anyModalSurfaceOpen;
+            PhotonFrostedGlassFeature.IsPointerOnlyVisible = !hudLayerVisible && rayInteractor != null &&
+                rayInteractor.IsUsingBareHandPointer && rayInteractor.HasVisiblePointerVisuals;
             if (hudVisibility != null) hudVisibility.UpdateGlassCaptureGlobal(overlayVisible);
 
             bool ready = _refreshRateController != null && _refreshRateController.IsSessionReady && _prevUserPresent;
@@ -814,7 +818,6 @@ namespace PhotonVR.UI
             PollHeadsetPresence();
             PollKeyboardInput();
             PollXRControllerInput();
-            TickHandGesture();
             TickDepth3D();
             TickMatting();
             UpdateHudAutoHide();
@@ -1154,11 +1157,11 @@ namespace PhotonVR.UI
 
         private static InputDevice ReadController(XRNode node, List<InputDevice> devices, out Vector2 stick)
         {
-            devices.Clear();
-            InputDevices.GetDevicesAtXRNode(node, devices);
+            IReadOnlyList<InputDevice> cached = XRInputDeviceCache.GetDevices(node);
             stick = Vector2.zero;
-            foreach (var device in devices)
+            for (int i = 0; i < cached.Count; i++)
             {
+                InputDevice device = cached[i];
                 if (!SpatialRayInteractor.IsTrackedController(device)) continue;
                 device.TryGetFeatureValue(CommonUsages.primary2DAxis, out stick);
                 return device;
@@ -1188,7 +1191,6 @@ namespace PhotonVR.UI
             {
                 if (stick != Vector2.zero)
                 {
-                    NotifyExternalGestureSuppression();
                     panorama.Rotate(stick * (32f * Time.unscaledDeltaTime));
                 }
                 return;
@@ -1203,7 +1205,6 @@ namespace PhotonVR.UI
                 if (!(duration > 0)) return;
                 double target = Math.Max(0, Math.Min(duration, videoBackend.CurrentTimeSeconds + step));
                 _nextStickSeek = Time.unscaledTime + .35f;
-                NotifyExternalGestureSuppression();
                 depth3DController?.InvalidateDepth("stick_seek");
                 mattingController?.InvalidateMatte("seek");
                 _session.Seek(target);
@@ -1211,8 +1212,8 @@ namespace PhotonVR.UI
                 return;
             }
             InputSwipeCommand cmd = _inputResolver.EvaluateVerticalStick(stick.y);
-            if (cmd == InputSwipeCommand.NextVideo) { NotifyExternalGestureSuppression(); TriggerNextVideo(); }
-            else if (cmd == InputSwipeCommand.PreviousVideo) { NotifyExternalGestureSuppression(); TriggerPreviousVideo(); }
+            if (cmd == InputSwipeCommand.NextVideo) TriggerNextVideo();
+            else if (cmd == InputSwipeCommand.PreviousVideo) TriggerPreviousVideo();
         }
 
         private void PollXRControllerInput()
@@ -1239,13 +1240,12 @@ namespace PhotonVR.UI
             _prevRightPrimary = primary;
             _prevRightSecondary = secondary;
 
-            if (secondaryPressed) { NotifyExternalGestureSuppression(); HandlePanelBack(); }
+            if (secondaryPressed) HandlePanelBack();
             else if ((browsing || commentOpen) && !loginModalOpen && !UpdateOpen)
             {
                 if (Mathf.Abs(activeStick.y) > UiInput.StickThreshold && _commentScrollCooldown <= 0f &&
                     (rayInteractor == null || !rayInteractor.IsInteracting))
                 {
-                    NotifyExternalGestureSuppression();
                     int direction = activeStick.y < 0 ? 1 : -1;
                     if (browsing) queuePanel.Turn(direction);
                     else commentDrawer.Scroll(direction * 2);
@@ -1255,7 +1255,7 @@ namespace PhotonVR.UI
             else if (!anyModalOpen && _openTools == null && !_inputResolver.IsWaitingForReleaseAfterModal)
             {
                 HandlePlaybackStick(activeStick);
-                if (primaryPressed) { NotifyExternalGestureSuppression(); ToggleEnvironment(); }
+                if (primaryPressed) ToggleEnvironment();
             }
 
             if (!left.isValid)
@@ -1277,12 +1277,10 @@ namespace PhotonVR.UI
                 // X always toggles Login modal (closes comments mutually exclusively)
                 if (xPressed)
                 {
-                    NotifyExternalGestureSuppression();
                     ToggleQrLoginPanel();
                 }
                 else if (!anyModalOpen && !_inputResolver.IsWaitingForReleaseAfterModal && yPressed)
                 {
-                    NotifyExternalGestureSuppression();
                     WakeHud();
                     CycleSource();
                 }
@@ -1295,7 +1293,6 @@ namespace PhotonVR.UI
                     if (!_leftStickHoldTriggered)
                     {
                         _leftStickHoldTriggered = true;
-                        NotifyExternalGestureSuppression();
                         if (UpdateOpen) updateModal.Show(mainCamera, _updates.Snapshot);
                         else if (loginModalOpen) qrLoginController.RecenterModal();
                         else if (pickerOpen) scenePickerModal.RecenterPanel();
@@ -1322,9 +1319,8 @@ namespace PhotonVR.UI
         {
             if (_session == null || _xrAdapter == null || !_xrAdapter.Capabilities.IsRealHeadset) return;
 
-            _headDevices.Clear();
-            InputDevices.GetDevicesAtXRNode(XRNode.Head, _headDevices);
-            if (_headDevices.Count > 0 && _headDevices[0].TryGetFeatureValue(CommonUsages.userPresence, out bool present))
+            IReadOnlyList<InputDevice> headDevices = XRInputDeviceCache.GetDevices(XRNode.Head);
+            if (headDevices.Count > 0 && headDevices[0].TryGetFeatureValue(CommonUsages.userPresence, out bool present))
             {
                 if (present != _prevUserPresent)
                 {
@@ -1368,7 +1364,11 @@ namespace PhotonVR.UI
         {
             _focusLost = !hasFocus;
             if (_focusLost) _systemRecenter.Reset();
-            if (hasFocus) ResumeUpdateAuthorization();
+            if (hasFocus)
+            {
+                XRInputDeviceCache.Invalidate();
+                ResumeUpdateAuthorization();
+            }
             if (!hasFocus)
             {
                 CancelPreload();
@@ -1397,6 +1397,7 @@ namespace PhotonVR.UI
                 if (environmentController != null) environmentController.OnAppLifecycleChanged(!pauseStatus);
                 NotifyDisplayAppPauseChanged(pauseStatus);
                 if (pauseStatus) _displayWasReady = false;
+                else XRInputDeviceCache.Invalidate();
                 if (!pauseStatus && _session != null)
                 {
                     PanelSpatialHandoffState panelHandoff;
@@ -1481,7 +1482,6 @@ namespace PhotonVR.UI
 
         private void OnVideoTap()
         {
-            NotifyExternalGestureSuppression();
             if (hudVisibility != null && (hudVisibility.IsHiddenOrFadingOut || hudVisibility.IsSwallowingWakeTrigger)) return;
             if (_session == null || IsModalOpen || _openTools != null || screenController == null || !screenController.CanAcceptVideoSwipe) return;
             PlaybackState state = _session.State;
@@ -1500,7 +1500,6 @@ namespace PhotonVR.UI
 
         private void OnVideoSwipe(int direction)
         {
-            NotifyExternalGestureSuppression();
             if (direction > 0) TriggerNextVideo();
             else TriggerPreviousVideo();
         }
@@ -1612,7 +1611,7 @@ namespace PhotonVR.UI
         {
             RestoreFormat(item);
             ApplyProjection(item);
-            if (!_keepHudHiddenForGesture && item != null && !item.HasManualFormat && item.FormatConfidence == FormatConfidence.Medium &&
+            if (item != null && !item.HasManualFormat && item.FormatConfidence == FormatConfidence.Medium &&
                 !string.IsNullOrEmpty(item.Id) && _formatHints.Add(item.Id))
                 ShowToast(item.FormatBadge + "，可在「投影与立体」中切换");
             if (ambientSampler != null)
@@ -2267,6 +2266,12 @@ namespace PhotonVR.UI
         {
             if (hudVisibility != null)
             {
+                bool wasHidden = hudVisibility.IsHiddenOrFadingOut;
+                bool canReanchor = !(rayInteractor != null && (rayInteractor.IsInteracting || rayInteractor.IsHoveringInteractiveUi))
+                    && _openTools == null && !IsModalOpen;
+                if (InPanorama && !string.Equals(reason, "toast", StringComparison.Ordinal) && canReanchor &&
+                    (wasHidden || panorama.HudOutsideView))
+                    panorama.AnchorHud();
                 hudVisibility.NotifyExplicitActivity(reason);
             }
         }
@@ -2275,8 +2280,6 @@ namespace PhotonVR.UI
         {
             if (nowVisible)
             {
-                _keepHudHiddenForGesture = false;
-                if (InPanorama) panorama.AnchorHud();
                 if (_hudStateDirty)
                 {
                     RefreshHudState(forceSync: true);
@@ -2376,8 +2379,6 @@ namespace PhotonVR.UI
                           || _session == null
                           || _session.State != PlaybackState.Playing;
 
-            // A pause or a new video's preparation normally keeps the controls visible.
-            if (_keepHudHiddenForGesture && hudVisibility.IsHiddenOrFadingOut && !forceWake) keepAwake = false;
             hudVisibility.SetModalOverlayActive(anyModalOpen);
             hudVisibility.TickVisibility(keepAwake, forceWake, Time.unscaledDeltaTime);
 
@@ -2816,7 +2817,6 @@ namespace PhotonVR.UI
                 btnImmersive.IsActive = _manualImmersiveActive;
                 btnImmersive.SetLabel(_manualImmersiveActive ? "退出沉浸" : "沉浸观看");
             }
-            RefreshHandGestureButton();
             RefreshDepth3DButton();
 
             if (btnLogin != null && DouyinMediaSource.IsNativeBridgeAvailable)
@@ -2931,9 +2931,10 @@ namespace PhotonVR.UI
             if (hudVisibility != null) hudVisibility.VisibilityChanged -= OnHudVisibilityChanged;
             if (environmentController != null) environmentController.SceneOrEdgeChanged -= OnEnvironmentOrEdgeChanged;
             PhotonFrostedGlassFeature.IsHudLayerVisible = true;
+            PhotonFrostedGlassFeature.IsModalLayerVisible = true;
+            PhotonFrostedGlassFeature.IsPointerOnlyVisible = false;
             if (videoCompositionController != null) videoCompositionController.StateChanged -= OnVideoSamplingPathChanged;
             if (videoBackend != null) videoBackend.RenderTextureChanged -= OnRenderTextureChanged;
-            DisposeHandGesture();
             DisposeDepth3D();
             DisposeMatting();
             DisposeDisplaySystems();

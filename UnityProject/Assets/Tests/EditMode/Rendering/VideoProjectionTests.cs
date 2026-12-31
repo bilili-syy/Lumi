@@ -106,20 +106,84 @@ namespace PhotonVR.Tests.Rendering
             Assert.AreEqual(9f/16f, item.GetDisplayAspectRatio(), 1e-5f);
         }
 
-        [TestCase(false, false)]
-        [TestCase(false, true)]
-        [TestCase(true, false)]
-        [TestCase(true, true)]
-        public void PackedEyeCas_AllPixelsStayInsideEye(bool vertical, bool swap)
+        [TestCase(false)]
+        [TestCase(true)]
+        public void PointerOnlyPassDrawsLayerFiveWithoutIntermediateTexture(bool backdrop)
+        {
+            const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var featureType = typeof(SpatialPanoramaDomeController).Assembly.GetType("PhotonVR.Rendering.PhotonFrostedGlassFeature");
+            var hud = featureType.GetProperty("IsHudLayerVisible");
+            var pointer = featureType.GetProperty("IsPointerOnlyVisible");
+            object oldHud = hud.GetValue(null), oldPointer = pointer.GetValue(null);
+            float oldBackdrop = Shader.GetGlobalFloat("_PhotonGlassBackdropAvailable");
+            float oldCapture = Shader.GetGlobalFloat("_PhotonGlassCaptureEnabled");
+            var camera = new GameObject("PointerProbe").AddComponent<Camera>();
+            var marker = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            var mat = new Material(Shader.Find("Universal Render Pipeline/Unlit"));
+            var target = RenderTexture.GetTemporary(65, 65, 24, RenderTextureFormat.ARGB32);
+            try
+            {
+                camera.enabled = false;
+                camera.clearFlags = CameraClearFlags.SolidColor;
+                camera.backgroundColor = Color.black;
+                camera.cullingMask = 1 << 5;
+                camera.targetTexture = target;
+                camera.transform.position = Vector3.up * 1000f;
+                marker.layer = 5;
+                marker.transform.position = camera.transform.position + Vector3.forward;
+                marker.GetComponent<Renderer>().sharedMaterial = mat;
+                hud.SetValue(null, false);
+                pointer.SetValue(null, true);
+                Shader.SetGlobalFloat("_PhotonGlassBackdropAvailable", backdrop ? 1 : 0);
+                Shader.SetGlobalFloat("_PhotonGlassCaptureEnabled", 1);
+                byte ReadCenter(int queue)
+                {
+                    mat.renderQueue = queue;
+                    camera.Render();
+                    var read = AsyncGPUReadback.Request(target, 0, TextureFormat.RGBA32);
+                    read.WaitForCompletion();
+                    Assert.IsFalse(read.hasError);
+                    return read.GetData<Color32>()[32 * 65 + 32].r;
+                }
+                Assert.Less(ReadCenter(UiLayer.HudControl), 5, "Hidden controls must stay hidden");
+                Assert.Greater(ReadCenter(UiLayer.Pointer), 240);
+                Assert.Greater(ReadCenter(UiLayer.Reticle), 240);
+                var feature = Array.Find(Resources.FindObjectsOfTypeAll(featureType), obj =>
+                    featureType.GetField("_pass", hidden).GetValue(obj) != null);
+                Assert.IsNotNull(feature);
+                var pass = featureType.GetField("_pass", hidden).GetValue(feature);
+                Assert.AreEqual(false, pass.GetType().GetProperty("requiresIntermediateTexture").GetValue(pass));
+                pointer.SetValue(null, false);
+                Assert.Less(ReadCenter(UiLayer.Pointer), 5);
+            }
+            finally
+            {
+                hud.SetValue(null, oldHud);
+                pointer.SetValue(null, oldPointer);
+                Shader.SetGlobalFloat("_PhotonGlassBackdropAvailable", oldBackdrop);
+                Shader.SetGlobalFloat("_PhotonGlassCaptureEnabled", oldCapture);
+                camera.targetTexture = null;
+                RenderTexture.ReleaseTemporary(target);
+                Object.DestroyImmediate(marker);
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(camera.gameObject);
+            }
+        }
+
+        [Test]
+        public void PackedEyeCas_AllPixelsStayInsideEye([Values] bool vertical, [Values] bool swap, [Values] bool noMips)
         {
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null) Assert.Ignore("Requires GPU");
-            var source = new Texture2D(64,64,TextureFormat.RGBA32,true,true) { filterMode = FilterMode.Trilinear, wrapMode = TextureWrapMode.Clamp };
+            float oldNoMips = Shader.GetGlobalFloat("_PhotonVideoNoMips");
+            var source = new Texture2D(64,64,TextureFormat.RGBA32,!noMips,true)
+                { filterMode = noMips ? FilterMode.Bilinear : FilterMode.Trilinear, wrapMode = TextureWrapMode.Clamp };
             var mat = new Material(Shader.Find(VideoIntermediateBlitPass.ShaderName));
             var prev = RenderTexture.active;
             try
             {
+                Shader.SetGlobalFloat("_PhotonVideoNoMips", noMips ? 1f : 0f);
                 for (int y=0;y<64;y++) for (int x=0;x<64;x++) source.SetPixel(x,y,(vertical ? y>=32 : x<32) ? Color.red : Color.blue);
-                source.Apply(true);
+                source.Apply(!noMips);
                 mat.SetFloat("_StereoLayout", vertical ? 3 : 2); mat.SetFloat("_SwapEyes", swap ? 1 : 0);
                 mat.SetFloat("_Sharpness",1); mat.SetFloat("_BakeAlphaMask",0);
                 foreach (int size in new[]{128,16,7})
@@ -136,7 +200,12 @@ namespace PhotonVR.Tests.Rendering
                     finally { RenderTexture.active=prev; RenderTexture.ReleaseTemporary(rt); }
                 }
             }
-            finally { Object.DestroyImmediate(mat); Object.DestroyImmediate(source); }
+            finally
+            {
+                Shader.SetGlobalFloat("_PhotonVideoNoMips", oldNoMips);
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(source);
+            }
         }
 
         [TestCase(true, 32)]

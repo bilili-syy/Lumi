@@ -12,10 +12,13 @@ namespace PhotonVR.UI
     {
         private const float Oversample = UiType.Oversample;
         private const int MaxRealtimeQueue = 64;
+        private const int MaxWidthCacheEntries = 256;
+        private static readonly Vector2 ParkedPosition = new Vector2(-100000f, 100000f);
 
         private sealed class Bullet
         {
             public Text Label;
+            public Outline Outline;
             public SpatialCrispText Crisp;
             public RectTransform Rect;
             public double Start;
@@ -34,6 +37,10 @@ namespace PhotonVR.UI
         private readonly List<Bullet> _active = new List<Bullet>(20);
         private readonly Stack<Bullet> _pool = new Stack<Bullet>(20);
         private readonly Queue<RealtimeBullet> _realtimeQueue = new Queue<RealtimeBullet>(MaxRealtimeQueue);
+        private readonly Dictionary<string, float> _widthCache = new Dictionary<string, float>(128, StringComparer.Ordinal);
+        private int _widthCacheFontSize = -1;
+        private bool _widthCacheUseSdf;
+        private bool _lastAppliedUseSdf = true;
         private readonly float[] _tails = new float[7];
         private IReadOnlyList<DanmakuItem> _items;
         private int _next, _baseSize = UiType.Title, _fontSize = UiType.WorldSize(UiType.Title), _lanes = 5;
@@ -53,10 +60,28 @@ namespace PhotonVR.UI
         public bool DanmakuEnabled
         {
             get => _enabled;
-            set { if (_enabled != value) { _enabled = value; _realtimeQueue.Clear(); ResetPositions(); } }
+            set
+            {
+                if (_enabled != value)
+                {
+                    _enabled = value;
+                    _realtimeQueue.Clear();
+                    ResetPositions();
+                    if (_viewport != null) _viewport.gameObject.SetActive(_enabled);
+                }
+            }
         }
 
-        private void Awake() => EnsureCanvas();
+        private void Awake()
+        {
+            _lastAppliedUseSdf = SpatialCrispText.UseSdf;
+            EnsureCanvas();
+        }
+
+        private void LateUpdate()
+        {
+            SyncActiveFontModeIfNeeded();
+        }
 
         private void EnsureCanvas()
         {
@@ -70,6 +95,7 @@ namespace PhotonVR.UI
             canvas.renderMode = RenderMode.WorldSpace;
             canvas.sortingOrder = 15;
             go.AddComponent<RectMask2D>().softness = new Vector2Int(36, 16);
+            go.SetActive(_enabled);
         }
 
         public void ConfigureViewport(float width, float height, float curvatureDegrees)
@@ -98,7 +124,11 @@ namespace PhotonVR.UI
         {
             float scale = _viewport == null ? 1f : Mathf.Clamp(Height / (1242f * Oversample), .85f, 1.25f);
             _fontSize = Mathf.RoundToInt(_baseSize * Oversample * scale);
+            _widthCache.Clear();
+            _widthCacheFontSize = _fontSize;
+            _widthCacheUseSdf = _lastAppliedUseSdf;
             _last = -1;
+            SyncActiveFontModeIfNeeded();
         }
 
         public void LoadItems(IReadOnlyList<DanmakuItem> sorted)
@@ -138,6 +168,7 @@ namespace PhotonVR.UI
 
         public void Tick(double seconds)
         {
+            SyncActiveFontModeIfNeeded();
             if (_liveMode || !_enabled || _items == null || !(seconds >= 0) || double.IsInfinity(seconds) || seconds == _last) return;
             EnsureCanvas();
             if (_last < 0 || seconds < _last - .08 || seconds > _last + .6)
@@ -164,6 +195,7 @@ namespace PhotonVR.UI
 
         public void TickRealtime(double wallSeconds)
         {
+            SyncActiveFontModeIfNeeded();
             if (!_liveMode || !_enabled || !(wallSeconds >= 0) || double.IsInfinity(wallSeconds) || double.IsNaN(wallSeconds)) return;
             EnsureCanvas();
             if (_lastWall >= 0 && (wallSeconds < _lastWall - 0.1 || wallSeconds > _lastWall + 5.0))
@@ -183,8 +215,37 @@ namespace PhotonVR.UI
             }
         }
 
+        public void SyncActiveFontModeIfNeeded()
+        {
+            bool currentUseSdf = SpatialCrispText.UseSdf;
+            if (_lastAppliedUseSdf == currentUseSdf) return;
+            _lastAppliedUseSdf = currentUseSdf;
+            _widthCache.Clear();
+            _widthCacheFontSize = _fontSize;
+            _widthCacheUseSdf = currentUseSdf;
+
+            if (_active.Count == 0) return;
+
+            for (int i = 0; i < _tails.Length; i++) _tails[i] = float.NegativeInfinity;
+            for (int i = 0; i < _active.Count; i++)
+            {
+                var b = _active[i];
+                if (b.Label.fontSize != _fontSize) b.Label.fontSize = _fontSize;
+                b.Crisp?.Sync(force: false);
+                EnsureLegacyOutline(b, forceDistance: true);
+                float measured = MeasureAndCacheWidth(b, b.Label.text ?? string.Empty);
+                b.Width = measured + 12 * Oversample;
+                b.Rect.sizeDelta = new Vector2(b.Width, _fontSize * 1.4f);
+                if ((uint)b.Lane < (uint)_tails.Length)
+                {
+                    _tails[b.Lane] = Mathf.Max(_tails[b.Lane], b.Rect.anchoredPosition.x + b.Width);
+                }
+            }
+        }
+
         private void AdvanceActive(double nowSeconds)
         {
+            SyncActiveFontModeIfNeeded();
             for (int i = 0; i < _tails.Length; i++) _tails[i] = float.NegativeInfinity;
             for (int i = _active.Count - 1; i >= 0; --i)
             {
@@ -197,6 +258,7 @@ namespace PhotonVR.UI
 
         private bool TrySpawnBullet(double startSeconds, double nowSeconds, string text, bool isPersonal)
         {
+            SyncActiveFontModeIfNeeded();
             float x = Position(startSeconds, nowSeconds);
             if (x + MaxLineWidth < -.5f * Width) return true;
             int lane = 0;
@@ -210,27 +272,50 @@ namespace PhotonVR.UI
                     if (_active[i].Lane == lane || _active.Count >= 20) Recycle(i);
                 _tails[lane] = float.NegativeInfinity;
             }
+            if (_widthCacheFontSize != _fontSize || _widthCacheUseSdf != _lastAppliedUseSdf)
+            {
+                _widthCache.Clear();
+                _widthCacheFontSize = _fontSize;
+                _widthCacheUseSdf = _lastAppliedUseSdf;
+            }
+
+            bool hasCachedWidth = _widthCache.TryGetValue(text, out float cachedMeasured);
+            if (hasCachedWidth && x + cachedMeasured + 12 * Oversample < -.5f * Width) return true;
+
             var b = _pool.Count > 0 ? _pool.Pop() : Create();
             b.Start = startSeconds;
             b.Lane = lane;
             b.Personal = isPersonal;
-            if (b.Label.fontSize != _fontSize)
+            bool fontSizeChanged = b.Label.fontSize != _fontSize;
+            if (fontSizeChanged)
             {
                 b.Label.fontSize = _fontSize;
-                float stroke = Mathf.Max(2.5f, _fontSize * .045f);
-                b.Label.GetComponent<Outline>().effectDistance = new Vector2(stroke, -stroke);
             }
             b.Label.text = text;
             b.Label.color = b.Personal ? UiColor.Success : UiColor.TextPrimary;
             b.Crisp?.Sync(force: false);
-            float measured = b.Crisp != null ? b.Crisp.GetPreferredWidth() : b.Label.preferredWidth;
+            EnsureLegacyOutline(b, fontSizeChanged);
+            float measured = hasCachedWidth ? cachedMeasured : MeasureAndCacheWidth(b, text);
             b.Width = measured + 12 * Oversample;
-            if (x + b.Width < -.5f * Width) { _pool.Push(b); return true; }
+            if (x + b.Width < -.5f * Width)
+            {
+                ParkBullet(b);
+                _pool.Push(b);
+                return true;
+            }
             b.Rect.sizeDelta = new Vector2(b.Width, _fontSize * 1.4f);
             Place(b, x);
-            b.Label.gameObject.SetActive(true);
             _active.Add(b);
             return true;
+        }
+
+        private float MeasureAndCacheWidth(Bullet b, string text)
+        {
+            if (_widthCache.TryGetValue(text, out float cached)) return cached;
+            float measured = b.Crisp != null ? b.Crisp.GetPreferredWidth() : b.Label.preferredWidth;
+            if (_widthCache.Count >= MaxWidthCacheEntries) _widthCache.Clear();
+            _widthCache[text] = measured;
+            return measured;
         }
 
         // The timeline admits at most 32 text elements per entry.
@@ -247,10 +332,10 @@ namespace PhotonVR.UI
         private Bullet Create()
         {
             var go = new GameObject("DanmakuBullet", typeof(RectTransform));
-            go.SetActive(false);
             var rect = go.GetComponent<RectTransform>();
             rect.SetParent(_viewport, false);
             rect.pivot = new Vector2(0,.5f);
+            rect.anchoredPosition = ParkedPosition;
             var label = go.AddComponent<Text>();
             label.font = SpatialFontUtility.GetChineseFont();
             label.alignment = TextAnchor.MiddleLeft;
@@ -258,18 +343,51 @@ namespace PhotonVR.UI
             label.verticalOverflow = VerticalWrapMode.Overflow;
             label.raycastTarget = false;
             label.supportRichText = false;
-            var outline = go.AddComponent<Outline>();
-            outline.effectColor = UiColor.Outline;
-            outline.useGraphicAlpha = true;
             var crisp = go.AddComponent<SpatialCrispText>();
             crisp.ConfigureDiagnostic(legacyOnly: false, outline: true, lockScale: true);
-            return new Bullet { Label = label, Crisp = crisp, Rect = rect };
+            var bullet = new Bullet { Label = label, Crisp = crisp, Rect = rect };
+            EnsureLegacyOutline(bullet, forceDistance: true);
+            return bullet;
+        }
+
+        private void EnsureLegacyOutline(Bullet b, bool forceDistance = false)
+        {
+            bool usingSdf = b.Crisp != null && b.Crisp.IsUsingSdf;
+            if (usingSdf)
+            {
+                if (b.Outline != null && b.Outline.enabled) b.Outline.enabled = false;
+                return;
+            }
+            bool created = false;
+            if (b.Outline == null)
+            {
+                b.Outline = b.Label.GetComponent<Outline>() ?? b.Label.gameObject.AddComponent<Outline>();
+                b.Outline.effectColor = UiColor.Outline;
+                b.Outline.useGraphicAlpha = true;
+                created = true;
+            }
+            if (!b.Outline.enabled) b.Outline.enabled = true;
+            if (created || forceDistance)
+            {
+                float stroke = Mathf.Max(2.5f, _fontSize * .045f);
+                b.Outline.effectDistance = new Vector2(stroke, -stroke);
+            }
+        }
+
+        private static void ParkBullet(Bullet b)
+        {
+            b.Rect.anchoredPosition = ParkedPosition;
+            if (!string.IsNullOrEmpty(b.Label.text))
+            {
+                b.Label.text = string.Empty;
+                b.Crisp?.Sync(force: false);
+            }
         }
 
         private void Recycle(int index)
         {
             var b = _active[index];
-            b.Label.gameObject.SetActive(false);
+            ParkBullet(b);
             _pool.Push(b);
             _active.RemoveAt(index);
         }

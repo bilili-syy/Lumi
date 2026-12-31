@@ -42,10 +42,18 @@ namespace PhotonVR.Core
 
         internal static bool PanoramaHint(string text) { return Panorama.IsMatch(text); }
 
+        // Classify the displayed full frame before splitting stereo eyes. Pixel aspect belongs to encoded X.
+        internal static double FullFrameAspect(MediaItem item)
+        {
+            double width = item.Width * (item.PixelAspectRatio > .01f ? (double)item.PixelAspectRatio : 1.0);
+            int rotation = ((item.RotationDegrees % 360) + 360) % 360;
+            return rotation == 90 || rotation == 270 ? item.Height / width : width / item.Height;
+        }
+
         private static bool PanoramicFrame(MediaItem item)
         {
             if (!item.SizeKnown || item.Width <= 0 || item.Height <= 0) return false;
-            double ratio = (double)item.Width / item.Height;
+            double ratio = FullFrameAspect(item);
             return Math.Abs(ratio - 2) <= .08 || Math.Abs(ratio - 4) <= .16;
         }
 
@@ -82,7 +90,20 @@ namespace PhotonVR.Core
         public static bool UpgradeWithGeometry(MediaItem item)
         {
             if (item == null || item.IsLive || item.HasManualFormat || item.DetectedFormat.HasMp4Metadata ||
-                item.FormatSource == FormatSource.Mp4Box || item.FormatConfidence != FormatConfidence.Medium ||
+                item.FormatSource == FormatSource.Mp4Box) return false;
+            if (item.ChannelFormatHinted &&
+                (item.DetectedFormat.Projection == VideoProjectionMode.Equirect180 ||
+                 item.DetectedFormat.Projection == VideoProjectionMode.Equirect360) &&
+                FormatChannelCatalog.IsPortraitIncompatibleWithPanorama(item))
+            {
+                item.DetectedFormat = new VideoProjectionInfo { Projection = VideoProjectionMode.Flat2D, Stereo = VideoStereoLayout.Mono };
+                item.ChannelFormatHinted = false;
+                item.FormatBadge = "";
+                item.FormatSource = FormatSource.None;
+                item.FormatConfidence = FormatConfidence.None;
+                return true;
+            }
+            if (item.FormatConfidence != FormatConfidence.Medium ||
                 !PanoramicFrame(item) || item.DetectedFormat.Projection != VideoProjectionMode.Flat2D ||
                 item.DetectedFormat.Stereo != VideoStereoLayout.Mono) return false;
             if (!PanoramaHint(item.Title ?? "") && !PanoramaHint(string.Join("#", item.Hashtags ?? new string[0]))) return false;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Compiles AndroidPlugin/source-bridge/ and the standalone update bridge using local JDK 17 javac
+Compiles AndroidPlugin/source-bridge/, media-bridge/ and the standalone update bridge using local JDK 17 javac
 against minimal compile-only Android SDK API stubs (generated in a temporary directory).
 Verifies 0 syntax/type/signature errors across upstream douyin-tv protocol + our Unity bridge.
 """
@@ -24,6 +24,7 @@ public abstract class Context {
     public static final int MODE_PRIVATE = 0;
     public static final String WINDOW_SERVICE = "window";
     public abstract Context getApplicationContext();
+    public ContentResolver getContentResolver() { return null; }
     public abstract SharedPreferences getSharedPreferences(String name, int mode);
     public abstract Object getSystemService(String name);
     public abstract File getExternalFilesDir(String type);
@@ -35,6 +36,70 @@ public abstract class Context {
     public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter) { return null; }
     public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, int flags) { return null; }
     public void unregisterReceiver(BroadcastReceiver receiver) {}
+}
+""",
+    "android/content/ContentResolver.java": """
+package android.content;
+import android.net.Uri;
+public abstract class ContentResolver {
+    public abstract android.os.ParcelFileDescriptor openFileDescriptor(Uri uri, String mode) throws java.io.FileNotFoundException;
+    public abstract String getType(Uri uri);
+    public void takePersistableUriPermission(Uri uri, int flags) {}
+    public java.io.InputStream openInputStream(Uri uri) { return null; }
+    public android.database.Cursor query(Uri uri, String[] cols, String selection, String[] args, String sort) { return null; }
+}
+""",
+    "android/os/ParcelFileDescriptor.java": """
+package android.os;
+import java.io.*;
+public class ParcelFileDescriptor implements Closeable {
+    private final FileInputStream stream;
+    private final long size;
+    public ParcelFileDescriptor(File file, long size) throws FileNotFoundException {
+        stream = new FileInputStream(file);
+        this.size = size;
+    }
+    public FileDescriptor getFileDescriptor() throws IOException { return stream.getFD(); }
+    public long getStatSize() { return size; }
+    public void close() throws IOException { stream.close(); }
+}
+""",
+    "android/database/Cursor.java": """
+package android.database;
+public interface Cursor extends java.io.Closeable {
+    boolean moveToFirst(); String getString(int i); boolean isNull(int i); long getLong(int i);
+}
+""",
+    "android/provider/OpenableColumns.java": """
+package android.provider;
+public interface OpenableColumns { String DISPLAY_NAME = "_display_name", SIZE = "_size"; }
+""",
+    "android/system/Os.java": """
+package android.system;
+public class Os { public static long lseek(java.io.FileDescriptor fd, long pos, int whence) { return pos; } }
+""",
+    "android/system/OsConstants.java": "package android.system; public class OsConstants { public static final int SEEK_SET = 0; }",
+    "android/os/Bundle.java": "package android.os; public class Bundle {}",
+    "android/app/Fragment.java": """
+package android.app;
+public class Fragment {
+    public void onCreate(android.os.Bundle state) {}
+    public void setRetainInstance(boolean value) {}
+    public void onActivityResult(int req, int result, android.content.Intent data) {}
+    public Activity getActivity() { return null; }
+    public void startActivityForResult(android.content.Intent intent, int request) {}
+}
+""",
+    "android/app/FragmentManager.java": """
+package android.app;
+public class FragmentManager {
+    public Transaction beginTransaction() { return null; }
+    public static class Transaction {
+        public Transaction add(Fragment f, String tag) { return this; }
+        public Transaction remove(Fragment f) { return this; }
+        public void commitNow() {}
+        public int commitAllowingStateLoss() { return 0; }
+    }
 }
 """,
     "android/content/pm/PackageManager.java": """
@@ -115,6 +180,12 @@ public abstract class BroadcastReceiver { public abstract void onReceive(Context
     "android/content/Intent.java": """
 package android.content;
 public class Intent {
+    public static final String ACTION_OPEN_DOCUMENT = "open", CATEGORY_OPENABLE = "openable";
+    public static final int FLAG_GRANT_READ_URI_PERMISSION = 1, FLAG_GRANT_PERSISTABLE_URI_PERMISSION = 64;
+    public Intent addCategory(String category) { return this; }
+    public Intent addFlags(int flags) { return this; }
+    public Intent setType(String type) { return this; }
+    public android.net.Uri getData() { return null; }
     public static final String EXTRA_INTENT = "intent";
     public final String action;
     public int status;
@@ -132,8 +203,11 @@ public class Intent {
     "android/app/Activity.java": """
 package android.app;
 public abstract class Activity extends android.content.Context {
+    public static final int RESULT_OK = -1;
+    public FragmentManager getFragmentManager() { return null; }
     public void runOnUiThread(Runnable task) { task.run(); }
     public void startActivity(android.content.Intent intent) {}
+    public void startActivityForResult(android.content.Intent intent, int request) {}
 }
 """,
     "android/app/PendingIntent.java": """
@@ -595,9 +669,15 @@ public class Base64 {
 """,
     "android/net/Uri.java": """
 package android.net;
-public abstract class Uri {
-    public static Uri parse(String uriString) { return null; }
-    public abstract String getHost();
+public class Uri {
+    private final java.net.URI value;
+    private Uri(String raw) { value = java.net.URI.create(raw); }
+    public static Uri parse(String uriString) { return new Uri(uriString); }
+    public String getHost() { return value.getHost(); }
+    public String getAuthority() { return value.getAuthority(); }
+    public String getScheme() { return value.getScheme(); }
+    public String getLastPathSegment() { String p = value.getPath(); return p.substring(p.lastIndexOf('/') + 1); }
+    @Override public String toString() { return value.toString(); }
 }
 """,
     "android/graphics/Point.java": """
@@ -2696,7 +2776,16 @@ def main() -> int:
         print("[FAIL] No Java files found in", SRC_DIR)
         return 1
 
-    java_files.append(ROOT / 'UnityProject/Assets/Plugins/Android/AppUpdateBridge.java')
+    plugins = ROOT / 'UnityProject/Assets/Plugins/Android'
+    media = ROOT / 'AndroidPlugin/media-bridge/src/main/java'
+    for name in ('LocalContentHttpProxy.java', 'LocalFilePickerBridge.java'):
+        source = media / 'com/photonvr/media' / name
+        if not source.is_file() or not (plugins / name).is_file() or source.read_bytes() != (plugins / name).read_bytes():
+            print('[FAIL] Missing or mismatched Android plugin:', name)
+            return 1
+        print('[PASS] Byte-identical Android plugin:', name)
+    java_files.extend(sorted(media.rglob('*.java')))
+    java_files.append(plugins / 'AppUpdateBridge.java')
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         stub_src = tmp_path / "stubs"
@@ -2772,7 +2861,8 @@ def main() -> int:
                            check=True, timeout=25)
             subprocess.run(['java', '-cp', cp, 'com.photonvr.douyin.LoginCompanionTest'],
                            check=True, timeout=25)
-            for test in ('com.photonvr.media.AppUpdateBridgeTest', 'ink.pengfei.douyin.net.SearchSchemaTest'):
+            for test in ('com.photonvr.media.LocalContentHttpProxyTest', 'com.photonvr.media.AppUpdateBridgeTest',
+                         'ink.pengfei.douyin.net.SearchSchemaTest'):
                 source = ROOT / 'docs/qa' / (test.split('.')[-1] + '.java')
                 subprocess.run(['javac', '--release', '11', '-encoding', 'UTF-8', '-cp', cp,
                                 '-d', str(bridge_out), str(source)], check=True)

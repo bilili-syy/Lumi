@@ -273,6 +273,88 @@ namespace PhotonVR.Tests
         }
 
         [Test]
+        public void PanoramaChannelPreservesFlatFallbackAndRejectsPortraitEvenWithTitleHints()
+        {
+            foreach (var channel in new[] { FormatChannelId.Vr180, FormatChannelId.Vr360 })
+            {
+                var flat = ClassifiedClip("普通横屏旅行记录");
+                flat.SizeKnown = true;
+                flat.Width = 1920;
+                flat.Height = 1080;
+                Assert.IsFalse(FormatChannelCatalog.MatchAndApplyChannelHint(flat, channel));
+                Assert.IsFalse(flat.ChannelFormatHinted || flat.IsPanorama);
+
+                var portrait = ClassifiedClip("全景漫游");
+                portrait.SizeKnown = true;
+                portrait.Width = 1080;
+                portrait.Height = 1920;
+                Assert.IsTrue(FormatChannelCatalog.IsPortraitIncompatibleWithPanorama(portrait));
+                Assert.IsFalse(FormatChannelCatalog.ApplyChannelHint(portrait, channel));
+                Assert.IsFalse(FormatChannelCatalog.MatchAndApplyChannelHint(portrait, channel));
+                Assert.IsFalse(portrait.ChannelFormatHinted || portrait.IsPanorama);
+
+                var tagged = ClassifiedClip(channel == FormatChannelId.Vr180 ? "VR180" : "VR360");
+                tagged.SizeKnown = true;
+                tagged.Width = 720;
+                tagged.Height = 1280;
+                Assert.IsFalse(FormatChannelCatalog.MatchAndApplyChannelHint(tagged, channel));
+                Assert.IsFalse(tagged.IsPanorama);
+                tagged.ApplyFormatOverride(new VideoProjectionInfo { Projection = VideoProjectionMode.Equirect180 });
+                FormatChannelCatalog.MatchAndApplyChannelHint(tagged, channel);
+                Assert.IsTrue(tagged.IsPanorama);
+            }
+        }
+
+        [Test]
+        public void PanoramaUsesRotatedFullFrameAndProtectsExplicitMetadata()
+        {
+            var item = new MediaItem { SizeKnown = true, Width = 1080, Height = 1920 };
+            foreach (int rotation in new[] { 90, 270, -90 })
+            {
+                item.RotationDegrees = rotation;
+                Assert.IsFalse(FormatChannelCatalog.IsPortraitIncompatibleWithPanorama(item));
+            }
+            item.PixelAspectRatio = 2f;
+            Assert.IsTrue(FormatChannelCatalog.IsPortraitIncompatibleWithPanorama(item));
+            item.RotationDegrees = 0;
+            item.DetectedFormat.Stereo = VideoStereoLayout.SideBySide;
+            Assert.IsFalse(FormatChannelCatalog.IsPortraitIncompatibleWithPanorama(item));
+            item.PixelAspectRatio = .01f;
+            item.DetectedFormat.Stereo = VideoStereoLayout.TopBottom;
+            Assert.IsTrue(FormatChannelCatalog.IsPortraitIncompatibleWithPanorama(item));
+            item.DetectedFormat.Projection = VideoProjectionMode.Equirect360;
+            item.ChannelFormatHinted = true;
+            item.DetectedFormat.HasMp4Metadata = true;
+            Assert.IsFalse(FormatChannelCatalog.IsPortraitIncompatibleWithPanorama(item));
+            Assert.IsTrue(FormatChannelCatalog.MatchesChannel(item, FormatChannelId.Vr360));
+            Assert.IsFalse(MediaFormatClassifier.UpgradeWithGeometry(item));
+            item.DetectedFormat.HasMp4Metadata = false;
+            item.FormatSource = FormatSource.Mp4Box;
+            Assert.IsFalse(FormatChannelCatalog.IsPortraitIncompatibleWithPanorama(item));
+            Assert.IsFalse(MediaFormatClassifier.UpgradeWithGeometry(item));
+            item.ApplyFormatOverride(new VideoProjectionInfo { Projection = VideoProjectionMode.Equirect180 });
+            Assert.IsFalse(FormatChannelCatalog.IsPortraitIncompatibleWithPanorama(item));
+            Assert.IsFalse(MediaFormatClassifier.UpgradeWithGeometry(item));
+            Assert.AreEqual(VideoProjectionMode.Equirect180, item.ResolvedProjection);
+        }
+
+        [Test]
+        public void PanoramaHintsAllowSquareAndUnknownGeometryWhenMatched()
+        {
+            var item = ClassifiedClip("全景漫游");
+            item.Width = 94;
+            item.Height = 100;
+            Assert.IsFalse(FormatChannelCatalog.IsPortraitIncompatibleWithPanorama(item));
+            item.SizeKnown = true;
+            Assert.IsTrue(FormatChannelCatalog.IsPortraitIncompatibleWithPanorama(item));
+            item.Width = 95;
+            Assert.IsFalse(FormatChannelCatalog.IsPortraitIncompatibleWithPanorama(item));
+            item.Width = 100;
+            Assert.IsTrue(FormatChannelCatalog.MatchAndApplyChannelHint(item, FormatChannelId.Vr360));
+            Assert.IsTrue(item.ChannelFormatHinted && item.IsPanorama);
+        }
+
+        [Test]
         public void ApplyChannelHintAppliesTentativelyAndNeverOverwritesManualHighOrMp4Box()
         {
             // Ordinary unclassified clip gets hinted for 180/360/3D, NOT for 2D

@@ -747,6 +747,8 @@ namespace PhotonVR.Core
 
             if (_pendingItem != null)
             {
+                _pendingItem.RotationDegrees = rotationDeg;
+                if (pixelAspect > 0.01f) _pendingItem.PixelAspectRatio = pixelAspect;
                 if (width > 0 && height > 0)
                 {
                     _pendingItem.Width = width;
@@ -754,8 +756,6 @@ namespace PhotonVR.Core
                     _pendingItem.SizeKnown = true;
                     MediaFormatClassifier.UpgradeWithGeometry(_pendingItem);
                 }
-                _pendingItem.RotationDegrees = rotationDeg;
-                if (pixelAspect > 0.01f) _pendingItem.PixelAspectRatio = pixelAspect;
             }
 
             // Q1.5: Stage geometry until the target first frame is ready to avoid premature aspect jumps.

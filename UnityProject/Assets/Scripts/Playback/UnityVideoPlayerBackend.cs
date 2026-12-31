@@ -27,7 +27,10 @@ namespace PhotonVR.Playback
         [SerializeField] private float prepareTimeoutSeconds = 15.0f;
         [SerializeField] private float livePrepareTimeoutSeconds = 20.0f;
         [SerializeField] private float firstFrameWatchdogSeconds = 6.0f;
-        private int maxRenderTextureDimension = 8192;
+        private const int MaxRenderTextureDimension = 8192;
+        private const long MaxMipPixels = 4096L * 2160L;
+        private static readonly int VideoNoMips = Shader.PropertyToID("_PhotonVideoNoMips");
+        private const string LocalReadFailure = "本地视频读取失败，请重新导入";
         private bool _packedStereo;
 
         public void SetPackedStereo(bool packed)
@@ -257,15 +260,16 @@ namespace PhotonVR.Playback
         public event Action<long> PlaybackCompleted;
         public event Action<RenderTexture> RenderTextureChanged;
 
+        public static bool VerboseLogs = false;
+
         [System.Diagnostics.Conditional("DEVELOPMENT_BUILD"), System.Diagnostics.Conditional("UNITY_EDITOR")]
         private static void LogDev(string msg)
         {
-            Debug.Log(msg);
+            if (VerboseLogs) Debug.Log(msg);
         }
 
         private void Awake()
         {
-            maxRenderTextureDimension = Mathf.Min(8192, SystemInfo.maxTextureSize);
             _videoPlayer = GetComponent<VideoPlayer>();
             _audioSource = GetComponent<AudioSource>();
 
@@ -720,6 +724,18 @@ namespace PhotonVR.Playback
             StopNativeLivePlayerOnly();
 #endif
 
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (formatted.StartsWith("content://", StringComparison.OrdinalIgnoreCase))
+            {
+                formatted = GetLocalPlaybackUrl(formatted);
+                if (string.IsNullOrEmpty(formatted))
+                {
+                    CancelActivePrepareInternal();
+                    PlaybackFailed?.Invoke(requestId, PlaybackErrorKind.FileCorrupted, LocalReadFailure);
+                    return;
+                }
+            }
+#endif
             _nativePlayerBound = true;
             _boundTargetUrl = formatted;
             if (PromoteStandby(formatted)) { LogDev("[PhotonR18] load standby-hit"); return; }
@@ -1836,6 +1852,7 @@ namespace PhotonVR.Playback
                 Destroy(_renderTexture);
                 _renderTexture = null;
             }
+            Shader.SetGlobalFloat(VideoNoMips, 0f);
             TrimIdleVideoTexturePools();
         }
 
@@ -1865,6 +1882,38 @@ namespace PhotonVR.Playback
                 _videoPlayer.seekCompleted -= OnVideoSeekCompleted;
             }
         }
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+        private const string LocalProxyClass = "com.photonvr.media.LocalContentHttpProxy";
+
+        private static string GetLocalPlaybackUrl(string uri)
+        {
+            try
+            {
+                using var player = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
+                using var activity = player.GetStatic<AndroidJavaObject>("currentActivity");
+                using var proxy = new AndroidJavaClass(LocalProxyClass);
+                string url = proxy.CallStatic<string>("getPlaybackUrl", activity, uri);
+                if (Uri.TryCreate(url, UriKind.Absolute, out var parsed) && parsed.Scheme == Uri.UriSchemeHttp &&
+                    parsed.Host == "127.0.0.1" && parsed.Port > 0 && parsed.AbsolutePath.StartsWith("/media/", StringComparison.Ordinal))
+                    return url;
+            }
+            catch (AndroidJavaException) { /* Never log the SAF URI or the capability URL. */ }
+            Debug.LogWarning("[UnityVideoPlayerBackend] Local content proxy unavailable");
+            return null;
+        }
+
+        // Foreground and standby players share one process-wide proxy.
+        private void OnApplicationQuit()
+        {
+            try
+            {
+                using var proxy = new AndroidJavaClass(LocalProxyClass);
+                proxy.CallStatic("shutdown");
+            }
+            catch (AndroidJavaException) { }
+        }
+#endif
 
         private void OnDestroy()
         {
@@ -1904,10 +1953,9 @@ namespace PhotonVR.Playback
 
             int w = (int)source.width;
             int h = (int)source.height;
-            if (w <= 0) w = 1080;
-            if (h <= 0) h = 1920;
-            VideoWidth = w;
-            VideoHeight = h;
+            bool hasGeometry = w > 0 && h > 0;
+            VideoWidth = hasGeometry ? w : 0;
+            VideoHeight = hasGeometry ? h : 0;
 
             float par = 1.0f;
             if (source.pixelAspectRatioDenominator > 0 && source.pixelAspectRatioNumerator > 0)
@@ -1915,11 +1963,12 @@ namespace PhotonVR.Playback
                 par = (float)source.pixelAspectRatioNumerator / source.pixelAspectRatioDenominator;
             }
 
-            EnsureRenderTexture(w, h);
+            // The allocation fallback is not evidence of a portrait video.
+            EnsureRenderTexture(hasGeometry ? w : 1080, hasGeometry ? h : 1920);
             source.targetTexture = _renderTexture;
 
             int rot = _activeItem != null ? _activeItem.RotationDegrees : 0;
-            if (VideoGeometryReady != null)
+            if (hasGeometry && VideoGeometryReady != null)
             {
                 VideoGeometryReady(req, w, h, rot, par);
             }
@@ -1975,11 +2024,34 @@ namespace PhotonVR.Playback
                 return; // Stale error from a superseded URL
             }
             long failedReq = _activeRequestId;
+            string uri = _resolvedPlayUri ?? string.Empty;
+            bool remote = uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                          uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+            bool local = !remote && uri.Length != 0 && (uri.StartsWith("content://", StringComparison.OrdinalIgnoreCase) ||
+                         uri.StartsWith("file://", StringComparison.OrdinalIgnoreCase) || !uri.Contains("://"));
+            // Query parameters (e.g. format=mp4) and filenames are not decoder diagnostics.
+            string error = (message ?? string.Empty).Replace(_boundTargetUrl, string.Empty);
+            if (uri.Length != 0) error = error.Replace(uri, string.Empty);
+            error = error.ToLowerInvariant();
+            // Network failures can mention resolution or decoder initialization. Preserve their retry path.
+            bool network = remote && (error.Contains("dns") || error.Contains("name resolution") ||
+                error.Contains("resolution failed") || error.Contains("timeout") || error.Contains("timed out") ||
+                error.Contains("connect") || error.Contains("network") || error.Contains("socket") ||
+                error.Contains("403") || error.Contains("404") || error.Contains("500") || error.Contains("502") ||
+                error.Contains("503") || error.Contains("http") || error.Contains("ssl") || error.Contains("tls") ||
+                error.Contains("host") || error.Contains("unreachable"));
+            bool unsupported = !network && (error.Contains("unsupported") || error.Contains("not supported") ||
+                error.Contains("invalid format") || error.Contains("codec fail") || error.Contains("decoder init") ||
+                error.Contains("exceeds max") || error.Contains("no suitable decoder") || error.Contains("-1010"));
+            bool localRead = local && (error.Contains("content://") || error.Contains("permission") || error.Contains("not found") ||
+                error.Contains("no such file") || error.Contains("403") || error.Contains("404") || error.Contains("access denied"));
+            var kind = unsupported ? PlaybackErrorKind.UnsupportedFormat :
+                remote ? PlaybackErrorKind.NetworkError : PlaybackErrorKind.FileCorrupted;
+            string hint = unsupported ? "该视频编码或分辨率暂不支持播放" : localRead ? LocalReadFailure : UiStrings.PlaybackFailed;
+            // Native errors can contain the entire URL, query, token or filesystem path.
+            Debug.LogWarning("[UnityVideoPlayerBackend] VideoPlayer error: " + hint + " req=" + failedReq);
             CancelActivePrepareInternal();
-            if (PlaybackFailed != null)
-            {
-                PlaybackFailed(failedReq, PlaybackErrorKind.FileCorrupted, UiStrings.PlaybackFailed);
-            }
+            PlaybackFailed?.Invoke(failedReq, kind, hint);
         }
 
         private void OnVideoCompleted(VideoPlayer source)
@@ -2004,7 +2076,7 @@ namespace PhotonVR.Playback
             _underlaySampling = active;
             if (_renderTexture == null) return;
             ApplyVideoSampler();
-            if (!active && _videoMipsDirty && _renderTexture.IsCreated())
+            if (!active && _renderTexture.useMipMap && _videoMipsDirty && _renderTexture.IsCreated())
             {
                 _renderTexture.GenerateMips();
                 _videoMipsDirty = false;
@@ -2013,6 +2085,14 @@ namespace PhotonVR.Playback
 
         private void ApplyVideoSampler()
         {
+            Shader.SetGlobalFloat(VideoNoMips, _renderTexture.useMipMap ? 0f : 1f);
+            if (!_renderTexture.useMipMap)
+            {
+                _renderTexture.filterMode = FilterMode.Bilinear;
+                _renderTexture.mipMapBias = 0f;
+                _renderTexture.anisoLevel = 0;
+                return;
+            }
             // The oriented underlay bake is 1:1. Bias implicit LOD reads (including glass tint) to mip 0.
             _renderTexture.mipMapBias = _underlaySampling ? -_renderTexture.mipmapCount : 0f;
             _renderTexture.filterMode = _underlaySampling ? FilterMode.Bilinear : FilterMode.Trilinear;
@@ -2032,9 +2112,11 @@ namespace PhotonVR.Playback
             int targetW = videoWidth;
             int targetH = videoHeight;
             int maxDim = Mathf.Max(targetW, targetH);
-            if (maxDim > maxRenderTextureDimension && maxRenderTextureDimension > 0)
+            int hardwareLimit = SystemInfo.maxTextureSize;
+            int limit = hardwareLimit > 0 ? Mathf.Min(MaxRenderTextureDimension, hardwareLimit) : MaxRenderTextureDimension;
+            if (maxDim > limit)
             {
-                float scale = (float)maxRenderTextureDimension / maxDim;
+                float scale = (float)limit / maxDim;
                 targetW = Mathf.Max(16, Mathf.RoundToInt(targetW * scale));
                 targetH = Mathf.Max(16, Mathf.RoundToInt(targetH * scale));
             }
@@ -2054,8 +2136,8 @@ namespace PhotonVR.Playback
                 {
                     if (_rtPool[i] == previous) { alreadyInPool = true; break; }
                 }
-                // A single 8K RGBA mip chain can exceed 170 MiB. Don't keep four of them idle.
-                if (!alreadyInPool && (long)previous.width * previous.height > 4096L * 2160)
+                // Don't retain large panoramic targets between videos.
+                if (!alreadyInPool && (long)previous.width * previous.height > MaxMipPixels)
                 {
                     previous.Release();
                     Destroy(previous);
@@ -2100,7 +2182,7 @@ namespace PhotonVR.Playback
                 {
                     name = "VideoPathA_RT_" + targetW + "x" + targetH,
                     wrapMode = TextureWrapMode.Clamp,
-                    useMipMap = true,
+                    useMipMap = (long)targetW * targetH <= MaxMipPixels,
                     autoGenerateMips = false
                 };
                 _renderTexture.Create();

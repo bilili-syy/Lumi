@@ -181,11 +181,19 @@ jobs:
           if gh release download --repo "${GITHUB_REPOSITORY}" --pattern releases.json --output release-work/previous.json 2>/dev/null; then
             EXISTING_ARG="--existing release-work/previous.json"
           fi
-          NOTES=$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" | sed '/^[[:space:]]*$/d')
-          if [ -z "$NOTES" ]; then
+          NOTES=$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}")
+          if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
             NOTES=$(git log -1 --pretty=%s)
           fi
           printf '%s\n' "$NOTES" > release-work/notes.txt
+          {
+            printf '流光 Lumi %s · Meta Quest 3 / 3S\n\n' "${GITHUB_REF_NAME}"
+            cat release-work/notes.txt
+            printf '\n---\n\n'
+            printf '安装：在应用内点击「更多 → 高级 → 检查更新」原地升级（保留全部登录态与数据），或执行 `adb install -r %s` / 使用 SideQuest 拖入。\n' "${{ steps.apk.outputs.apk_name }}"
+            printf '演示视频：https://www.bilibili.com/video/BV1CEUiz2E7b/\n\n'
+            printf '个人学习项目，非抖音官方客户端，详见 README 免责声明。\n'
+          } > release-work/release-body.md
           python tools/publish_release.py \
             --repo "${GITHUB_REPOSITORY}" \
             --tag "${GITHUB_REF_NAME}" \
@@ -219,11 +227,4 @@ jobs:
         with:
           make_latest: true
           files: dist/*
-          generate_release_notes: true
-          body: |
-            流光 Lumi ${{ github.ref_name }} · Meta Quest 3 / 3S
-
-            安装：在应用内点击「更多 → 高级 → 检查更新」原地升级（保留全部登录态与数据），或执行 `adb install -r ${{ steps.apk.outputs.apk_name }}` / 使用 SideQuest 拖入。
-            演示视频：https://www.bilibili.com/video/BV1CEUiz2E7b/
-
-            个人学习项目，非抖音官方客户端，详见 README 免责声明。
+          body_path: release-work/release-body.md

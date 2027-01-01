@@ -16,6 +16,7 @@ public final class Http {
 
     public static final class Resp {
         public int status;
+        long authEpoch;
         public String url;
         public String text;
         public byte[] bytes;
@@ -41,6 +42,8 @@ public final class Http {
 
     public static Resp request(String method, String url, Map<String, String> headers, byte[] body,
                                CookieStore cookies, boolean follow, boolean binary) throws IOException {
+        // Pin the entire redirect chain to the account that issued the first request.
+        final long epoch = cookies == null ? -1 : cookies.authEpoch();
         String currentUrl = url;
         String currentMethod = method;
         byte[] currentBody = body;
@@ -68,7 +71,7 @@ public final class Http {
                 }
             }
             if (cookies != null) {
-                String ck = cookies.headerFor(currentUrl);
+                String ck = cookies.headerFor(currentUrl, epoch);
                 if (!ck.isEmpty()) c.setRequestProperty("Cookie", ck);
             }
             if (headers != null) {
@@ -98,7 +101,11 @@ public final class Http {
             }
             r.url = c.getURL().toString();
             r.headers = c.getHeaderFields();
-            if (cookies != null) cookies.mergeResponseHeaders(r.url, r.headers);
+            r.authEpoch = epoch;
+            if (cookies != null && !cookies.mergeResponseHeaders(r.url, r.headers, epoch)) {
+                c.disconnect();
+                throw new IOException("登录状态已变化");
+            }
 
             if (manualFollow && hop < maxHops
                     && (r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308)) {
@@ -132,7 +139,10 @@ public final class Http {
                 if (!binary) r.text = new String(data, StandardCharsets.UTF_8);
             } catch (IOException e) {
                 c.disconnect();
-                throw e;
+                if (r.status < 400) throw e;
+                // A broken error stream must not hide an HTTP rejection already received.
+                r.bytes = new byte[0];
+                if (!binary) r.text = "";
             }
             return r;
         }

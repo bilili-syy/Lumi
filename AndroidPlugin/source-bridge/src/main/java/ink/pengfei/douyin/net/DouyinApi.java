@@ -150,7 +150,7 @@ public final class DouyinApi {
     private final Object feedPaceLock = new Object();
     private long lastFeedReqAt = 0L;
     private final Set<String> reportedWatchIds = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private final Object watchReportLock = new Object();
+    // Session visibility and watch-report state share loginContextLock.
     private volatile boolean watchReportDisabled = false;
     private final AtomicInteger watchReportFailures = new AtomicInteger();
     private String watchReportSessionId;
@@ -163,6 +163,7 @@ public final class DouyinApi {
     private volatile String cachedCsrfToken = "";
     private volatile long cachedCsrfAt = 0L;
     private volatile int cachedCsrfSession = -1;
+    private volatile long cachedCsrfEpoch = -1;
     private volatile long initializedAt;
     private final java.util.concurrent.locks.ReentrantLock bootstrapLock =
             new java.util.concurrent.locks.ReentrantLock();
@@ -194,7 +195,7 @@ public final class DouyinApi {
     }
 
     public void bootstrap(boolean force) throws IOException {
-        bootstrap(force, 8000L);
+        bootstrap(force, 8000L, null);
     }
 
     /**
@@ -202,10 +203,10 @@ public final class DouyinApi {
      * 拿不到锁就直接继续，二维码请求不能再被别的线程无限期卡住。
      */
     public void bootstrapQuick() throws IOException {
-        bootstrap(false, 2000L);
+        bootstrap(false, 2000L, null);
     }
 
-    private void bootstrap(boolean force, long maxWaitMs) throws IOException {
+    private void bootstrap(boolean force, long maxWaitMs, LoginSessionContext ctx) throws IOException {
         if (!force && isBootstrapFresh()) return;
         boolean locked;
         try {
@@ -219,7 +220,7 @@ public final class DouyinApi {
             return;
         }
         try {
-            doBootstrap(force);
+            doBootstrap(force, ctx == null ? loginSnapshot() : ctx);
         } finally {
             bootstrapLock.unlock();
         }
@@ -232,34 +233,41 @@ public final class DouyinApi {
                 && System.currentTimeMillis() - cookies.lastWebBootstrapMs() <= 30 * 60 * 1000L;
     }
 
-    private void doBootstrap(boolean force) throws IOException {
+    private void doBootstrap(boolean force, LoginSessionContext ctx) throws IOException {
+        if (!currentLogin(ctx)) return;
         long wall = System.currentTimeMillis();
         boolean staleWeb = cookies.lastWebBootstrapMs() == 0L
                 || wall - cookies.lastWebBootstrapMs() > 30 * 60 * 1000L;
 
         if (force || staleWeb || !cookies.has("__ac_nonce") || !msTokenCaptured) {
             try {
-                Http.Resp home = Http.get(HOST + "/",
-                        Http.map("Accept", "text/html,application/xhtml+xml"), cookies);
-                captureResponseMeta(home);
-                cookies.markWebBootstrap();
+                loginHttp(ctx, HOST + "/", Http.map("Accept", "text/html,application/xhtml+xml"), null, true);
+                synchronized (loginContextLock) {
+                    if (!currentLogin(ctx)) return;
+                    cookies.markWebBootstrap();
+                }
             } catch (Exception ignored) {
             }
         }
         boolean staleTtwid = cookies.lastTtwidMs() == 0L
                 || wall - cookies.lastTtwidMs() > 12 * 3600 * 1000L;
         if (force || !cookies.has("ttwid") || staleTtwid) {
-            registerTtwid();
+            registerTtwid(ctx);
         }
-        if (!cookies.has("msToken")) cookies.put("msToken", rand(107));
-        if (!cookies.has("UIFID_TEMP")) cookies.put("UIFID_TEMP", hex(80));
-        if (!cookies.has("s_v_web_id")) cookies.put("s_v_web_id", verifyFp());
-        if (cookies.get("webid") == null || cookies.get("webid").isEmpty()) fetchWebId();
-        initializedAt = android.os.SystemClock.elapsedRealtime();
+        synchronized (loginContextLock) {
+            if (!currentLogin(ctx)) return;
+            if (!cookies.has("msToken")) cookies.put("msToken", rand(107));
+            if (!cookies.has("UIFID_TEMP")) cookies.put("UIFID_TEMP", hex(80));
+            if (!cookies.has("s_v_web_id")) cookies.put("s_v_web_id", verifyFp());
+        }
+        if (!cookies.has("webid")) fetchWebId(ctx);
+        synchronized (loginContextLock) {
+            if (currentLogin(ctx)) initializedAt = android.os.SystemClock.elapsedRealtime();
+        }
     }
 
     /** 网页端每个请求都会带 webid/uifid；写操作（点赞等）缺 webid 会被静默拒绝。 */
-    private void fetchWebId() {
+    private void fetchWebId(LoginSessionContext ctx) {
         try {
             String body = "{\"app_id\":6383,\"url\":\"" + HOST + "/\",\"user_agent\":\""
                     + Http.UA + "\",\"referer\":\"\",\"user_unique_id\":\"\"}";
@@ -267,24 +275,28 @@ public final class DouyinApi {
             Http.Resp r = Http.postForm("https://mcs.zijieapi.com/webid", h, body, null);
             JSONObject o = json(r);
             String id = o == null ? "" : o.optString("web_id", "");
-            if (id.matches("[0-9]{6,25}")) cookies.put("webid", id);
+            synchronized (loginContextLock) {
+                if (currentLogin(ctx) && id.matches("[0-9]{6,25}")) cookies.put("webid", id);
+            }
         } catch (Exception ignored) {
         }
     }
 
-    private void registerTtwid() {
+    private void registerTtwid(LoginSessionContext ctx) {
         try {
             String body = "{\"aid\":10006,\"service\":\"sso.douyin.com\",\"needFid\":false,"
                     + "\"union\":true,\"unionHost\":\"https://ttwid.bytedance.com\",\"migrate_info\":null,\"fid\":\"\"}";
             Map<String, String> h = Http.map("Content-Type", "application/json",
                     "Accept", "application/json, text/plain, */*");
-            Http.Resp r = Http.postForm("https://ttwid.bytedance.com/ttwid/union/register/", h, body, cookies);
+            Http.Resp r = loginHttp(ctx, "https://ttwid.bytedance.com/ttwid/union/register/", h, body, true);
             JSONObject o = json(r);
             String redirect = o == null ? "" : o.optString("redirect_url", "");
-            if (redirect.startsWith("http")) {
-                Http.get(redirect, Http.map("Accept", "application/json, text/plain, */*"), cookies);
+            if (redirect.startsWith("https://") && isDouyinHttps(new java.net.URL(redirect))) {
+                loginHttp(ctx, redirect, Http.map("Accept", "application/json, text/plain, */*"), null, true);
             }
-            if (cookies.has("ttwid")) cookies.markTtwid();
+            synchronized (loginContextLock) {
+                if (currentLogin(ctx) && cookies.has("ttwid")) cookies.markTtwid();
+            }
         } catch (Exception ignored) {
         }
     }
@@ -295,13 +307,23 @@ public final class DouyinApi {
 
     /** A process-local identifier for the current login, or zero while signed out. */
     public int loginSessionVersion() {
-        synchronized (watchReportLock) {
-            String sid = cookies.get("sessionid");
-            if (sid == null || sid.isEmpty()) sid = cookies.get("sessionid_ss");
+        synchronized (loginContextLock) {
+            String sid = sessionId();
             if (sid != null && (sid.isEmpty() || sid.equals(cookies.readInvalidSession()))) sid = null;
             if (!java.util.Objects.equals(watchReportSessionId, sid)) resetWatchReports(sid);
-            return sid == null ? 0 : watchReportSessionVersion;
+            return sid == null ? 0 : authEpoch.get() + 1;
         }
+    }
+
+    private int watchSessionVersion() {
+        synchronized (loginContextLock) {
+            return loginSessionVersion() == 0 ? 0 : watchReportSessionVersion;
+        }
+    }
+
+    private String sessionId() {
+        String sid = cookies.get("sessionid");
+        return sid == null || sid.isEmpty() ? cookies.get("sessionid_ss") : sid;
     }
 
     private void resetWatchReports(String sessionId) {
@@ -363,6 +385,7 @@ public final class DouyinApi {
     private Http.Resp getJson(String host, String path, Map<String, String> params, String referer, boolean argus) throws IOException {
         String qs = Http.query(params);
         String full = path + "?" + qs + "&a_bogus=" + Http.enc(Abogus.sign(qs));
+        if (loginAttempt.get() != null) return loginHttp(loginSnapshot(), host + full, headers(referer, argus), null, true);
         Http.Resp r = Http.get(host + full, headers(referer, argus), cookies);
         captureResponseMeta(r);
         return r;
@@ -372,17 +395,22 @@ public final class DouyinApi {
     private Http.Resp getAuthedJson(String host, String path, Map<String, String> params, String referer) throws IOException {
         String qs = Http.query(params);
         String full = path + "?" + qs + "&a_bogus=" + Http.enc(Abogus.sign(qs));
+        Map<String, String> h = authedHeaders(path, referer, loginContext);
+        if (loginAttempt.get() != null) return loginHttp(loginSnapshot(), host + full, h, null, true);
+        Http.Resp r = Http.get(host + full, h, cookies);
+        captureResponseMeta(r);
+        return r;
+    }
+
+    private Map<String, String> authedHeaders(String path, String referer, LoginSessionContext ctx) {
         Map<String, String> h = headers(referer, true);
         try {
             h.putAll(ticketGuard.headers(path));
         } catch (Exception e) {
             try { h.putAll(ticketGuard.publicHeaders()); } catch (Exception ignored) {}
         }
-        if (sessionDtrait == null) sessionDtrait = Dtrait.build();
-        h.put("x-tt-session-dtrait", sessionDtrait);
-        Http.Resp r = Http.get(host + full, h, cookies);
-        captureResponseMeta(r);
-        return r;
+        h.put("x-tt-session-dtrait", ctx.sessionDtrait);
+        return h;
     }
 
     private JSONObject json(Http.Resp r) {
@@ -1728,35 +1756,88 @@ public final class DouyinApi {
         return svid;
     }
 
-    private Http.Resp postSignedForm(String path, Map<String, String> p, String form, String referer)
-            throws IOException {
-        return postSignedForm(path, p, form, referer, true);
+    /** Immutable identity of an interaction, captured before it is queued or retried. */
+    public final class ActionSession {
+        private final int session;
+        private final long epoch;
+
+        private ActionSession() {
+            synchronized (loginContextLock) {
+                session = loginSessionVersion();
+                epoch = cookies.authEpoch();
+            }
+        }
+
+        public boolean isCurrent() {
+            synchronized (loginContextLock) {
+                return session == loginSessionVersion() && epoch == cookies.authEpoch();
+            }
+        }
+
+        private void requireCurrent() throws IOException {
+            if (!isCurrent()) throw new IOException("登录状态已变化，请重试");
+        }
+
+        private String fingerprint() throws IOException {
+            synchronized (loginContextLock) {
+                requireCurrent();
+                return ensureVerifyFp();
+            }
+        }
+
+        private void prepareRetry(boolean rotate) throws IOException {
+            LoginSessionContext ctx;
+            synchronized (loginContextLock) {
+                requireCurrent();
+                ctx = loginContext;
+                if (rotate) rotateVerifyFp();
+            }
+            if (rotate) {
+                try { Thread.sleep(300); }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+            } else {
+                bootstrap(true, 8000L, ctx);
+            }
+            requireCurrent();
+        }
+
+        // Pin the Cookie header before releasing the lock. Never let Http resnapshot a different
+        // account between the final check and dispatch. Neither HEAD nor POST follows redirects.
+        private Http.Resp request(String method, String url, Map<String, String> headers, String body) throws IOException {
+            synchronized (loginContextLock) {
+                requireCurrent();
+                String cookie = cookies.headerFor(url, epoch);
+                if (!cookie.isEmpty()) headers.put("Cookie", cookie);
+            }
+            Http.Resp response = Http.request(method, url, headers, body, null, false, false);
+            synchronized (loginContextLock) {
+                requireCurrent();
+                if (!cookies.mergeResponseHeaders(response.url, response.headers, epoch))
+                    throw new IOException("登录状态已变化，请重试");
+                response.authEpoch = epoch;
+            }
+            return response;
+        }
     }
 
+    public ActionSession actionSession() { return new ActionSession(); }
+
     private Http.Resp postSignedForm(String path, Map<String, String> p, String form, String referer,
-                                     boolean includeClientData) throws IOException {
+                                     ActionSession account) throws IOException {
         String qs = Http.query(p);
         String url = HOST + path + "?" + qs + "&a_bogus=" + Http.enc(Abogus.sign(qs));
-        Map<String, String> h = headers(referer, true);
-        String uifid = cookies.get("UIFID");
-        if (uifid == null || uifid.isEmpty()) uifid = cookies.get("UIFID_TEMP");
-        if (uifid != null && !uifid.isEmpty()) h.put("uifid", uifid);
-        if (includeClientData) {
-            try {
-                h.putAll(ticketGuard.headers(path));
-            } catch (Exception e) {
-                android.util.Log.d("dytv-actions", "ticketGuard.headers fallback: " + e);
-                h.putAll(ticketGuard.publicHeaders());
-            }
-        } else {
-            h.putAll(ticketGuard.publicHeaders());
+        Map<String, String> h;
+        synchronized (loginContextLock) {
+            account.requireCurrent();
+            h = authedHeaders(path, referer, loginContext);
         }
-        if (sessionDtrait == null) sessionDtrait = Dtrait.build();
-        h.put("x-tt-session-dtrait", sessionDtrait);
-        String csrf = webCsrf(referer);
+        String csrf = webCsrf(referer, account);
         if (!csrf.isEmpty()) h.put("x-secsdk-csrf-token", csrf);
         h.put("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
-        Http.Resp r = Http.postFormNoRedirect(url, h, form, cookies);
+        Http.Resp r = account.request("POST", url, h, form);
         captureResponseMeta(r);
         return r;
     }
@@ -1765,18 +1846,27 @@ public final class DouyinApi {
     public boolean lastLikeAuthError() { return lastLikeAuthError; }
 
     public boolean like(String awemeId, boolean like) {
-        lastLikeError = "";
-        lastLikeAuthError = false;
-        if (!loggedIn()) {
-            lastLikeAuthError = true;
-            lastLikeError = "请先扫码登录";
-            return false;
+        return like(awemeId, like, actionSession());
+    }
+
+    public boolean like(String awemeId, boolean like, ActionSession account) {
+        synchronized (loginContextLock) {
+            if (!account.isCurrent()) return false;
+            lastLikeError = "";
+            lastLikeAuthError = false;
+            if (account.session == 0) {
+                lastLikeAuthError = true;
+                lastLikeError = "请先扫码登录";
+                return false;
+            }
+            if (awemeId == null || !awemeId.matches("[0-9]{6,22}")) return false;
         }
-        if (awemeId == null || !awemeId.matches("[0-9]{6,22}")) return false;
         try {
-            boolean ok = like ? commitDigg(awemeId, true, 2)
-                    : (cancelDiggMulti(awemeId) || commitDigg(awemeId, false, 2));
-            if (ok) {
+            boolean ok = like ? commitDigg(awemeId, true, 2, account)
+                    : (cancelDiggMulti(awemeId, account) || commitDigg(awemeId, false, 2, account));
+            if (!ok) return false;
+            synchronized (loginContextLock) {
+                if (!account.isCurrent()) return false;
                 lastLikeError = "";
                 lastLikeAuthError = false;
                 likedInSession.put(awemeId, like);
@@ -1785,20 +1875,22 @@ public final class DouyinApi {
             return ok;
         } catch (Exception e) {
             android.util.Log.d("dytv-actions", (like ? "like" : "unlike") + " error " + e);
-            lastLikeError = e.getMessage() == null ? "网络异常" : e.getMessage();
+            synchronized (loginContextLock) {
+                if (account.isCurrent()) lastLikeError = e.getMessage() == null ? "网络异常" : e.getMessage();
+            }
             return false;
         }
     }
 
-    private boolean commitDigg(String awemeId, boolean like, int retriesLeft) throws IOException {
+    private boolean commitDigg(String awemeId, boolean like, int retriesLeft, ActionSession account) throws IOException {
         Map<String, String> p = base();
-        String svid = ensureVerifyFp();
+        String svid = account.fingerprint();
         p.put("verifyFp", svid);
         p.put("fp", svid);
         p.put("msToken", cookies.get("msToken"));
         String form = Http.query(Http.map("aweme_id", awemeId, "item_type", "0", "type", like ? "1" : "0"));
         Http.Resp r = postSignedForm("/aweme/v1/web/commit/item/digg/", p, form,
-                HOST + "/?recommend=1", true);
+                HOST + "/?recommend=1", account);
         JSONObject o = json(r);
         int code = o == null ? -1 : o.optInt("status_code", -1);
         boolean ok = o != null && code == 0;
@@ -1809,17 +1901,13 @@ public final class DouyinApi {
                 + " HTTP " + r.status + ", code=" + code
                 + ", bdt=" + (bdt != null) + ", tg=" + tgRes + "/" + tgKey
                 + ", body=" + (r.text == null ? "null" : r.text.substring(0, Math.min(200, r.text.length()))));
-        if (!ok && retriesLeft > 0 && bdt != null) {
-            // bdturing 滑块拦截会绑定旧 s_v_web_id；轮换并短暂停顿后重试即可自动恢复点赞。
-            cookies.put("s_v_web_id", verifyFp());
-            try { Thread.sleep(300); } catch (InterruptedException ignored) {}
-            return commitDigg(awemeId, like, retriesLeft - 1);
+        if (!ok && retriesLeft > 0 && (bdt != null || code == 8)) {
+            account.prepareRetry(bdt != null);
+            return commitDigg(awemeId, like, retriesLeft - 1, account);
         }
-        if (!ok && retriesLeft > 0 && code == 8) {
-            bootstrap(true);
-            return commitDigg(awemeId, like, retriesLeft - 1);
-        }
-        if (!ok) {
+        synchronized (loginContextLock) {
+            if (!account.isCurrent()) return false;
+            if (ok) return true;
             if (code == 8) {
                 lastLikeAuthError = true;
                 lastLikeError = "登录会话已失效，请重新扫码";
@@ -1831,19 +1919,19 @@ public final class DouyinApi {
                 lastLikeError = o.optString("status_msg");
             }
         }
-        return ok;
+        return false;
     }
 
-    private boolean cancelDiggMulti(String awemeId) throws IOException {
+    private boolean cancelDiggMulti(String awemeId, ActionSession account) throws IOException {
         Map<String, String> p = minimalWebParams(true);
-        String svid = ensureVerifyFp();
+        String svid = account.fingerprint();
         p.put("verifyFp", svid);
         p.put("fp", svid);
         p.put("msToken", cookies.get("msToken"));
         String itemTypeMap = "{\"" + awemeId + "\":0}";
         String form = Http.query(Http.map("aweme_ids", awemeId, "item_type_map", itemTypeMap));
         Http.Resp r = postSignedForm("/aweme/v1/web/cancel/item/digg/multi/", p, form,
-                HOST + "/user/self?showTab=like", true);
+                HOST + "/user/self?showTab=like", account);
         JSONObject o = json(r);
         int code = o == null ? -1 : o.optInt("status_code", -1);
         boolean ok = o != null && code == 0;
@@ -1851,9 +1939,12 @@ public final class DouyinApi {
         android.util.Log.d("dytv-actions", "unlike-multi HTTP " + r.status
                 + ", code=" + code + ", tg=" + tgRes
                 + ", body=" + (r.text == null ? "null" : r.text.substring(0, Math.min(200, r.text.length()))));
-        if (!ok && code == 8) {
-            lastLikeAuthError = true;
-            lastLikeError = "登录会话已失效，请重新扫码";
+        synchronized (loginContextLock) {
+            if (!account.isCurrent()) return false;
+            if (!ok && code == 8) {
+                lastLikeAuthError = true;
+                lastLikeError = "登录会话已失效，请重新扫码";
+            }
         }
         return ok;
     }
@@ -1867,17 +1958,26 @@ public final class DouyinApi {
     public boolean lastCollectAuthError() { return lastCollectAuthError; }
 
     public boolean collect(String awemeId, boolean collect) {
-        lastCollectError = "";
-        lastCollectAuthError = false;
-        if (!loggedIn()) {
-            lastCollectAuthError = true;
-            lastCollectError = "请先扫码登录";
-            return false;
+        return collect(awemeId, collect, actionSession());
+    }
+
+    public boolean collect(String awemeId, boolean collect, ActionSession account) {
+        synchronized (loginContextLock) {
+            if (!account.isCurrent()) return false;
+            lastCollectError = "";
+            lastCollectAuthError = false;
+            if (account.session == 0) {
+                lastCollectAuthError = true;
+                lastCollectError = "请先扫码登录";
+                return false;
+            }
+            if (awemeId == null || !awemeId.matches("[0-9]{6,22}")) return false;
         }
-        if (awemeId == null || !awemeId.matches("[0-9]{6,22}")) return false;
         try {
-            boolean ok = commitCollect(awemeId, collect, 2);
-            if (ok) {
+            boolean ok = commitCollect(awemeId, collect, 2, account);
+            if (!ok) return false;
+            synchronized (loginContextLock) {
+                if (!account.isCurrent()) return false;
                 lastCollectError = "";
                 lastCollectAuthError = false;
                 collectedInSession.put(awemeId, collect);
@@ -1886,14 +1986,16 @@ public final class DouyinApi {
             return ok;
         } catch (Exception e) {
             android.util.Log.d("dytv-actions", (collect ? "collect" : "uncollect") + " error " + e);
-            lastCollectError = e.getMessage() == null ? "网络异常" : e.getMessage();
+            synchronized (loginContextLock) {
+                if (account.isCurrent()) lastCollectError = e.getMessage() == null ? "网络异常" : e.getMessage();
+            }
             return false;
         }
     }
 
-    private boolean commitCollect(String awemeId, boolean collect, int retriesLeft) throws IOException {
+    private boolean commitCollect(String awemeId, boolean collect, int retriesLeft, ActionSession account) throws IOException {
         Map<String, String> p = base();
-        String svid = ensureVerifyFp();
+        String svid = account.fingerprint();
         p.put("verifyFp", svid);
         p.put("fp", svid);
         p.put("msToken", cookies.get("msToken"));
@@ -1902,7 +2004,7 @@ public final class DouyinApi {
                 "aweme_id", awemeId,
                 "aweme_type", "0"));
         Http.Resp r = postSignedForm("/aweme/v1/web/aweme/collect/", p, form,
-                HOST + "/?recommend=1", true);
+                HOST + "/?recommend=1", account);
         JSONObject o = json(r);
         int code = o == null ? -1 : o.optInt("status_code", -1);
         boolean ok = o != null && code == 0;
@@ -1912,16 +2014,13 @@ public final class DouyinApi {
                 + " HTTP " + r.status + ", code=" + code + ", bdt=" + (bdt != null)
                 + ", tg=" + tgRes
                 + ", body=" + (r.text == null ? "null" : r.text.substring(0, Math.min(200, r.text.length()))));
-        if (!ok && retriesLeft > 0 && bdt != null) {
-            cookies.put("s_v_web_id", verifyFp());
-            try { Thread.sleep(300); } catch (InterruptedException ignored) {}
-            return commitCollect(awemeId, collect, retriesLeft - 1);
+        if (!ok && retriesLeft > 0 && (bdt != null || code == 8)) {
+            account.prepareRetry(bdt != null);
+            return commitCollect(awemeId, collect, retriesLeft - 1, account);
         }
-        if (!ok && retriesLeft > 0 && code == 8) {
-            bootstrap(true);
-            return commitCollect(awemeId, collect, retriesLeft - 1);
-        }
-        if (!ok) {
+        synchronized (loginContextLock) {
+            if (!account.isCurrent()) return false;
+            if (ok) return true;
             if (code == 8) {
                 lastCollectAuthError = true;
                 lastCollectError = "登录会话已失效，请重新扫码";
@@ -1933,7 +2032,7 @@ public final class DouyinApi {
                 lastCollectError = o.optString("status_msg");
             }
         }
-        return ok;
+        return false;
     }
 
     public void applyKnownLike(Aweme item) {
@@ -1973,22 +2072,31 @@ public final class DouyinApi {
     }
 
     public boolean follow(String secUid, String uid, boolean follow) {
-        lastFollowError = "";
-        lastFollowAuthError = false;
-        if (!loggedIn()) {
-            lastFollowAuthError = true;
-            lastFollowError = "请先扫码登录";
-            return false;
-        }
+        return follow(secUid, uid, follow, actionSession());
+    }
+
+    public boolean follow(String secUid, String uid, boolean follow, ActionSession account) {
         String cleanSec = secUid == null ? "" : secUid.trim();
         String cleanUid = uid == null ? "" : uid.trim();
-        if (cleanSec.isEmpty() && cleanUid.isEmpty()) {
-            lastFollowError = "缺少作者标识";
-            return false;
+        synchronized (loginContextLock) {
+            if (!account.isCurrent()) return false;
+            lastFollowError = "";
+            lastFollowAuthError = false;
+            if (account.session == 0) {
+                lastFollowAuthError = true;
+                lastFollowError = "请先扫码登录";
+                return false;
+            }
+            if (cleanSec.isEmpty() && cleanUid.isEmpty()) {
+                lastFollowError = "缺少作者标识";
+                return false;
+            }
         }
         try {
-            boolean ok = commitFollow(cleanSec, cleanUid, follow, 2);
-            if (ok) {
+            boolean ok = commitFollow(cleanSec, cleanUid, follow, 2, account);
+            if (!ok) return false;
+            synchronized (loginContextLock) {
+                if (!account.isCurrent()) return false;
                 lastFollowError = "";
                 lastFollowAuthError = false;
                 if (!cleanSec.isEmpty()) followedInSession.put(cleanSec, follow);
@@ -1997,14 +2105,16 @@ public final class DouyinApi {
             return ok;
         } catch (Exception e) {
             android.util.Log.d("dytv-actions", (follow ? "follow" : "unfollow") + " error " + e);
-            lastFollowError = e.getMessage() == null ? "网络异常" : e.getMessage();
+            synchronized (loginContextLock) {
+                if (account.isCurrent()) lastFollowError = e.getMessage() == null ? "网络异常" : e.getMessage();
+            }
             return false;
         }
     }
 
-    private boolean commitFollow(String secUid, String uid, boolean follow, int retriesLeft) throws IOException {
+    private boolean commitFollow(String secUid, String uid, boolean follow, int retriesLeft, ActionSession account) throws IOException {
         Map<String, String> p = base();
-        String svid = ensureVerifyFp();
+        String svid = account.fingerprint();
         p.put("verifyFp", svid);
         p.put("fp", svid);
         p.put("msToken", cookies.get("msToken"));
@@ -2016,7 +2126,7 @@ public final class DouyinApi {
         bodyMap.put("from_pre", "0");
         bodyMap.put("channel_id", "0");
         String referer = !secUid.isEmpty() ? HOST + "/user/" + Http.enc(secUid) : HOST + "/?recommend=1";
-        Http.Resp r = postSignedForm("/aweme/v1/web/commit/follow/user/", p, Http.query(bodyMap), referer, true);
+        Http.Resp r = postSignedForm("/aweme/v1/web/commit/follow/user/", p, Http.query(bodyMap), referer, account);
         JSONObject o = json(r);
         int code = o == null ? -1 : o.optInt("status_code", -1);
         boolean ok = o != null && code == 0;
@@ -2029,12 +2139,13 @@ public final class DouyinApi {
                 + ", hasTicket=" + ticketGuard.hasTicket()
                 + ", body=" + (r.text == null ? "null" : r.text.substring(0, Math.min(200, r.text.length()))));
         if (!ok && r.status == 403) {
+            account.requireCurrent();
             Map<String, String> p2 = base();
             p2.putAll(bodyMap);
             p2.put("verifyFp", svid);
             p2.put("fp", svid);
             p2.put("msToken", cookies.get("msToken"));
-            Http.Resp r2 = postSignedForm("/aweme/v1/web/commit/follow/user/", p2, "", referer, true);
+            Http.Resp r2 = postSignedForm("/aweme/v1/web/commit/follow/user/", p2, "", referer, account);
             JSONObject o2 = json(r2);
             int code2 = o2 == null ? -1 : o2.optInt("status_code", -1);
             boolean ok2 = o2 != null && code2 == 0;
@@ -2055,16 +2166,13 @@ public final class DouyinApi {
                 tgRes = tgRes2;
             }
         }
-        if (!ok && retriesLeft > 0 && bdt != null) {
-            cookies.put("s_v_web_id", verifyFp());
-            try { Thread.sleep(300); } catch (InterruptedException ignored) {}
-            return commitFollow(secUid, uid, follow, retriesLeft - 1);
+        if (!ok && retriesLeft > 0 && (bdt != null || code == 8)) {
+            account.prepareRetry(bdt != null);
+            return commitFollow(secUid, uid, follow, retriesLeft - 1, account);
         }
-        if (!ok && retriesLeft > 0 && code == 8) {
-            bootstrap(true);
-            return commitFollow(secUid, uid, follow, retriesLeft - 1);
-        }
-        if (!ok) {
+        synchronized (loginContextLock) {
+            if (!account.isCurrent()) return false;
+            if (ok) return true;
             if (code == 8) {
                 lastFollowAuthError = true;
                 lastFollowError = "登录会话已失效，请重新扫码";
@@ -2081,7 +2189,7 @@ public final class DouyinApi {
                 lastFollowError = "操作失败（" + code + "）";
             }
         }
-        return ok;
+        return false;
     }
 
     /** 关注页视频流：已关注创作者发布的视频（分页），不可用时回退朋友流。 */
@@ -2139,33 +2247,38 @@ public final class DouyinApi {
     }
 
 
-    private String webCsrf(String referer) {
-        int curSession = loginSessionVersion();
+    private String webCsrf(String referer, ActionSession account) {
         long now = System.currentTimeMillis();
-        String cached = cachedCsrfToken;
-        if (!cached.isEmpty() && cachedCsrfSession == curSession && now - cachedCsrfAt < 10 * 60 * 1000L) {
-            return cached;
+        synchronized (loginContextLock) {
+            if (!account.isCurrent()) return "";
+            if (!cachedCsrfToken.isEmpty() && cachedCsrfSession == account.session
+                    && cachedCsrfEpoch == account.epoch && now - cachedCsrfAt < 10 * 60 * 1000L) {
+                return cachedCsrfToken;
+            }
         }
         try {
-            Http.Resp response = Http.request("HEAD", HOST + "/service/2/abtest_config/",
-                    Http.map("Referer", referer, "x-secsdk-csrf-request", "1", "x-secsdk-csrf-version", "1.2.22"),
-                    (String) null, cookies, false, false);
+            Http.Resp response = account.request("HEAD", HOST + "/service/2/abtest_config/",
+                    Http.map("Referer", referer, "x-secsdk-csrf-request", "1", "x-secsdk-csrf-version", "1.2.22"), null);
             String raw = response.header("X-Ware-Csrf-Token");
-            if (raw != null) {
-                String[] parts = raw.split(",", -1);
-                if (parts.length > 1) {
-                    String token = parts[1].trim();
-                    if (!token.isEmpty()) {
-                        cachedCsrfToken = token;
-                        cachedCsrfAt = now;
-                        cachedCsrfSession = curSession;
-                        return token;
-                    }
-                }
+            String[] parts = raw == null ? new String[0] : raw.split(",", -1);
+            String token = parts.length > 1 ? parts[1].trim() : "";
+            synchronized (loginContextLock) {
+                if (token.isEmpty() || !account.isCurrent()) return "";
+                cachedCsrfToken = token;
+                cachedCsrfAt = now;
+                cachedCsrfSession = account.session;
+                cachedCsrfEpoch = account.epoch;
+                return token;
             }
-        } catch (IOException ignored) {
+        } catch (IOException ignored) { return ""; }
+    }
+
+    public String cachedSelfSecUid() {
+        synchronized (loginContextLock) {
+            if (!loggedIn()) return "";
+            String secUid = cachedSelfUser == null ? "" : cachedSelfUser.optString("sec_uid", "");
+            return secUid.isEmpty() ? cookies.getAccountSecUid() : secUid;
         }
-        return "";
     }
 
     public String selfSecUid() {
@@ -2454,16 +2567,21 @@ public final class DouyinApi {
     }
 
     public void reportWatch(Aweme a, long progressMs, String prevAwemeId, boolean prevSeen) {
+        reportWatch(a, progressMs, prevAwemeId, prevSeen, actionSession());
+    }
+
+    public void reportWatch(Aweme a, long progressMs, String prevAwemeId, boolean prevSeen, ActionSession account) {
         if (a == null || a.id == null || !a.id.matches("[0-9]{6,22}")) return;
-        rememberRecentGid(a.id);
         try {
             final int session;
-            synchronized (watchReportLock) {
-                session = loginSessionVersion();
+            synchronized (loginContextLock) {
+                if (!account.isCurrent()) return;
+                rememberRecentGid(a.id);
+                session = watchSessionVersion();
                 if (session == 0 || watchReportDisabled || !reportedWatchIds.add(a.id)) return;
             }
             Map<String, String> p = base();
-            String fp = ensureVerifyFp();
+            String fp = account.fingerprint();
             p.put("verifyFp", fp);
             p.put("fp", fp);
             p.put("msToken", cookies.get("msToken"));
@@ -2478,7 +2596,7 @@ public final class DouyinApi {
                 history.put("pre_item_seen", String.valueOf(prevSeen));
             }
             String result = "history=" + postWatchForm("/aweme/v1/web/history/write/", p, history,
-                    HOST + "/video/" + a.id, session);
+                    HOST + "/video/" + a.id, session, account);
             // 只上报观看历史；/aweme/v1/web/aweme/stats/ 属于播放埋点，按条上报很容易被判定异常，
             // 对功能又没有收益，这里不再发送，降低整机风控概率。
             Diag.i("watch", "id=" + a.id + " " + result);
@@ -2488,15 +2606,15 @@ public final class DouyinApi {
     }
 
     private String postWatchForm(String path, Map<String, String> query, Map<String, String> form,
-                                 String referer, int session) {
-        if (loginSessionVersion() != session || watchReportDisabled) return "skipped";
+                                 String referer, int session, ActionSession account) {
+        if (watchSessionVersion() != session || watchReportDisabled) return "skipped";
         try {
-            Http.Resp response = postSignedForm(path, query, Http.query(form), referer);
+            Http.Resp response = postSignedForm(path, query, Http.query(form), referer, account);
             JSONObject body = json(response);
             int code = body == null ? -1 : body.optInt("status_code", -1);
             boolean blocked = response.header("X-Vc-Bdturing-Parameters") != null;
-            synchronized (watchReportLock) {
-                if (loginSessionVersion() == session && !watchReportDisabled) {
+            synchronized (loginContextLock) {
+                if (watchSessionVersion() == session && !watchReportDisabled) {
                     if (blocked) {
                         watchReportDisabled = true;
                         Diag.w("watch", "reporting disabled after risk-control response");
@@ -2519,25 +2637,235 @@ public final class DouyinApi {
     // ---------- QR login ----------
 
     private static final String PASSPORT_APP_KEY = "163e7ce78d58971a41f5b969996d85c2";
-    private String passportTraceId = hex(4);
-    private String verifyPortrait = java.util.UUID.randomUUID().toString() + ".login";
-    private String sessionDtrait;
-    private volatile boolean msTokenCaptured;
+    public enum PassportOutcome {
+        SUCCESS, PENDING_SCAN, SCANNED, MFA_SMS_REQUIRED, UNSUPPORTED_CHALLENGE,
+        RISK_BLOCKED, INVALID_INPUT, RATE_LIMITED, EXPIRED, NETWORK_ERROR;
 
-    private void startLoginSession() {
-        synchronized (watchReportLock) {
-            resetWatchReports(watchReportSessionId);
+        public String wireName() { return name().toLowerCase(java.util.Locale.ROOT); }
+    }
+
+    private static final class LoginSessionContext {
+        final String passportTraceId, verifyPortrait, sessionDtrait;
+        final int epoch;
+        StagedLogin staged;
+        String previousSid, previousSecondary;
+
+        LoginSessionContext(int epoch) {
+            this.epoch = epoch;
+            passportTraceId = hex(4);
+            verifyPortrait = java.util.UUID.randomUUID().toString() + ".login";
+            sessionDtrait = Dtrait.build();
         }
-        passportTraceId = hex(4);
-        verifyPortrait = java.util.UUID.randomUUID().toString() + ".login";
-        sessionDtrait = Dtrait.build();
-        cookies.put("biz_trace_id", passportTraceId);
+
+        // Replace the context without changing the passport headers of the current account.
+        LoginSessionContext(LoginSessionContext previous, int epoch) {
+            this.epoch = epoch;
+            passportTraceId = previous.passportTraceId;
+            verifyPortrait = previous.verifyPortrait;
+            sessionDtrait = previous.sessionDtrait;
+        }
+    }
+
+    private final Object loginContextLock = new Object();
+    private final AtomicInteger authEpoch = new AtomicInteger();
+    private volatile LoginSessionContext loginContext = new LoginSessionContext(0);
+    private volatile boolean msTokenCaptured;
+    // Only the login worker has a cancellation predicate. Direct API calls still check the auth epoch.
+    private final ThreadLocal<BooleanSupplier> loginAttempt = new ThreadLocal<>();
+
+    public void runLoginAttempt(BooleanSupplier current, Runnable action) {
+        int epoch = authEpoch.get();
+        loginAttempt.set(() -> epoch == authEpoch.get() && current.getAsBoolean());
+        try { action.run(); } finally { loginAttempt.remove(); }
+    }
+
+    // Order per-request cancellation against the final credential publication, without
+    // advancing the generation shared by other requests queued for this challenge.
+    public void cancelLoginRequest(java.util.concurrent.atomic.AtomicBoolean cancelled) {
+        synchronized (loginContextLock) { cancelled.set(true); }
+    }
+
+    private LoginSessionContext loginSnapshot() {
+        synchronized (loginContextLock) { return loginContext; }
+    }
+
+    private boolean currentLogin(LoginSessionContext ctx) {
+        BooleanSupplier current = loginAttempt.get();
+        return ctx == loginContext && ctx.epoch == authEpoch.get() && (current == null || current.getAsBoolean());
+    }
+
+    private LoginSessionContext startLoginSession() throws Exception {
+        LoginSessionContext ctx = new LoginSessionContext(authEpoch.get());
+        synchronized (loginContextLock) {
+            if (ctx.epoch != authEpoch.get() || !currentLogin(loginContext)) throw new IOException("登录已取消");
+            ctx.previousSid = cookies.get("sessionid");
+            ctx.previousSecondary = cookies.get("sessionid_ss");
+            loginContext = ctx;
+            cookies.put("biz_trace_id", ctx.passportTraceId);
+            ticketGuard.prepareLogin();
+            return ctx;
+        }
+    }
+
+    // Generation changes and credential publication have one ordering, including normal UI shutdown.
+    public long advanceLoginAttempt(java.util.concurrent.atomic.AtomicLong generation) {
+        synchronized (loginContextLock) {
+            loginContext = new LoginSessionContext(loginContext, authEpoch.get());
+            return generation.incrementAndGet();
+        }
+    }
+
+    private static final Set<String> LOGIN_COOKIES = CookieStore.LOGIN_COOKIES;
+
+    // Only the delta is staged. A session already present in the live jar cannot prove a new login.
+    private final class StagedLogin {
+        final List<Http.Resp> responses = new ArrayList<>();
+        final Map<String, java.net.HttpCookie> changes = new LinkedHashMap<>();
+        boolean profileRevoked;
+        final String originalSid = cookies.get("sessionid");
+        final String originalSecondary = cookies.get("sessionid_ss");
+        final LoginSessionContext origin = loginContext;
+
+        boolean validSession(String name) {
+            java.net.HttpCookie c = changes.get(name);
+            if (c == null || c.hasExpired()) return false;
+            String value = c.getValue();
+            return !value.isEmpty() && !value.equals(cookies.readInvalidSession())
+                    && !value.equals(origin.previousSid) && !value.equals(origin.previousSecondary)
+                    && !value.equals(originalSid) && !value.equals(originalSecondary)
+                    && !value.equals(cookies.get("sessionid")) && !value.equals(cookies.get("sessionid_ss"));
+        }
+
+        boolean hasSession() {
+            return validSession("sessionid") || validSession("sessionid_ss");
+        }
+
+        String header(String url) {
+            if (!Http.isDouyinHost(url)) return "";
+            Map<String, String> jar = cookies.loginBase();
+            for (java.net.HttpCookie c : changes.values()) {
+                if (c.hasExpired()) jar.remove(c.getName());
+                else jar.put(c.getName(), c.getValue());
+            }
+            if (!validSession("sessionid")) jar.remove("sessionid");
+            if (!validSession("sessionid_ss")) jar.remove("sessionid_ss");
+            return CookieStore.formatHeader(jar);
+        }
+
+        void capture(Http.Resp r, boolean profileOnly) {
+            if (!Http.isDouyinHost(r.url)) return;
+            if (!profileOnly) {
+                if (r.status < 200 || r.status >= 400) return;
+                responses.add(r);
+            }
+            if (r.headers == null) return;
+            for (Map.Entry<String, List<String>> field : r.headers.entrySet()) {
+                if (!"Set-Cookie".equalsIgnoreCase(field.getKey()) || field.getValue() == null) continue;
+                for (String value : field.getValue()) {
+                    if (value == null) continue;
+                    for (String line : value.split("\n")) {
+                        try {
+                            java.net.HttpCookie c = java.net.HttpCookie.parse(line.trim()).get(0);
+                            String domain = c.getDomain();
+                            if (domain != null) {
+                                if (domain.startsWith(".")) domain = domain.substring(1);
+                                String host = new java.net.URL(r.url).getHost();
+                                if (!Http.isDouyinHost("https://" + domain) || !(host.equals(domain) || host.endsWith("." + domain))) continue;
+                            }
+                            if (c.getValue().isEmpty() || "deleted".equalsIgnoreCase(c.getValue())
+                                    || line.matches("(?i).*;\\s*max-age\\s*=\\s*-.*")) c.setMaxAge(0);
+                            if (profileOnly) {
+                                // Profile can revoke the provisional session, never supply or replace it.
+                                if (c.hasExpired() && ("sessionid".equals(c.getName()) || "sessionid_ss".equals(c.getName()))) {
+                                    profileRevoked = true;
+                                }
+                            } else {
+                                changes.put(c.getName(), c);
+                            }
+                        } catch (IllegalArgumentException | IOException ignored) { /* malformed cookie */ }
+                    }
+                }
+            }
+        }
+
+        boolean apply(boolean authenticated) {
+            // Freeze the valid pair before writing. A stale primary must not shadow a fresh secondary.
+            String sid = authenticated && validSession("sessionid") ? changes.get("sessionid").getValue() : null;
+            String ss = authenticated && validSession("sessionid_ss") ? changes.get("sessionid_ss").getValue() : null;
+            if (authenticated && sid == null && ss == null) return false;
+            Map<String, String> delta = new LinkedHashMap<>();
+            for (java.net.HttpCookie c : changes.values()) {
+                String name = c.getName();
+                if ("sessionid".equals(name) || "sessionid_ss".equals(name)) continue;
+                String value = c.hasExpired() ? null : c.getValue();
+                if (authenticated) delta.put(name, value);
+                else if (!LOGIN_COOKIES.contains(name)) cookies.put(name, value);
+            }
+            if (authenticated) {
+                delta.put("sessionid", sid);
+                delta.put("sessionid_ss", ss);
+                cookies.commitStagedLogin(delta);
+                ticketGuard.clear();
+            }
+            for (Http.Resp response : responses) {
+                captureMsToken(response);
+                // Leave cookie fallback to finishLogin so a headerless hop cannot replace a ticket.
+                String ticket = response.header("bd-ticket-guard-server-data");
+                if (authenticated && ticket != null && !ticket.isEmpty()) ticketGuard.capture(response);
+            }
+            return true;
+        }
+    }
+
+    private Http.Resp loginHttp(LoginSessionContext ctx, String url, Map<String, String> headers,
+                                String body, boolean follow) throws IOException {
+        return loginHttp(ctx, url, headers, body, follow, null);
+    }
+
+    private Http.Resp loginHttp(LoginSessionContext ctx, String url, Map<String, String> headers,
+                                String body, boolean follow, StagedLogin stage) throws IOException {
+        // Passport setup, SMS send and MFA have no publishable stage. Strip auth on every hop too.
+        boolean anonymous = stage == null && (loginAttempt.get() != null || url.startsWith(LOGIN_HOST + "/passport/web/")
+                || url.startsWith(LOGIN_HOST + "/passport/general/"));
+        for (int hop = 0; ; hop++) {
+            Map<String, String> request = new LinkedHashMap<>(headers);
+            synchronized (loginContextLock) {
+                if (!currentLogin(ctx)) throw new IOException("登录已取消");
+                String cookie;
+                if (stage != null) cookie = stage.header(url);
+                else if (anonymous) cookie = Http.isDouyinHost(url) ? CookieStore.formatHeader(cookies.loginBase()) : "";
+                else cookie = cookies.headerFor(url);
+                if (!cookie.isEmpty()) request.put("Cookie", cookie);
+            }
+            Http.Resp r = body == null ? Http.getNoRedirect(url, request, null)
+                    : Http.postFormNoRedirect(url, request, body, null);
+            synchronized (loginContextLock) {
+                if (!currentLogin(ctx)) throw new IOException("登录已取消");
+                if (stage != null) {
+                    stage.capture(r, url.startsWith(HOST + "/aweme/v1/web/user/profile/self/"));
+                } else if (Http.isDouyinHost(r.url)) {
+                    StagedLogin auxiliary = new StagedLogin();
+                    auxiliary.capture(r, false);
+                    auxiliary.apply(false);
+                } else if (url.startsWith("https://ttwid.bytedance.com/")) {
+                    // CookieStore restricts this registration host to ttwid.
+                    cookies.mergeResponseHeaders(r.url, r.headers);
+                }
+            }
+            String location = r.header("Location");
+            if (!follow || hop >= 5 || location == null || location.isEmpty()
+                    || !(r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308)) return r;
+            java.net.URL next = new java.net.URL(new java.net.URL(url), location);
+            if (!isDouyinHttps(next)) throw new IOException("登录跳转地址无效");
+            if (r.status == 301 || r.status == 302 || r.status == 303) body = null;
+            url = next.toString();
+        }
     }
 
     private enum PassportRequest { STRATEGY, QR, STATUS }
 
     /** Common parameters for the three steps of a QR login session. */
-    private Map<String, String> passportBase(PassportRequest request) {
+    private Map<String, String> passportBase(PassportRequest request, LoginSessionContext ctx) {
         Map<String, String> p = new LinkedHashMap<>();
         p.put("passport_jssdk_version", "3.4.13");
         p.put("passport_jssdk_type", "normal");
@@ -2579,7 +2907,7 @@ public final class DouyinApi {
         String pTs = String.valueOf(System.currentTimeMillis());
         p.put("p_ts", pTs);
         p.put("p_no", pNo(pTs, p.containsKey("p_ca") ? p.get("p_ca") : "0"));
-        p.put("biz_trace_id", passportTraceId);
+        p.put("biz_trace_id", ctx.passportTraceId);
         p.put("device_platform", "web_app");
         return p;
     }
@@ -2750,20 +3078,19 @@ public final class DouyinApi {
         return rawQuery + "&a_bogus=" + encComponent(Abogus.signForm(rawQuery, Http.query(body)));
     }
 
-    private Map<String, String> passportHeaders(String path, boolean post) {
+    private Map<String, String> passportHeaders(String path, boolean post, LoginSessionContext context) {
         Map<String, String> h = new LinkedHashMap<>();
         h.put("Accept", "application/json, text/javascript");
         h.put("Origin", HOST);
         h.put("Referer", HOST + "/");
         h.put("web-sdk-version", "1");
-        if (sessionDtrait == null) sessionDtrait = Dtrait.build();
-        h.put("x-tt-session-dtrait", sessionDtrait);
+        h.put("x-tt-session-dtrait", context.sessionDtrait);
         h.put("x-tt-passport-aid-sign", aidSign(path));
         String csrf = cookies.get("passport_csrf_token");
         if (csrf == null || csrf.isEmpty()) csrf = cookies.get("passport_csrf_token_default");
         if (csrf != null && !csrf.isEmpty()) h.put("x-tt-passport-csrf-token", csrf);
-        h.put("x-tt-passport-trace-id", passportTraceId);
-        h.put("x-tt-passport-verify-portrait", verifyPortrait);
+        h.put("x-tt-passport-trace-id", context.passportTraceId);
+        h.put("x-tt-passport-verify-portrait", context.verifyPortrait);
         if (post) {
             h.put("Content-Type", "application/x-www-form-urlencoded");
             h.put("x-secsdk-csrf-token", "DOWNGRADE");
@@ -2777,9 +3104,11 @@ public final class DouyinApi {
     }
 
     private void captureResponseMeta(Http.Resp r) {
-        if (r == null) return;
-        captureMsToken(r);
-        ticketGuard.capture(r);
+        synchronized (loginContextLock) {
+            if (r == null || r.authEpoch != cookies.authEpoch()) return;
+            captureMsToken(r);
+            ticketGuard.capture(r);
+        }
     }
 
     private void captureMsToken(Http.Resp r) {
@@ -2793,31 +3122,30 @@ public final class DouyinApi {
     }
 
     public JSONObject getQrCode() throws Exception {
-        startLoginSession();
-        ticketGuard.prepareLogin();
-        prepareQrLogin();
-        Map<String, String> p = passportBase(PassportRequest.QR);
+        LoginSessionContext ctx = startLoginSession();
+        prepareQrLogin(ctx);
+        Map<String, String> p = passportBase(PassportRequest.QR, ctx);
         String query = signedQuery(p, new LinkedHashMap<String, String>());
-        Http.Resp r = Http.get(LOGIN_HOST + "/passport/web/get_qrcode/?" + query,
-                passportHeaders("/passport/web/get_qrcode/", false), cookies);
-        captureMsToken(r);
-        ticketGuard.capture(r);
-        JSONObject o = json(r);
-        JSONObject data = o == null ? null : o.optJSONObject("data");
-        android.util.Log.d("dytvlogin", "QR HTTP " + r.status + ", ready="
-                + (data != null && !data.optString("qrcode").isEmpty()));
-        return data == null ? o : data;
+        Http.Resp r = loginHttp(ctx, LOGIN_HOST + "/passport/web/get_qrcode/?" + query,
+                passportHeaders("/passport/web/get_qrcode/", false, ctx), null, true);
+        JSONObject root = json(r);
+        JSONObject data = root == null ? null : root.optJSONObject("data");
+        JSONObject qr = data == null ? root : data;
+        boolean ready = hasValue(qr, "token");
+        loginDiag("qr", r.status, smsErrorCode(root, data), qr,
+                ready ? PassportOutcome.PENDING_SCAN : PassportOutcome.NETWORK_ERROR);
+        return qr;
     }
 
-    private void prepareQrLogin() {
+    private void prepareQrLogin(LoginSessionContext ctx) {
         String path = "/passport/general/login_guiding_strategy/";
         try {
-            String query = signedQuery(passportBase(PassportRequest.STRATEGY), Collections.emptyMap());
-            Map<String, String> headers = passportHeaders(path, false);
+            String query = signedQuery(passportBase(PassportRequest.STRATEGY, ctx), Collections.emptyMap());
+            Map<String, String> headers = passportHeaders(path, false, ctx);
             headers.remove("web-sdk-version");
             headers.remove("x-tt-session-dtrait");
             headers.remove("x-tt-passport-verify-portrait");
-            captureMsToken(Http.getNoRedirect(LOGIN_HOST + path + "?" + query, headers, cookies));
+            loginHttp(ctx, LOGIN_HOST + path + "?" + query, headers, null, false);
         } catch (IOException e) {
             android.util.Log.d("dytvlogin", "Login strategy request failed");
         }
@@ -2825,7 +3153,8 @@ public final class DouyinApi {
 
     public JSONObject checkQr(String token, String verifyTicket, String stdVerifyWay)
             throws Exception {
-        Map<String, String> p = passportBase(PassportRequest.STATUS);
+        LoginSessionContext ctx = loginSnapshot();
+        Map<String, String> p = passportBase(PassportRequest.STATUS, ctx);
         Map<String, String> body = new LinkedHashMap<>();
         body.put("need_logo", "false");
         // 原生端通过 HTTP 接收扫码确认，避免等待网页 WebSocket 推送。
@@ -2839,37 +3168,80 @@ public final class DouyinApi {
             body.put("std_verify_way", stdVerifyWay == null ? "mobile_sms_verify" : stdVerifyWay);
         }
         String query = signedQuery(p, body);
-        Http.Resp r = Http.postFormNoRedirect(LOGIN_HOST + "/passport/web/check_qrconnect/?" + query,
-                passportHeaders("/passport/web/check_qrconnect/", true), Http.query(body), cookies);
-        captureMsToken(r);
-        ticketGuard.capture(r);
-        String location = r.header("Location");
-        if (location != null && !location.isEmpty()) {
-            JSONObject d = new JSONObject();
-            d.put("redirect_url", location);
-            d.put("status", "3");
-            return d;
+        StagedLogin stage = new StagedLogin();
+        synchronized (loginContextLock) {
+            if (!currentLogin(ctx)) throw new IOException("登录已取消");
+            ctx.staged = null;
         }
+        Http.Resp r = loginHttp(ctx, LOGIN_HOST + "/passport/web/check_qrconnect/?" + query,
+                passportHeaders("/passport/web/check_qrconnect/", true, ctx), Http.query(body), false, stage);
+        String location = r.header("Location");
         JSONObject o = json(r);
-        if (o == null) return null;
-        JSONObject data = o.optJSONObject("data");
+        JSONObject data = o == null ? null : o.optJSONObject("data");
+        int err = o == null ? 0 : smsErrorCode(o, data);
+        String failure = passportFailure(o, data);
+        boolean shortcut = r.status / 100 == 3 && location != null && !location.isEmpty()
+                && err == 0 && failure.isEmpty() && !requiresVerification(o) && !requiresVerification(data);
+        if (o == null) {
+            o = new JSONObject();
+            if (!shortcut && !stage.hasSession()) err = r.status >= 400 ? r.status : -1;
+        }
         if (data == null) data = o;
         String[] promoted = {"redirect_url", "redirect_uri", "login_url", "scan_url", "url",
-                "status", "status_code", "error_code", "description"};
+                "status", "status_code", "verify_way", "verify_ways", "verify_ticket", "encrypt_uid", "common_params",
+                "biz_params", "account_flow", "verify_center_decision_conf", "verify_decision"};
         for (String k : promoted) {
-            if (!data.has(k) && o.has(k)) data.put(k, o.opt(k));
+            if (!hasValue(data, k) && hasValue(o, k)) data.put(k, o.opt(k));
         }
-        String status = data.optString("status", "");
-        android.util.Log.d("dytvlogin", "Poll HTTP " + r.status + ", code="
-                + data.optInt("error_code", 0) + ", state="
-                + (status.matches("[a-zA-Z_0-9]{1,20}") ? status : "?"));
+        if (err == 0 && r.status >= 400) err = r.status;
+        if ("verify".equals(o.optString("account_flow"))) data.put("account_flow", "verify");
+        data.put("error_code", err);
+        data.put("description", (Object) null);
+        data.put("httpStatus", r.status);
+        String status = failure.isEmpty() ? data.optString("status").trim().toLowerCase(java.util.Locale.ROOT) : failure;
+        boolean pending = status.matches("waiting|pending|unscanned|new|scanned|[012]");
+        boolean rejected = !failure.isEmpty() || err != 0 || requiresVerification(data) || pending;
+        if (rejected) data.put("redirect_url", (Object) null);
+        else if (shortcut) {
+            data.put("redirect_url", location);
+            status = "3";
+        }
+        data.put("status", status);
+        synchronized (loginContextLock) {
+            if (!currentLogin(ctx)) throw new IOException("登录已取消");
+            boolean auth = !rejected && stage.hasSession();
+            data.put("_staged_auth", auth);
+            if (!rejected && (auth || "confirmed".equals(status) || "3".equals(status) || hasValue(data, "redirect_url"))) {
+                ctx.staged = stage;
+            } else {
+                stage.apply(false);
+            }
+        }
         return data;
     }
 
+    private static String passportFailure(JSONObject root, JSONObject data) {
+        String failure = "";
+        for (JSONObject node : new JSONObject[]{root, data}) {
+            if (node == null) continue;
+            String status = node.optString("status").trim().toLowerCase(java.util.Locale.ROOT);
+            if ("expired".equals(status)) return status;
+            if ("failed".equals(status) || "error".equals(status)) failure = status;
+        }
+        return failure;
+    }
+
+    public static void logQrOutcome(JSONObject data, PassportOutcome outcome) {
+        loginDiag("qr_poll", data.optInt("httpStatus"), data.optInt("error_code"), data, outcome);
+    }
+
     public synchronized void logout() {
+        synchronized (loginContextLock) {
+            resetLoginContext();
+            ticketGuard.clear();
+            cookies.clear();
+        }
         resetRuntimeSessionState();
-        ticketGuard.clear();
-        cookies.clear();
         loginSessionVersion();
         if (ink.pengfei.douyin.App.get() != null && ink.pengfei.douyin.App.get().store() != null) {
             ink.pengfei.douyin.App.get().store().clearRecent();
@@ -2881,92 +3253,196 @@ public final class DouyinApi {
     /** 准备添加新账号的干净扫码环境（不删除旧账号已保存在 AccountVault 中的数据）。 */
     public synchronized void prepareForAddAccount() {
         addingAccount = true;
+        synchronized (loginContextLock) {
+            resetLoginContext();
+            ticketGuard.reloadFromCookies();
+            cookies.clearForNewAccount();
+        }
         resetRuntimeSessionState();
-        ticketGuard.reloadFromCookies();
-        cookies.clearForNewAccount();
         loginSessionVersion();
     }
 
     /** 从 AccountVault 快照无损切换/恢复目标账号运行时会话。 */
     public synchronized void restoreAccountSnapshot(JSONObject snapshot) {
         addingAccount = false;
-        resetRuntimeSessionState();
-        cookies.importSnapshot(snapshot);
-        ticketGuard.reloadFromCookies();
-        String ms = cookies.get("msToken");
-        msTokenCaptured = cookies.isMsCaptured() || (ms != null && ms.length() > 120);
-        if (cookies.lastWebBootstrapMs() > 0L
-                && System.currentTimeMillis() - cookies.lastWebBootstrapMs() <= 25 * 60 * 1000L) {
-            initializedAt = android.os.SystemClock.elapsedRealtime();
+        synchronized (loginContextLock) {
+            resetLoginContext();
+            cookies.importSnapshot(snapshot);
+            ticketGuard.reloadFromCookies();
+            String ms = cookies.get("msToken");
+            msTokenCaptured = cookies.isMsCaptured() || (ms != null && ms.length() > 120);
+            if (cookies.lastWebBootstrapMs() > 0L
+                    && System.currentTimeMillis() - cookies.lastWebBootstrapMs() <= 25 * 60 * 1000L) {
+                initializedAt = android.os.SystemClock.elapsedRealtime();
+            }
         }
+        resetRuntimeSessionState();
         loginSessionVersion();
     }
 
-    private void resetRuntimeSessionState() {
-        synchronized (selfUserLock) {
-            cachedSelfUser = null;
-            selfUserAt = 0L;
-        }
+    private void resetLoginContext() {
+        loginContext = new LoginSessionContext(authEpoch.incrementAndGet());
+        initializedAt = 0L;
+        msTokenCaptured = false;
+        cachedSelfUser = null;
+        selfUserAt = 0L;
+    }
+
+    private void resetInteractionState() {
         likedInSession.clear();
         likeRevision.incrementAndGet();
         collectedInSession.clear();
         followedInSession.clear();
         collectRevision.incrementAndGet();
+        followRevision.incrementAndGet();
         synchronized (recentGids) {
             recentGids.clear();
-        }
-        synchronized (SEARCH_LOCK) {
-            SEARCH_CACHE.clear();
         }
         resetLiveOffsets();
         cachedCsrfToken = "";
         cachedCsrfAt = 0L;
         cachedCsrfSession = -1;
-        sessionDtrait = Dtrait.build();
-        initializedAt = 0L;
-        msTokenCaptured = false;
+        cachedCsrfEpoch = -1;
+    }
+
+    private void resetRuntimeSessionState() {
+        resetInteractionState();
+        synchronized (SEARCH_LOCK) {
+            SEARCH_CACHE.clear();
+        }
     }
 
     // ---------- Direct SMS Login (convenience for VR headsets; may require CAPTCHA on some networks) ----------
 
-    private static final String SMS_RISK_HINT = "请点击「其他方式」使用手机或扫码登录";
+    private static final String SMS_RISK_HINT = "触发抖音安全验证（手机抖音不会弹窗），请点击「其他方式」使用伴侣扫码登录";
 
     private static int smsErrorCode(JSONObject root, JSONObject data) {
         if (root == null) return -1;
-        int outer = root.optInt("error_code", data == null ? -1 : 0);
-        return data == null ? outer : data.optInt("error_code", outer);
+        int outer = root.optInt("error_code", 0);
+        int inner = data == null ? 0 : data.optInt("error_code", 0);
+        if (outer == 7 || outer == 429) return outer;
+        if (inner == 7 || inner == 429) return inner;
+        if (outer == 2046 || outer == 2032) return outer;
+        if (inner != 0) return inner;
+        if (outer != 0) return outer;
+        int status = data == null ? 0 : data.optInt("status_code", 0);
+        return status != 0 ? status : root.optInt("status_code", 0);
     }
 
-    private static String smsDescription(JSONObject root, JSONObject data) {
-        String desc = data == null ? "" : data.optString("description", "");
-        return desc.isEmpty() && root != null ? root.optString("description", "") : desc;
+    private static boolean hasValue(JSONObject data, String key) {
+        if (data == null || data.isNull(key)) return false;
+        Object v = data.opt(key);
+        if (v instanceof JSONArray) return ((JSONArray) v).length() > 0;
+        if (v instanceof JSONObject) return ((JSONObject) v).length() > 0;
+        String s = v.toString().trim();
+        return !s.isEmpty() && !"null".equals(s) && !"[]".equals(s) && !"{}".equals(s);
+    }
+
+    public static boolean requiresVerification(JSONObject data) {
+        if (data == null) return false;
+        int err = data.optInt("error_code", 0);
+        return err == 2046 || err == 2032 || "verify".equals(data.optString("account_flow"))
+                || hasValue(data, "verify_ticket") || hasValue(data, "verify_way") || hasValue(data, "verify_ways")
+                || hasValue(data, "verify_center_decision_conf") || hasValue(data, "verify_decision");
     }
 
     private static boolean smsRiskBlocked(int status, int err, String desc, JSONObject data) {
-        boolean blocked = status == 429 || err == 1019 || err == 1023 || err == 1024 || err == 1104
-                || err == 1105 || err == 4031 || desc.contains("频繁")
-                || (data != null && data.has("verify_center_decision_conf"));
+        return smsRiskBlocked(status, err, desc, null, data);
+    }
+
+    private static boolean smsRiskBlocked(int status, int err, String desc, JSONObject root, JSONObject data) {
+        String text = desc == null ? "" : desc.toLowerCase(java.util.Locale.ROOT);
+        boolean blocked = err == 1019 || err == 1023 || err == 1024 || err == 1104
+                || err == 1105 || err == 2032 || err == 2046 || err == 4031
+                || requiresVerification(root) || requiresVerification(data)
+                || text.contains("安全验证") || text.contains("完成验证") || text.contains("抖音app");
         android.util.Log.d("dytvlogin", "HTTP " + status + ", code=" + err + ", riskBlocked=" + blocked);
         return blocked;
     }
 
-    /**
-     * Sends a Douyin web passport SMS login code to a China mobile number (+86).
-     * Returns JSONObject with ok / riskBlocked / error fields. Does NOT attempt to bypass CAPTCHA.
-     */
-    public JSONObject sendSmsLoginCode(String rawMobile) throws Exception {
-        String digits = rawMobile == null ? "" : rawMobile.replaceAll("[^0-9]", "");
-        if (digits.length() == 11) {
-            digits = "+86 " + digits;
-        } else if (digits.startsWith("86") && digits.length() == 13) {
-            digits = "+86 " + digits.substring(2);
-        } else if (digits.isEmpty()) {
-            throw new IOException("请输入有效手机号");
+    private static PassportOutcome smsOutcome(int status, int err, JSONObject root, JSONObject data) {
+        String desc = (root == null ? "" : root.optString("description")) + " "
+                + (data == null ? "" : data.optString("description"));
+        if (status == 429 || err == 429 || desc.contains("频繁")) return PassportOutcome.RATE_LIMITED;
+        if (smsRiskBlocked(status, err, desc, root, data)) {
+            return PassportOutcome.RISK_BLOCKED;
         }
+        String failure = passportFailure(root, data);
+        if ("expired".equals(failure)) return PassportOutcome.EXPIRED;
+        if (!failure.isEmpty()) return PassportOutcome.NETWORK_ERROR;
+        if (root == null || status / 100 != 2 || (!root.has("error_code") && data == null)) return PassportOutcome.NETWORK_ERROR;
+        return err == 0 ? PassportOutcome.SUCCESS : PassportOutcome.INVALID_INPUT;
+    }
 
-        startLoginSession();
-        ticketGuard.prepareLogin();
-        Map<String, String> p = passportBase(PassportRequest.STATUS);
+    private static String smsFailure(PassportOutcome outcome, int err, boolean send) {
+        if (outcome == PassportOutcome.EXPIRED) return "登录已过期，请重新开始";
+        if (outcome == PassportOutcome.RATE_LIMITED) return "短信请求过于频繁，请稍后再试或点击「其他方式」扫码登录";
+        if (outcome == PassportOutcome.RISK_BLOCKED) return SMS_RISK_HINT;
+        if (outcome == PassportOutcome.NETWORK_ERROR) return "登录服务暂不可用，请检查网络后重试";
+        if (err == 7) return "验证码有误或已过期，请重新输入";
+        return (send ? "发送" : "登录") + "失败，请稍后重试 (" + err + ")";
+    }
+
+    private static void loginDiag(String endpoint, int http, int err, JSONObject data, PassportOutcome outcome) {
+        String status = data == null ? "" : data.optString("status");
+        if (!status.matches("waiting|pending|scanned|confirmed|expired|error|[0-4]")) status = "";
+        List<String> ways = new ArrayList<>();
+        for (String name : verifyWayNames(data)) {
+            ways.add(name.matches("mobile_sms_verify|assist_mobile_sms_verify|pwd_verify|face_verify") ? name : "other");
+        }
+        boolean risk = outcome == PassportOutcome.RISK_BLOCKED || outcome == PassportOutcome.RATE_LIMITED;
+        Diag.i("login", "endpoint=" + endpoint + " httpStatus=" + http + " errorCode=" + err
+                + " accountFlow=" + (data != null && "verify".equals(data.optString("account_flow")) ? "verify" : "")
+                + " verifyWays=" + ways + " status=" + status + " riskBlocked=" + risk + " outcome=" + outcome.wireName());
+    }
+
+    private JSONObject smsResponse(Http.Resp r, boolean send, LoginSessionContext ctx, StagedLogin stage) throws Exception {
+        JSONObject root = json(r);
+        JSONObject data = root == null ? null : root.optJSONObject("data");
+        int err = smsErrorCode(root, data);
+        PassportOutcome outcome = smsOutcome(r.status, err, root, data);
+        String redirect = r.status / 100 == 3 ? r.header("Location") : null;
+        if (!send && redirect != null && !redirect.isEmpty() && (root == null || err == 0)
+                && passportFailure(root, data).isEmpty() && outcome == PassportOutcome.NETWORK_ERROR) {
+            // A clean passport redirect can confirm SMS without a JSON body.
+            outcome = PassportOutcome.SUCCESS;
+            err = 0;
+        }
+        if (!send && outcome == PassportOutcome.SUCCESS) {
+            if (redirect == null) redirect = data == null ? "" : data.optString("redirect_url");
+            if (redirect.isEmpty() && root != null) redirect = root.optString("redirect_url");
+            boolean confirmed = stage.hasSession() || !redirect.isEmpty() || hasValue(data, "user_id_str");
+            if (!confirmed || !finishLoginSession(ctx, stage, redirect)) {
+                outcome = PassportOutcome.NETWORK_ERROR;
+            }
+        }
+        boolean ok = outcome == PassportOutcome.SUCCESS;
+        boolean blocked = outcome == PassportOutcome.RISK_BLOCKED || outcome == PassportOutcome.UNSUPPORTED_CHALLENGE;
+        loginDiag(send ? "sms_send" : "sms_login", r.status, err, requiresVerification(root) ? root : data, outcome);
+        String message = ok ? (send ? "验证码已发送，请查收短信" : "短信登录成功") : smsFailure(outcome, err, send);
+        JSONObject result = new JSONObject().put("ok", ok).put("errorCode", err).put("riskBlocked", blocked)
+                .put("outcome", outcome.wireName()).put("message", message);
+        if (!send) result.put("loggedIn", ok).put("nickname", ok ? cachedLoginName() : "");
+        return result;
+    }
+
+    private static String chinaMobile(String raw) {
+        String digits = raw == null ? "" : raw.replaceAll("[^0-9]", "");
+        if (digits.startsWith("86") && digits.length() == 13) digits = digits.substring(2);
+        return digits.matches("1[0-9]{10}") ? "+86 " + digits : "";
+    }
+
+    private static JSONObject invalidSmsInput(String message) throws Exception {
+        return new JSONObject().put("ok", false).put("loggedIn", false).put("riskBlocked", false)
+                .put("errorCode", -1).put("outcome", PassportOutcome.INVALID_INPUT.wireName()).put("message", message);
+    }
+
+    public JSONObject sendSmsLoginCode(String rawMobile) throws Exception {
+        String digits = chinaMobile(rawMobile);
+        if (digits.isEmpty()) return invalidSmsInput("手机号格式有误，请核对后重试");
+
+        LoginSessionContext ctx = startLoginSession();
+        Map<String, String> p = passportBase(PassportRequest.STATUS, ctx);
         Map<String, String> body = new LinkedHashMap<>();
         body.put("mobile", xor5Hex(digits));
         body.put("type", xor5Hex("24"));
@@ -2977,38 +3453,22 @@ public final class DouyinApi {
 
         String path = "/passport/web/send_code/";
         String query = signedQuery(p, body);
-        Http.Resp r = Http.postForm(LOGIN_HOST + path + "?" + query, passportHeaders(path, true), Http.query(body), cookies);
-        captureResponseMeta(r);
-        JSONObject o = json(r);
-        JSONObject data = o != null ? o.optJSONObject("data") : null;
-        int err = smsErrorCode(o, data);
-        String desc = smsDescription(o, data);
-        boolean blocked = smsRiskBlocked(r.status, err, desc, data);
-        boolean ok = !blocked && err == 0 && r.status / 100 == 2;
-        JSONObject res = new JSONObject();
-        res.put("ok", ok);
-        res.put("errorCode", err);
-        res.put("riskBlocked", blocked);
-        res.put("message", blocked ? SMS_RISK_HINT : ok ? "验证码已发送，请查收短信" : (desc.isEmpty() ? "发送失败 (" + err + ")" : desc));
-        return res;
+        Http.Resp r = loginHttp(ctx, LOGIN_HOST + path + "?" + query,
+                passportHeaders(path, true, ctx), Http.query(body), false);
+        return smsResponse(r, true, ctx, null);
     }
 
     /**
      * Completes Douyin web passport SMS login with mobile number + 6-digit SMS code.
      */
     public JSONObject submitSmsLogin(String rawMobile, String rawCode) throws Exception {
-        String digits = rawMobile == null ? "" : rawMobile.replaceAll("[^0-9]", "");
-        if (digits.length() == 11) {
-            digits = "+86 " + digits;
-        } else if (digits.startsWith("86") && digits.length() == 13) {
-            digits = "+86 " + digits.substring(2);
-        }
+        String digits = chinaMobile(rawMobile);
+        if (digits.isEmpty()) return invalidSmsInput("手机号格式有误，请核对后重试");
+        LoginSessionContext ctx = loginSnapshot();
         String code = rawCode == null ? "" : rawCode.trim();
-        if (digits.isEmpty() || code.isEmpty()) {
-            throw new IOException("手机号和验证码不能为空");
-        }
+        if (!code.matches("[0-9]{6}")) return invalidSmsInput("请输入六位短信验证码");
 
-        Map<String, String> p = passportBase(PassportRequest.STATUS);
+        Map<String, String> p = passportBase(PassportRequest.STATUS, ctx);
         Map<String, String> body = new LinkedHashMap<>();
         body.put("mobile", xor5Hex(digits));
         body.put("code", xor5Hex(code));
@@ -3017,27 +3477,17 @@ public final class DouyinApi {
 
         String path = "/passport/web/sms_login/";
         String query = signedQuery(p, body);
-        Http.Resp r = Http.postForm(LOGIN_HOST + path + "?" + query, passportHeaders(path, true), Http.query(body), cookies);
-        captureResponseMeta(r);
-        JSONObject o = json(r);
-        JSONObject data = o != null ? o.optJSONObject("data") : null;
-        int err = smsErrorCode(o, data);
-        String desc = smsDescription(o, data);
-        boolean blocked = smsRiskBlocked(r.status, err, desc, data);
-        boolean ok = !blocked && err == 0 && r.status / 100 == 2 && (loggedIn() || (data != null && !data.optString("user_id_str", "").isEmpty()));
-        if (ok) {
-            cookies.saveInvalidSession(null);
-            cachedSelfUser = null;
-            selfUserAt = 0;
+        StagedLogin stage = new StagedLogin();
+        try {
+            Http.Resp r = loginHttp(ctx, LOGIN_HOST + path + "?" + query,
+                    passportHeaders(path, true, ctx), Http.query(body), false, stage);
+            JSONObject result = smsResponse(r, false, ctx, stage);
+            if (currentLogin(ctx) || (result.optBoolean("loggedIn") && loggedIn())) return result;
+        } catch (IOException e) {
+            if (currentLogin(ctx)) throw e;
         }
-        JSONObject res = new JSONObject();
-        res.put("ok", ok);
-        res.put("loggedIn", !blocked && (ok || loggedIn()));
-        res.put("errorCode", err);
-        res.put("riskBlocked", blocked);
-        res.put("nickname", ok ? selfName() : "");
-        res.put("message", blocked ? SMS_RISK_HINT : ok ? "短信登录成功" : (desc.isEmpty() ? "登录失败 (" + err + ")" : desc));
-        return res;
+        return new JSONObject().put("ok", false).put("loggedIn", false).put("riskBlocked", false)
+                .put("errorCode", -1).put("outcome", PassportOutcome.EXPIRED.wireName()).put("message", "登录已取消");
     }
 
     // ---------- SMS secondary verification (account_flow=verify) ----------
@@ -3049,28 +3499,62 @@ public final class DouyinApi {
     public static String mfaMobile(JSONObject data) {
         JSONObject way = smsWay(data);
         String mobile = way == null ? "" : way.optString("mobile", "");
-        if (mobile.length() == 11) return mobile.substring(0, 3) + "****" + mobile.substring(7);
-        return mobile;
+        String digits = chinaMobile(mobile);
+        if (!digits.isEmpty()) return digits.substring(4, 7) + "****" + digits.substring(11);
+        return mobile.matches("[0-9]{3}[*]{4}[0-9]{4}") ? mobile : "";
     }
 
-    private static JSONObject smsWay(JSONObject data) {
-        if (data == null) return null;
-        JSONArray ways = data.optJSONArray("verify_ways");
-        if (ways == null) return null;
-        for (int i = 0; i < ways.length(); i++) {
-            JSONObject w = ways.optJSONObject(i);
-            if (w != null && "mobile_sms_verify".equals(w.optString("verify_way"))) return w;
+    private static JSONObject decision(Object value) {
+        if (value instanceof JSONObject) return (JSONObject) value;
+        if (value instanceof String) {
+            try { return new JSONObject((String) value); } catch (Exception ignored) {}
         }
         return null;
     }
 
+    private static void addWay(Map<String, JSONObject> ways, Object value) {
+        JSONObject way = decision(value);
+        String name = way != null ? way.optString("verify_way") : value instanceof String ? (String) value : "";
+        if (name.matches("[a-zA-Z_][a-zA-Z_0-9]{0,63}")) {
+            if (way != null || !ways.containsKey(name)) ways.put(name, way == null ? new JSONObject() : way);
+        }
+    }
+
+    private static void collectWays(Map<String, JSONObject> ways, JSONObject data, int depth) {
+        if (data == null || depth > 3) return;
+        collectWays(ways, decision(data.opt("verify_center_decision_conf")), depth + 1);
+        collectWays(ways, decision(data.opt("verify_decision")), depth + 1);
+        if (data.opt("verify_way") instanceof String) addWay(ways, data);
+        else addWay(ways, data.opt("verify_way"));
+        JSONArray list = data.optJSONArray("verify_ways");
+        if (list != null) {
+            for (int i = 0; i < list.length(); i++) addWay(ways, list.opt(i));
+        } else {
+            addWay(ways, data.opt("verify_ways"));
+        }
+    }
+
+    private static Map<String, JSONObject> verificationWays(JSONObject data) {
+        Map<String, JSONObject> ways = new LinkedHashMap<>();
+        collectWays(ways, data, 0);
+        return ways;
+    }
+
+    public static List<String> verifyWayNames(JSONObject data) {
+        return new ArrayList<>(verificationWays(data).keySet());
+    }
+
+    private static JSONObject smsWay(JSONObject data) {
+        return verificationWays(data).get("mobile_sms_verify");
+    }
+
     public void sendMfaCode(JSONObject mfa) throws Exception {
-        mfaRequest("/passport/web/send_code/", mfaForm(mfa, null));
+        mfaRequest(loginSnapshot(), "/passport/web/send_code/", mfaForm(mfa, null));
     }
 
     /** Returns the verify ticket that must accompany the following check_qrconnect calls. */
     public String validateMfaCode(JSONObject mfa, String code) throws Exception {
-        JSONObject data = mfaRequest("/passport/web/validate_code/", mfaForm(mfa, code));
+        JSONObject data = mfaRequest(loginSnapshot(), "/passport/web/validate_code/", mfaForm(mfa, code));
         String ticket = data.optString("ticket", "");
         if (ticket.isEmpty() && data.optJSONObject("data") != null) {
             ticket = data.optJSONObject("data").optString("ticket", "");
@@ -3079,11 +3563,20 @@ public final class DouyinApi {
         return ticket;
     }
 
+    private static Object verificationParam(JSONObject data, String key, int depth) {
+        if (data == null || depth > 3) return null;
+        if (hasValue(data, key)) return data.opt(key);
+        Object value = verificationParam(decision(data.opt("verify_decision")), key, depth + 1);
+        return value != null ? value : verificationParam(decision(data.opt("verify_center_decision_conf")), key, depth + 1);
+    }
+
     private Map<String, String> mfaForm(JSONObject data, String code) {
         Map<String, String> f = new LinkedHashMap<>();
-        f.put("encrypt_uid", data.optString("encrypt_uid", ""));
-        f.put("verify_ticket", data.optString("verify_ticket", ""));
-        JSONObject common = data.optJSONObject("common_params");
+        for (String key : new String[]{"encrypt_uid", "verify_ticket"}) {
+            Object value = verificationParam(data, key, 0);
+            f.put(key, value == null ? "" : value.toString());
+        }
+        JSONObject common = decision(verificationParam(data, "common_params", 0));
         if (common != null) {
             java.util.Iterator<String> it = common.keys();
             while (it.hasNext()) {
@@ -3102,11 +3595,13 @@ public final class DouyinApi {
         f.put("std_verify_way", "mobile_sms_verify");
         f.put("new_authn_sdk_version", "1.0.0.413");
         f.put("mix_mode", "1");
+        f.put("device_platform", "web_app");
         if (code != null && !code.isEmpty()) f.put("code", xor5Hex(code));
+        else f.put("is6Digits", "1");
         return f;
     }
 
-    private JSONObject mfaRequest(String path, Map<String, String> form) throws Exception {
+    private JSONObject mfaRequest(LoginSessionContext ctx, String path, Map<String, String> form) throws Exception {
         Map<String, String> q = new LinkedHashMap<>();
         q.put("passport_jssdk_version", "5.1.2");
         q.put("passport_jssdk_type", "lite");
@@ -3115,25 +3610,32 @@ public final class DouyinApi {
         q.put("language", "zh");
         q.put("account_app_language", "zh-CN");
         q.put("new_authn_sdk_version", "1.0.0.413");
-        StringBuilder payload = new StringBuilder();
-        for (Map.Entry<String, String> e : form.entrySet()) {
-            if (payload.length() > 0) payload.append('&');
-            payload.append(e.getKey()).append('=').append(encComponent(e.getValue()));
+        q.put("device_platform", "web_app");
+        q.put("biz_trace_id", ctx.passportTraceId);
+        String query = signedQuery(q, form);
+        Http.Resp r = loginHttp(ctx, LOGIN_HOST + path + "?" + query,
+                passportHeaders(path, true, ctx), Http.query(form), true);
+        JSONObject root = json(r);
+        JSONObject data = root == null ? null : root.optJSONObject("data");
+        int err = smsErrorCode(root, data);
+        boolean send = !form.containsKey("code");
+        PassportOutcome outcome = smsOutcome(r.status, err, root, data);
+        loginDiag(send ? "mfa_send" : "mfa_verify", r.status, err, data, outcome);
+        if (outcome != PassportOutcome.SUCCESS) throw new PassportException(outcome, err, send);
+        return data == null ? root : data;
+    }
+
+    public static final class PassportException extends IOException {
+        public final PassportOutcome outcome;
+        public final int errorCode;
+
+        private PassportException(PassportOutcome outcome, int errorCode, boolean send) {
+            super(outcome == PassportOutcome.RISK_BLOCKED ? "二次验证受限，请刷新二维码重试或改用其他账号"
+                    : outcome == PassportOutcome.RATE_LIMITED ? "短信请求过于频繁，请稍后重试"
+                    : smsFailure(outcome, errorCode, send));
+            this.outcome = outcome;
+            this.errorCode = errorCode;
         }
-        Http.Resp r = Http.postForm(LOGIN_HOST + path + "?" + Http.query(q),
-                Http.map("Accept", "application/json, text/javascript",
-                        "Origin", HOST, "Referer", HOST + "/",
-                        "Content-Type", "application/x-www-form-urlencoded"),
-                payload.toString(), cookies);
-        JSONObject o = json(r);
-        if (o == null) throw new IOException("验证服务无响应");
-        JSONObject data = o.optJSONObject("data");
-        int err = data != null ? data.optInt("error_code", 0) : o.optInt("error_code", 0);
-        if (err != 0) {
-            String desc = data != null ? data.optString("description", "") : o.optString("description", "");
-            throw new IOException(desc.isEmpty() ? "验证服务返回错误 (" + err + ")" : desc);
-        }
-        return data == null ? new JSONObject() : data;
     }
 
     private static String xor5Hex(String value) {
@@ -3142,45 +3644,49 @@ public final class DouyinApi {
         return toHex(raw);
     }
 
-    /** Follows the confirmed redirect chain, merging session cookies. */
+    /** The QR poll hands its credentials to exactly one completion. */
     public boolean completeLogin(String redirectUrl) {
-        cookies.saveInvalidSession(null);
-        cachedSelfUser = null;
-        selfUserAt = 0;
-        try {
-            java.net.URL url = new java.net.URL(new java.net.URL(HOST), redirectUrl);
-            for (int i = 0; i < 6 && !redirectUrl.isEmpty() && isDouyinHttps(url); i++) {
-                Http.Resp r = Http.getNoRedirect(url.toString(),
-                        Http.map("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                                "Referer", HOST + "/"),
-                        cookies);
-                captureResponseMeta(r);
-                String loc = r.header("Location");
-                if (r.status >= 300 && r.status < 400 && loc != null) {
-                    url = new java.net.URL(url, loc);
-                } else {
-                    break;
-                }
-            }
-        } catch (IOException ignored) {
+        LoginSessionContext ctx = loginSnapshot();
+        StagedLogin stage;
+        synchronized (loginContextLock) {
+            if (!currentLogin(ctx)) return false;
+            stage = ctx.staged != null ? ctx.staged : new StagedLogin();
+            ctx.staged = null;
         }
-        if (!loggedIn() || !ticketGuard.hasPendingTicket() || !msTokenCaptured) {
-            // Ensure homepage hop runs so fresh msToken / server_data / __ac_nonce settle on the new session.
+        return finishLoginSession(ctx, stage, redirectUrl);
+    }
+
+    private boolean finishLoginSession(LoginSessionContext ctx, StagedLogin stage, String redirectUrl) {
+        if (redirectUrl != null && !redirectUrl.isEmpty()) {
             try {
-                Http.Resp home = Http.getNoRedirect(HOST + "/",
-                        Http.map("Accept", "text/html,application/xhtml+xml"), cookies);
-                captureResponseMeta(home);
-                cookies.markWebBootstrap();
-            } catch (Exception ignored) {
-            }
+                java.net.URL url = new java.net.URL(new java.net.URL(HOST), redirectUrl);
+                if (isDouyinHttps(url)) {
+                    loginHttp(ctx, url.toString(), Http.map("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                            "Referer", HOST + "/"), null, true, stage);
+                }
+            } catch (IOException ignored) { }
         }
-        boolean ready = loggedIn();
-        if (ready) {
-            cookies.saveInvalidSession(null);
-            android.util.Log.d("dytvlogin", "Session ready, private-message ticket="
-                    + ticketGuard.finishLogin());
+        boolean bootstrapped = false;
+        try {
+            Http.Resp home = loginHttp(ctx, HOST + "/", Http.map("Accept", "text/html,application/xhtml+xml"), null, false, stage);
+            bootstrapped = home.status / 100 == 2;
+        } catch (IOException ignored) { }
+        if (!currentLogin(ctx) || !stage.hasSession()) return false;
+        Http.Resp profileResp = querySelfProfileResp(false, ctx, stage);
+        JSONObject profile = json(profileResp);
+        if (stage.profileRevoked || (profileResp != null && profileResp.status == 401) || profileRejected(profile)) return false;
+        JSONObject user = profileResp != null && profileResp.status / 100 == 2 && profile != null
+                && profile.optInt("status_code", 0) == 0 ? extractSelfUser(profile) : null;
+        synchronized (loginContextLock) {
+            if (!currentLogin(ctx) || !stage.apply(true)) return false;
+            resetInteractionState();
+            if (bootstrapped) cookies.markWebBootstrap();
+            ticketGuard.finishLogin();
+            loginContext = new LoginSessionContext(ctx, authEpoch.incrementAndGet());
+            cacheSelfUser(user, true);
+            resetWatchReports(sessionId());
+            return true;
         }
-        return ready;
     }
 
     private static boolean isDouyinHttps(java.net.URL url) {
@@ -3190,7 +3696,34 @@ public final class DouyinApi {
                 || host.equals("snssdk.com") || host.endsWith(".snssdk.com"));
     }
 
+    private static boolean profileRejected(JSONObject profile) {
+        return profile != null && (profile.optInt("status_code", 0) == 8 || profile.optString("status_msg", "").contains("未登录"));
+    }
+
+    private void cacheSelfUser(JSONObject user, boolean newLogin) {
+        cachedSelfUser = user;
+        selfUserAt = user == null ? 0 : android.os.SystemClock.elapsedRealtime();
+        String secUid = user == null ? "" : user.optString("sec_uid", "");
+        if (!secUid.isEmpty() && loggedIn()) cookies.setAccountSecUid(secUid);
+        UserProfile up = UserProfile.from(user);
+        ink.pengfei.douyin.App app = ink.pengfei.douyin.App.get();
+        if (app == null) return;
+        if (app.store() != null) {
+            String name = up == null ? "" : up.nickname;
+            String avatar = up == null ? "" : up.avatar;
+            if (newLogin || !name.isEmpty()) app.store().setAccountName(name);
+            if (newLogin || !avatar.isEmpty()) app.store().setAccountAvatar(avatar);
+        }
+        if (up != null && app.accounts() != null) app.accounts().updateActiveProfile(up);
+    }
+
+    private String cachedLoginName() {
+        JSONObject user = cachedSelfUser;
+        return user == null || user.optString("nickname").isEmpty() ? "已登录" : user.optString("nickname");
+    }
+
     public String selfName() {
+        if (loginAttempt.get() != null) return cachedLoginName();
         JSONObject u = selfUser();
         if (u != null && !u.optString("nickname", "").isEmpty()) return u.optString("nickname");
         return "已登录";
@@ -3213,7 +3746,7 @@ public final class DouyinApi {
                 "skip_verify", "false", "identity_token_force_get_tag", "0",
                 "biz_trace_id", trace, "id_token_version", "1.2.10",
                 "msToken", cookies.get("msToken")));
-        Map<String, String> headers = passportHeaders(path, false);
+        Map<String, String> headers = passportHeaders(path, false, loginSnapshot());
         headers.putAll(imSignedHeaders(path));
         headers.put("Referer", HOST + "/chat?isPopup=1");
         headers.put("x-tt-passport-trace-id", trace);
@@ -3246,7 +3779,9 @@ public final class DouyinApi {
             android.util.Log.d("dytv-actions", "ticket cert HTTP " + r.status
                     + ", server=" + serverPem.length() + ", client=" + clientPem.length());
             if (!serverPem.isEmpty() || !clientPem.isEmpty()) {
-                ticketGuard.setCertBundle(serverPem, clientPem);
+                synchronized (loginContextLock) {
+                    if (r.authEpoch == cookies.authEpoch()) ticketGuard.setCertBundle(serverPem, clientPem);
+                }
             }
         } catch (Exception e) {
             android.util.Log.d("dytv-actions", "ticket cert error " + e);
@@ -3255,14 +3790,13 @@ public final class DouyinApi {
 
     Map<String, String> imSignedHeaders(String path) throws Exception {
         Map<String, String> headers = ticketGuard.headers(path);
-        if (sessionDtrait == null) sessionDtrait = Dtrait.build();
-        headers.put("x-tt-session-dtrait", sessionDtrait);
+        headers.put("x-tt-session-dtrait", loginContext.sessionDtrait);
         headers.put("x-tt-argus", "1");
         String uifid = cookies.get("UIFID");
         if (uifid == null || uifid.isEmpty()) uifid = cookies.get("UIFID_TEMP");
         if (uifid != null && !uifid.isEmpty()) headers.put("uifid", uifid);
         if ("/v1/message/send".equals(path)) {
-            String csrf = webCsrf(HOST + "/");
+            String csrf = webCsrf(HOST + "/", actionSession());
             if (!csrf.isEmpty()) headers.put("x-secsdk-csrf-token", csrf);
         }
         return headers;
@@ -3276,70 +3810,103 @@ public final class DouyinApi {
             return cached;
         }
         synchronized (selfUserLock) {
+            final LoginSessionContext ctx;
+            final String queriedSid;
+            synchronized (loginContextLock) {
+                ctx = loginContext;
+                if (!currentLogin(ctx)) return null;
+                queriedSid = sessionId();
+            }
             cached = cachedSelfUser;
             if (cached != null && android.os.SystemClock.elapsedRealtime() - selfUserAt < 120000L) {
                 return cached;
             }
-            try {
-                bootstrap(false);
-            } catch (Exception ignored) {
-            }
             boolean sawNotLogged = false;
             for (int attempt = 0; attempt < 2; attempt++) {
-                if (attempt == 1) {
-                    try {
-                        bootstrap(true);
-                    } catch (Exception ignored) {
-                    }
+                if (!currentLogin(ctx)) return null;
+                try {
+                    bootstrap(attempt == 1, 8000L, ctx);
+                } catch (Exception ignored) {
                 }
-                JSONObject o = querySelfProfile(attempt == 1 && ticketGuard.hasTicket());
-                if (o == null) continue;
-                int sc = o.optInt("status_code", 0);
-                if (sc == 8 || o.optString("status_msg", "").contains("未登录")) {
+                if (!currentLogin(ctx)) return null;
+                Http.Resp r = querySelfProfileResp(attempt == 1 && ticketGuard.hasTicket(), ctx, null);
+                if (!currentLogin(ctx)) return null;
+                if (r == null) continue;
+                JSONObject o = json(r);
+                if (r.status == 401 || profileRejected(o)) {
                     sawNotLogged = true;
                     continue;
                 }
                 JSONObject u = extractSelfUser(o);
-                if (u != null && !u.optString("nickname", "").isEmpty()) {
-                    cookies.saveInvalidSession(null);
-                    cachedSelfUser = u;
-                    selfUserAt = android.os.SystemClock.elapsedRealtime();
-                    UserProfile up = UserProfile.from(u);
-                    if (up != null && ink.pengfei.douyin.App.get() != null) {
-                        if (ink.pengfei.douyin.App.get().store() != null) {
-                            if (!up.nickname.isEmpty()) ink.pengfei.douyin.App.get().store().setAccountName(up.nickname);
-                            if (!up.avatar.isEmpty()) ink.pengfei.douyin.App.get().store().setAccountAvatar(up.avatar);
+                if (r.status / 100 == 2 && o != null && o.optInt("status_code", 0) == 0
+                        && u != null && !u.optString("nickname", "").isEmpty()) {
+                    synchronized (loginContextLock) {
+                        if (!currentLogin(ctx)) return null;
+                        if (r.status / 100 == 2 && queriedSid != null && !queriedSid.isEmpty()
+                                && queriedSid.equals(sessionId()) && !queriedSid.equals(cookies.readInvalidSession())) {
+                            rotateProfileCredentials(r, queriedSid);
                         }
-                        if (ink.pengfei.douyin.App.get().accounts() != null) {
-                            ink.pengfei.douyin.App.get().accounts().updateActiveProfile(up);
-                        }
+                        cacheSelfUser(u, false);
                     }
                     return u;
                 }
             }
-            if (sawNotLogged && confirmPassportExpired()) {
-                String sid = cookies.get("sessionid");
-                if (sid == null || sid.isEmpty()) sid = cookies.get("sessionid_ss");
-                if (sid != null && !sid.isEmpty()) cookies.saveInvalidSession(sid);
+            if (sawNotLogged && queriedSid != null && !queriedSid.isEmpty() && currentLogin(ctx) && confirmPassportExpired(ctx)) {
+                synchronized (loginContextLock) {
+                    if (currentLogin(ctx) && queriedSid.equals(sessionId()) && !queriedSid.equals(cookies.readInvalidSession())) {
+                        cookies.saveInvalidSession(queriedSid);
+                        resetLoginContext();
+                        resetWatchReports(null);
+                    }
+                }
             }
             return null;
         }
     }
 
-    private JSONObject querySelfProfile(boolean useAuthed) {
+    // Called under loginContextLock for a verified existing session. Preserve credentials not reissued.
+    private void rotateProfileCredentials(Http.Resp r, String queriedSid) {
+        if (!Http.isDouyinHost(r.url)) return;
+        StagedLogin rotation = new StagedLogin();
+        rotation.capture(r, false);
+        for (java.net.HttpCookie c : rotation.changes.values()) {
+            String name = c.getName();
+            if (!LOGIN_COOKIES.contains(name) || c.hasExpired()) continue;
+            // Rotation may promote the current secondary SID. Only interactive logins require a new value.
+            if (("sessionid".equals(name) || "sessionid_ss".equals(name))
+                    && c.getValue().equals(cookies.readInvalidSession())) continue;
+            cookies.put(name, c.getValue());
+        }
+        String ticket = r.header("bd-ticket-guard-server-data");
+        if (ticket != null && !ticket.isEmpty()) {
+            ticketGuard.capture(r);
+            ticketGuard.finishLogin();
+        }
+        String sid = sessionId();
+        if (!queriedSid.equals(sid)) resetWatchReports(sid);
+    }
+
+    private Http.Resp querySelfProfileResp(boolean useAuthed, LoginSessionContext ctx, StagedLogin stage) {
         try {
-            String svid = ensureVerifyFp();
+            String path = "/aweme/v1/web/user/profile/self/";
+            String svid;
+            Map<String, String> h;
+            synchronized (loginContextLock) {
+                if (!currentLogin(ctx)) return null;
+                // Signing can rebind a saved ticket, so it must use the queried session.
+                h = useAuthed ? authedHeaders(path, HOST + "/", ctx) : headers(HOST + "/", true);
+                svid = stage == null ? ensureVerifyFp() : cookies.get("s_v_web_id");
+            }
+            if (svid == null || svid.isEmpty()) svid = verifyFp();
             Map<String, String> p = base();
             p.put("verifyFp", svid);
             p.put("fp", svid);
             p.put("msToken", cookies.get("msToken"));
-            Http.Resp r = useAuthed
-                    ? getAuthedJson(HOST, "/aweme/v1/web/user/profile/self/", p, HOST + "/")
-                    : getJson(HOST, "/aweme/v1/web/user/profile/self/", p, HOST + "/", true);
-            JSONObject o = json(r);
-            android.util.Log.d("dytv-actions", "selfUser profile/self (auth=" + useAuthed + ") -> "
-                    + (o == null ? "null" : o.toString().substring(0, Math.min(300, o.toString().length()))));
-            return o;
+            String qs = Http.query(p);
+            String url = HOST + path + "?" + qs + "&a_bogus=" + Http.enc(Abogus.sign(qs));
+            Http.Resp r = loginHttp(ctx, url, h, null, stage == null, stage);
+            if (stage == null) android.util.Log.d("dytv-actions", "selfUser profile/self HTTP " + r.status);
+            return r;
         } catch (Exception ignored) {
             return null;
         }
@@ -3356,12 +3923,12 @@ public final class DouyinApi {
         return u;
     }
 
-    private boolean confirmPassportExpired() {
+    private boolean confirmPassportExpired(LoginSessionContext ctx) {
         try {
-            Http.Resp r = Http.get(LOGIN_HOST + "/passport/account/info/v2/?aid=6383",
+            Http.Resp r = loginHttp(ctx, LOGIN_HOST + "/passport/account/info/v2/?aid=6383",
                     Http.map("Accept", "application/json, text/plain, */*",
                             "Referer", HOST + "/", "Origin", HOST),
-                    cookies);
+                    null, true);
             JSONObject o = json(r);
             JSONObject data = o == null ? null : o.optJSONObject("data");
             int err = data == null ? 0 : data.optInt("error_code", 0);
@@ -3376,9 +3943,10 @@ public final class DouyinApi {
         StringBuilder sb = new StringBuilder();
         try {
             String path = "/passport/web/account/info/";
-            Map<String, String> p = passportBase(PassportRequest.STRATEGY);
+            LoginSessionContext ctx = loginSnapshot();
+            Map<String, String> p = passportBase(PassportRequest.STRATEGY, ctx);
             String q = signedQuery(p, Collections.emptyMap());
-            Http.Resp r1 = Http.get(LOGIN_HOST + path + "?" + q, passportHeaders(path, false), cookies);
+            Http.Resp r1 = Http.get(LOGIN_HOST + path + "?" + q, passportHeaders(path, false, ctx), cookies);
             sb.append("accInfo=").append(r1.status).append(':').append(r1.text == null ? "null"
                     : r1.text.substring(0, Math.min(200, r1.text.length())));
         } catch (Exception e) {

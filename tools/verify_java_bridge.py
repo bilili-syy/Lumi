@@ -639,6 +639,8 @@ public class WebView {
 package android.util;
 public class Log {
     public static String login;
+    public static volatile Runnable afterLoginSuccess;
+    public static final java.util.List<String> loginDiag = new java.util.ArrayList<>();
     public static int d(String tag, String msg) {
         if ("dytvlogin".equals(tag)) login = msg;
         return 0;
@@ -646,6 +648,11 @@ public class Log {
     public static final java.util.List<String> schema = new java.util.ArrayList<>();
     public static int i(String tag, String msg) {
         if ("dytv-search-schema".equals(tag)) schema.add(msg);
+        if ("dytv-login".equals(tag)) {
+            loginDiag.add(msg);
+            Runnable hook = afterLoginSuccess;
+            if (hook != null && msg.contains("outcome=success")) hook.run();
+        }
         return 0;
     }
     public static int w(String tag, String msg) { return 0; }
@@ -661,9 +668,9 @@ public class Base64 {
     public static final int NO_WRAP = 2;
     public static final int URL_SAFE = 8;
     public static final int NO_PADDING = 1;
-    public static byte[] decode(String str, int flags) { return new byte[0]; }
+    public static byte[] decode(String str, int flags) { return java.util.Base64.getDecoder().decode(str); }
     public static byte[] decode(byte[] input, int flags) { return new byte[0]; }
-    public static String encodeToString(byte[] input, int flags) { return ""; }
+    public static String encodeToString(byte[] input, int flags) { return java.util.Base64.getEncoder().encodeToString(input); }
     public static byte[] encode(byte[] input, int flags) { return new byte[0]; }
 }
 """,
@@ -2140,7 +2147,7 @@ public class LiveStreamProxyTest {
                     check((boolean)sms.invoke(null, 200, code, "private", null), "SMS risk code");
                     check(("HTTP 200, code=" + code + ", riskBlocked=true").equals(android.util.Log.login), "SMS log fields");
                 }
-                check((boolean)sms.invoke(null, 200, 7, "请求频繁", null) && (boolean)sms.invoke(null, 429, -1, "", null)
+                check(!(boolean)sms.invoke(null, 200, 7, "请求频繁", null) && !(boolean)sms.invoke(null, 429, -1, "", null)
                         && !(boolean)sms.invoke(null, 200, 7, "验证码错误", null), "SMS throttle and ordinary error");
                 System.out.println("[PASS] Aweme tags, spatial meta, album filtering, bridge geometry and SMS risk logs");
                 String priorModel = android.os.Build.MODEL;
@@ -2632,6 +2639,8 @@ public final class LoginCompanionTest implements LoginCompanionServer.Bridge {
             require(html.startsWith("<!doctype html>") && !html.contains("fetch('/api/") && !html.contains("__SESSION__"), "HTML");
             for (String name : changes) require(html.contains("fetch('" + prefix + "api/" + name + "',{method:'POST'"), "POST " + name);
             require(html.contains(prefix + "api/qr_poll?token="), "QR poll URL");
+            require(html.contains("class='tab active' id='tQr'") && html.contains("id='paneSms' class='hide'")
+                    && html.contains("loadQr();</script>"), "companion starts in QR mode");
         }
         require(WAIT.equals(api("GET", "status", 200)), "status JSON");
         request("POST", prefix + "api/qr", "Host: localhost:" + port + "\r\nOrigin: http://localhost:" + port + "\r\n", "", 200, false);
@@ -2770,7 +2779,162 @@ public final class LoginCompanionTest implements LoginCompanionServer.Bridge {
 """
 
 
+def test_companion_js() -> None:
+    """Run the actual inline code in Node with controlled DOM, timers and deferred HTTP replies."""
+    import json
+    source = (SRC_DIR / 'com/photonvr/douyin/LoginCompanionServer.java').read_text(encoding='utf-8')
+    inline = source.split('+ "<script>"', 1)[1].split('+ "</script>', 1)[0]
+    script = ''.join(json.loads(line.strip()[1:].strip()) for line in inline.splitlines() if line.strip())
+    harness = r"""
+const vm = require('node:vm');
+const failed = [];
+function check(value, label) { if (!value) failed.push(label); }
+const flush = () => new Promise(resolve => setImmediate(resolve));
+async function page() {
+    const nodes = {}, calls = [];
+    let timer;
+    const el = id => nodes[id] ??= { value: '123456', removeAttribute() {} };
+    const ctx = vm.createContext({
+        document: { getElementById: el },
+        clearInterval: () => { timer = null; }, setInterval: fn => (timer = fn),
+        fetch: url => new Promise(resolve => calls.push({url, reply: r => resolve({json: () => r})}))
+    });
+    vm.runInContext(source, ctx);
+    calls.shift().reply({ok:true,token:'test',qrcodeBase64:'AA=='});
+    await flush();
+    check(!!timer, 'initial poll missing');
+    return {ctx, calls, el, timer: () => timer};
+}
+(async () => {
+    for (const method of ['sendSms','doSmsLogin','sendMfa','verifyMfa']) {
+        const {ctx,calls,el,timer} = await page();
+        if (method.includes('Sms')) ctx.showTab(0);
+        else {
+            const poll = timer()();
+            calls.shift().reply({ok:true,mfaRequired:true}); await poll;
+            check(!timer(), 'MFA poll still running'); el('mfaCode').value = '123456';
+        }
+        const first = ctx[method](), second = ctx[method]();
+        check(calls.length === 1, method + ' duplicate');
+        const success = method === 'verifyMfa' || method === 'doSmsLogin';
+        calls.shift().reply({ok:true,loggedIn:success}); await first;
+        const message = el('msg').innerText;
+        if (calls.length) calls.shift().reply({ok:false,error:'late'});
+        await second;
+        if (success) {
+            ctx.showQrResult({ok:false,error:'late'}); ctx.showTab(0); ctx.loadQr(); ctx[method]();
+            check(message.includes('登录成功') && el('msg').innerText === message && !timer() && !calls.length,
+                method + ' success overwritten');
+        } else {
+            ctx[method](); check(calls.length === 1, method + ' stayed busy');
+        }
+    }
+    for (const click of ['tab', 'refresh']) {
+        for (const success of [false, true]) {
+            const {ctx,calls,el,timer} = await page();
+            const pending = timer()(), poll = calls.shift();
+            if (click === 'tab') ctx.showTab(0);
+            else ctx.loadQr();
+            const before = el('msg').innerText;
+            poll.reply(success ? {ok:true,loggedIn:true} : {ok:false,error:'late poll'});
+            await pending;
+            if (!success) {
+                check(el('msg').innerText === before, click + ' stale poll failure overwrote current UI');
+                continue;
+            }
+            if (calls.length) calls.shift().reply({ok:true,token:'replacement'});
+            await flush();
+            ctx.showTab(0); ctx.loadQr();
+            check(el('msg').innerText.includes('登录成功') && !timer() && calls.length === 0,
+                click + ' discarded committed QR poll');
+        }
+    }
+    for (const [method, click] of [['sendSms','same'],['doSmsLogin','same'],
+            ['doSmsLogin','other'],['doSmsLogin','refresh'],['verifyMfa','other'],['verifyMfa','refresh']]) {
+        const {ctx,calls,el} = await page();
+        const tab = method === 'verifyMfa' ? 1 : 0;
+        if (tab === 0) ctx.showTab(0);
+        else ctx.showQrResult({ok:true,mfaRequired:true});
+        const label = method + '/' + click;
+        const first = ctx[method](), id = vm.runInContext('generation', ctx);
+        if (click === 'refresh') ctx.loadQr();
+        else ctx.showTab(click === 'same' ? tab : 1 - tab);
+        check(vm.runInContext('busy && generation === ' + id, ctx), label + ' reset');
+        ctx[method]();
+        check(calls.length === 1, label + ' submitted twice');
+        const terminal = method !== 'sendSms';
+        calls.shift().reply({ok:true,loggedIn:terminal}); await first;
+        check(el('msg').innerText.includes(terminal ? '登录成功' : '验证码已发送'), label + ' dropped reply');
+    }
+    {
+        const {ctx,calls,el,timer} = await page();
+        const poll = timer()();
+        calls.shift().reply({ok:true,mfaRequired:true}); await poll;
+        el('mfaCode').value = '123456';
+        const submit = ctx.verifyMfa();
+        calls.shift().reply({ok:false,mfaVerified:true,outcome:'network_error',error:'验证已通过，正在继续确认登录…'});
+        await submit;
+        check(!!timer() && el('mfaBox').className === 'hide' && !el('mfaCode').value, 'MFA retry missing');
+        for (const result of [{ok:false,outcome:'network_error'}, {ok:true,loggedIn:true}]) {
+            const retry = timer()(), request = calls.shift();
+            check(request.url.endsWith('/qr_poll?token=test'), 'MFA retry lost token');
+            request.reply(result); await retry;
+        }
+        check(!timer() && el('msg').innerText.includes('登录成功'), 'verified MFA did not recover');
+        console.log('[PASS] Companion DOM: verified MFA retries failed polls with the original token');
+    }
+    {
+        const {ctx,calls,el,timer} = await page();
+        ctx.showQrResult({ok:true,mfaRequired:true});
+        const verify = ctx.verifyMfa();
+        calls.shift().reply({ok:false,error:'timeout'}); await verify;
+        check(!timer() && el('mfaBox').className !== 'hide', 'unverified timeout resumed polling');
+    }
+    // Bridge response to status=error with data.error_code=2046 (LoginProtocolContractTest).
+    for (const [method, endpoint] of [['sendSms','sms_send'], ['doSmsLogin','sms_login']]) {
+        const {ctx,calls,el,timer} = await page();
+        ctx.showTab(0);
+        const pending = ctx[method](), sms = calls.shift();
+        check(sms.url.endsWith('/' + endpoint), endpoint + ' route');
+        sms.reply({ok:false, errorCode:2046, riskBlocked:true, outcome:'risk_blocked',
+            message:'点击「其他方式」扫码登录', ...(method === 'doSmsLogin' && {loggedIn:false})});
+        await pending;
+        const qr = calls.shift();
+        check(el('paneSms').className === 'hide' && el('paneQr').className === '' && qr?.url.endsWith('/qr'),
+            endpoint + ' did not switch to QR');
+        if (qr) qr.reply({ok:true,token:'fallback',qrcodeBase64:'AA=='});
+        await flush();
+        check(!!timer() && el('msg').innerText.includes('二维码'), endpoint + ' fallback poll missing');
+    }
+    const {ctx,calls,el} = await page();
+    ctx.showTab(0);
+    const old = ctx.sendSms(); ctx.showTab(1); ctx.showTab(0);
+    const staleQr = calls.pop();
+    check(staleQr?.url.endsWith('/qr'), 'real switch did not request QR');
+    const current = ctx.doSmsLogin();
+    staleQr.reply({ok:true,token:'old'}); await flush();
+    check(calls.length === 2, 'reset did not release busy');
+    calls.shift().reply({ok:false,error:'late'}); await old;
+    check(!el('msg').innerText.includes('late'), 'stale SMS overwrote login');
+    ctx.doSmsLogin(); check(calls.length === 1, 'stale finally released new submission');
+    calls.shift().reply({riskBlocked:true,message:'点击「其他方式」扫码登录'}); await current;
+    const qr = calls.find(c => c.url.endsWith('/qr'));
+    check(!!qr, 'no risk fallback');
+    if (qr) qr.reply({ok:true,token:'new',qrcodeBase64:'AA=='});
+    await flush();
+    check(!el('msg').innerText.includes('其他方式') && el('msg').innerText.includes('二维码'), 'headset hint on web');
+    if (failed.length) throw new Error(failed.join(' | '));
+    console.log('[PASS] Companion DOM: 4 duplicate submissions, terminal success, late QR success, stale callbacks, sms_send/sms_login risk fallback');
+})().catch(e => { console.error(e.message); process.exitCode = 1; });
+"""
+    subprocess.run(['node', '-'], input='const source = ' + json.dumps(script) + ';\n' + harness,
+                   encoding='utf-8', check=True, timeout=10)
+
+
 def main() -> int:
+    if '--companion-js-test' in sys.argv:
+        test_companion_js()
+        return 0
     java_files = sorted(SRC_DIR.rglob("*.java"))
     if not java_files:
         print("[FAIL] No Java files found in", SRC_DIR)
@@ -2841,6 +3005,7 @@ def main() -> int:
         if r2.stderr.strip():
             print("[INFO] javac warnings:\n" + r2.stderr.strip())
         if '--proxy-test' in sys.argv:
+            test_companion_js()
             import os
             cp = os.pathsep.join((str(bridge_out), str(stub_out)))
             fixture = ROOT / 'docs' / 'qa' / 'StreamPrefixTest.java'
@@ -2861,12 +3026,15 @@ def main() -> int:
                            check=True, timeout=25)
             subprocess.run(['java', '-cp', cp, 'com.photonvr.douyin.LoginCompanionTest'],
                            check=True, timeout=25)
-            for test in ('com.photonvr.media.LocalContentHttpProxyTest', 'com.photonvr.media.AppUpdateBridgeTest',
+            for test in ('com.photonvr.douyin.LoginProtocolContractTest',
+                         'com.photonvr.media.LocalContentHttpProxyTest', 'com.photonvr.media.AppUpdateBridgeTest',
                          'ink.pengfei.douyin.net.SearchSchemaTest'):
                 source = ROOT / 'docs/qa' / (test.split('.')[-1] + '.java')
                 subprocess.run(['javac', '--release', '11', '-encoding', 'UTF-8', '-cp', cp,
                                 '-d', str(bridge_out), str(source)], check=True)
-                subprocess.run(['java', '-cp', cp, test, str(tmp_path)], check=True, timeout=25)
+                # Login replay exercises the actual 15-second companion HTTP deadline.
+                timeout = 45 if test.endswith('.LoginProtocolContractTest') else 25
+                subprocess.run(['java', '-cp', cp, test, str(tmp_path)], check=True, timeout=timeout)
         return 0
 
 

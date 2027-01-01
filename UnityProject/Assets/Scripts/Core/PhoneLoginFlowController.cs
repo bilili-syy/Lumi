@@ -21,6 +21,7 @@ namespace PhotonVR.Core
         public bool Ok;
         public bool LoggedIn;
         public bool RiskBlocked;
+        public string Outcome;
         public int ErrorCode;
         public string Nickname;
         public string SafeMessage;
@@ -483,6 +484,36 @@ namespace PhotonVR.Core
             EmitSnapshot();
         }
 
+        private const string RiskHint = "触发抖音安全验证（手机抖音不会弹窗），请点「其他方式」扫码登录";
+
+        private static bool IsVerificationMessage(string text)
+        {
+            return !string.IsNullOrEmpty(text) && (text.Contains("前往抖音") || text.Contains("安全验证")
+                || text.Contains("完成验证") || text.IndexOf("抖音APP", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        public static string SanitizeUserMessage(string msg, string err, string fallback, bool riskBlocked, int errorCode)
+        {
+            if (riskBlocked || errorCode == 2046 || errorCode == 2032 || IsVerificationMessage(msg) || IsVerificationMessage(err))
+                return RiskHint;
+            string text = string.IsNullOrWhiteSpace(msg) ? err : msg;
+            if (string.IsNullOrWhiteSpace(text) || text.Length > 48 || text.IndexOf("http", StringComparison.OrdinalIgnoreCase) >= 0)
+                return fallback;
+            return text.Trim();
+        }
+
+        private void SetSmsResult(SmsLoginResult result, string fallback)
+        {
+            if (result.Outcome == "rate_limited")
+            {
+                _riskBlocked = false;
+                _statusMessage = "操作过于频繁，请稍后再试";
+                return;
+            }
+            _statusMessage = SanitizeUserMessage(result.SafeMessage, null, fallback, result.RiskBlocked, result.ErrorCode);
+            _riskBlocked = _statusMessage == RiskHint;
+        }
+
         private void HandleSendCompleted(Task<SmsLoginResult> done, double now)
         {
             if (done.IsCanceled || done.IsFaulted || done.Result == null)
@@ -495,7 +526,8 @@ namespace PhotonVR.Core
             }
 
             SmsLoginResult res = done.Result;
-            if (res.Ok)
+            SetSmsResult(res, "发送验证码失败，请稍后重试");
+            if (res.Ok && !_riskBlocked)
             {
                 _step = PhoneLoginStep.CodeEntry;
                 _codeDigits = "";
@@ -509,10 +541,6 @@ namespace PhotonVR.Core
 
             _step = PhoneLoginStep.PhoneEntry;
             _statusIsError = true;
-            _riskBlocked = res.RiskBlocked;
-            _statusMessage = res.RiskBlocked
-                ? "请点「其他方式」用手机或扫码登录"
-                : (!string.IsNullOrEmpty(res.SafeMessage) ? res.SafeMessage : "发送验证码失败，请稍后重试");
             EmitSnapshot();
         }
 
@@ -528,7 +556,8 @@ namespace PhotonVR.Core
             }
 
             SmsLoginResult res = done.Result;
-            if (res.Ok || res.LoggedIn)
+            SetSmsResult(res, "验证码有误或已过期，请重新输入");
+            if ((res.Ok || res.LoggedIn) && !_riskBlocked)
             {
                 CompleteLoginSuccess(res.Nickname);
                 return;
@@ -537,10 +566,6 @@ namespace PhotonVR.Core
             _step = PhoneLoginStep.CodeEntry;
             _codeDigits = ""; // Clear wrong code so user can re-enter cleanly
             _statusIsError = true;
-            _riskBlocked = res.RiskBlocked;
-            _statusMessage = res.RiskBlocked
-                ? "请点「其他方式」用手机或扫码登录"
-                : (!string.IsNullOrEmpty(res.SafeMessage) ? res.SafeMessage : "验证码有误或已过期，请重新输入");
             EmitSnapshot();
         }
 

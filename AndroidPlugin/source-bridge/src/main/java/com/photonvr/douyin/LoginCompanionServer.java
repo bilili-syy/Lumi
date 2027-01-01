@@ -45,6 +45,8 @@ public final class LoginCompanionServer {
     private static final SecureRandom RANDOM = new SecureRandom();
 
     interface Bridge {
+        default void onCompanionSessionRotated() {}
+        default boolean hasVerifiedMfa() { return false; }
         String getAccountSummaryJson();
         void requestQrCodeAsync(DouyinUnityBridge.JsonCallback cb);
         void pollQrStatusAsync(String token, String ticket, String way, DouyinUnityBridge.JsonCallback cb);
@@ -104,6 +106,7 @@ public final class LoginCompanionServer {
 
     public synchronized void start() {
         stop();
+        bridge.onCompanionSessionRotated();
         ServerSocket listener = null;
         try {
             try {
@@ -348,12 +351,12 @@ public final class LoginCompanionServer {
             case "/api/status": json = bridge.getAccountSummaryJson(); break;
             case "/api/qr": json = awaitBridge(session, bridge::requestQrCodeAsync); break;
             case "/api/qr_poll":
-                json = awaitBridge(session, cb -> bridge.pollQrStatusAsync(form.getOrDefault("token", ""), "", "", cb));
+                json = awaitBridge(session, true, cb -> bridge.pollQrStatusAsync(form.getOrDefault("token", ""), "", "", cb));
                 break;
             case "/api/sms_send": json = awaitBridge(session, cb -> bridge.sendSmsLoginCodeAsync(mobile, cb)); break;
             case "/api/sms_login": json = awaitBridge(session, cb -> bridge.submitSmsLoginAsync(mobile, code, cb)); break;
             case "/api/mfa_send": json = awaitBridge(session, bridge::sendPendingMfaCodeAsync); break;
-            case "/api/mfa_verify": json = awaitBridge(session, cb -> bridge.verifyPendingMfaCodeAsync(code, cb)); break;
+            case "/api/mfa_verify": json = awaitBridge(session, true, cb -> bridge.verifyPendingMfaCodeAsync(code, cb)); break;
             default: throw badRequest();
         }
         try {
@@ -386,6 +389,10 @@ public final class LoginCompanionServer {
     }
 
     private String awaitBridge(Session session, AsyncBridgeCall call) throws IOException {
+        return awaitBridge(session, false, call);
+    }
+
+    private String awaitBridge(Session session, boolean canResumeMfa, AsyncBridgeCall call) throws IOException {
         HttpReply reply = new HttpReply(session);
         synchronized (this) {
             if (current != session) throw new IOException("expired");
@@ -394,7 +401,12 @@ public final class LoginCompanionServer {
         try {
             return reply.response.get(15, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
-            reply.response.complete("{\"ok\":false,\"error\":\"timeout\"}");
+            // Validation and the first QR poll share a worker. The ticket can be ready long
+            // before that poll replies. Never expose the ticket itself to the browser.
+            boolean verified = canResumeMfa && current == session && bridge.hasVerifiedMfa();
+            reply.response.complete(verified
+                    ? "{\"ok\":false,\"mfaVerified\":true,\"outcome\":\"network_error\",\"error\":\"验证已通过，正在继续确认登录…\"}"
+                    : "{\"ok\":false,\"error\":\"timeout\"}");
             return reply.response.join();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -477,15 +489,15 @@ public final class LoginCompanionServer {
             + "<h2>PhotonVR 头显伴侣登录</h2>"
             + "<p class='sub'>登录凭据仅保存在你的 Quest / PICO 本机，无需摘头显扫码。</p>"
             + "<div class='tabs'>"
-            + "<button class='tab active' id='tSms' onclick='showTab(0)'>短信验证码</button>"
-            + "<button class='tab' id='tQr' onclick='showTab(1)'>伴侣二维码（最稳）</button>"
+            + "<button class='tab' id='tSms' onclick='showTab(0)'>短信验证码</button>"
+            + "<button class='tab active' id='tQr' onclick='showTab(1)'>伴侣二维码（最稳）</button>"
             + "</div>"
-            + "<div id='paneSms'>"
+            + "<div id='paneSms' class='hide'>"
             + "<input id='mobile' type='tel' placeholder='请输入 11 位中国大陆手机号'/>"
             + "<div class='row'><input id='code' type='text' placeholder='6 位短信验证码'/><button class='btn sec' onclick='sendSms()'>发验证码</button></div>"
             + "<button class='btn' onclick='doSmsLogin()'>验证码登录</button>"
             + "</div>"
-            + "<div id='paneQr' class='hide'>"
+            + "<div id='paneQr'>"
             + "<div class='qrbox'><img id='qrImg' alt='二维码加载中'/></div>"
             + "<button class='btn sec' style='width:100%' onclick='loadQr()'>刷新二维码</button>"
             + "<div id='mfaBox' class='hide' style='margin-top:12px'>"
@@ -495,51 +507,118 @@ public final class LoginCompanionServer {
             + "</div></div>"
             + "<div class='msg' id='msg'>就绪</div></div>"
             + "<script>"
-            + "let qrToken='',pollTimer=null;"
-            + "function setMsg(s){document.getElementById('msg').innerText=s;}"
+            + "let qrToken='',mfaVerified=false,pollTimer=null,generation=0,polling=false,qrHint='',busy=false,loggedInDone=false,activeTab=1,terminalBusy=false;"
+            + "const el=id=>document.getElementById(id);"
+            + "function setMsg(s){el('msg').innerText=s;}"
+            + "function networkError(){return {ok:false,outcome:'network_error',error:'连接中断，请检查网络后重试'};}"
+            + "function stopPoll(){clearInterval(pollTimer);pollTimer=null;}"
+            + "function finishLogin(){"
+            + "  loggedInDone=true;stopPoll();el('mfaBox').className='hide';el('mfaCode').value='';el('code').value='';"
+            + "  setMsg('登录成功！头显自动同步中');"
+            + "}"
+            + "async function submitOnce(action){"
+            + "  if(busy||loggedInDone)return;"
+            + "  const id=generation;busy=true;"
+            + "  try{await action(id);}finally{if(id===generation){busy=false;terminalBusy=false;}}"
+            + "}"
+            + "function resetQr(){"
+            + "  if(loggedInDone)return;"
+            + "  busy=false;"
+            + "  stopPoll();generation++;qrToken='';mfaVerified=false;polling=false;"
+            + "  el('mfaBox').className='hide';el('mfaCode').value='';el('qrImg').removeAttribute('src');"
+            + "}"
             + "function showTab(i){"
-            + "document.getElementById('tSms').className='tab'+(i===0?' active':'');"
-            + "document.getElementById('tQr').className='tab'+(i===1?' active':'');"
-            + "document.getElementById('paneSms').className=i===0?'':'hide';"
-            + "document.getElementById('paneQr').className=i===1?'':'hide';"
-            + "if(i===1&&!qrToken)loadQr();"
+            + "  if(loggedInDone||i===activeTab||terminalBusy)return;"
+            + "  activeTab=i;"
+            + "  el('tSms').className='tab'+(i===0?' active':'');"
+            + "  el('tQr').className='tab'+(i===1?' active':'');"
+            + "  el('paneSms').className=i===0?'':'hide';el('paneQr').className=i===1?'':'hide';"
+            + "  if(i===0){resetQr();qrHint='';setMsg('请输入手机号获取验证码');}"
+            + "  else if(!qrToken||busy)loadQr();"
             + "}"
-            + "async function sendSms(){"
-            + "const m=document.getElementById('mobile').value.trim();if(!m){setMsg('请输入手机号');return;}"
-            + "setMsg('正在发送验证码...');"
-            + "const r=await fetch('/__SESSION__/api/sms_send',{method:'POST',body:'mobile='+encodeURIComponent(m)}).then(x=>x.json());"
-            + "if(r.ok){setMsg('验证码已发送，请查看手机短信');}"
-            + "else if(r.riskBlocked){setMsg('抖音对短信接口触发了图形风控，请点击上方「伴侣二维码（最稳）」免摘头显登录');showTab(1);}"
-            + "else{setMsg(r.message||r.error||'发送失败');}"
+            + "function smsResult(r,success){"
+            + "  if(loggedInDone)return;"
+            + "  if(r.loggedIn){finishLogin();return;}"
+            + "  if(r.riskBlocked){"
+            + "    qrHint=!r.message||r.message.includes('其他方式')?'短信登录触发抖音安全验证，请直接扫描下方二维码登录':r.message;"
+            + "    if(r.outcome==='rate_limited')qrHint='短信请求过于频繁，请稍后再试或直接扫描下方二维码登录';"
+            + "    showTab(1);"
+            + "  }"
+            + "  else setMsg(r.ok?success:(r.message||r.error||'操作失败，请稍后重试'));"
             + "}"
-            + "async function doSmsLogin(){"
-            + "const m=document.getElementById('mobile').value.trim(),c=document.getElementById('code').value.trim();"
-            + "if(!m||!c){setMsg('请填写手机号和验证码');return;}"
-            + "setMsg('正在登录...');"
-            + "const r=await fetch('/__SESSION__/api/sms_login',{method:'POST',body:'mobile='+encodeURIComponent(m)+'&code='+encodeURIComponent(c)}).then(x=>x.json());"
-            + "if(r.loggedIn||r.ok){clearInterval(pollTimer);setMsg('登录成功！头显将自动加载你的个人推荐流');}"
-            + "else if(r.riskBlocked){setMsg('触发滑块风控，请切到「伴侣二维码（最稳）」登录');showTab(1);}"
-            + "else{setMsg(r.message||r.error||'登录失败');}"
+            + "function sendSms(){"
+            + "  return submitOnce(async id=>{"
+            + "    const m=el('mobile').value.trim();if(!m){setMsg('请输入手机号');return;}"
+            + "    setMsg('正在发送验证码...');"
+            + "    const r=await fetch('/__SESSION__/api/sms_send',{method:'POST',body:'mobile='+encodeURIComponent(m)}).then(x=>x.json()).catch(networkError);"
+            + "    if(id===generation)smsResult(r,'验证码已发送，请查看手机短信');"
+            + "  });"
+            + "}"
+            + "function doSmsLogin(){"
+            + "  return submitOnce(async id=>{"
+            + "    const m=el('mobile').value.trim(),c=el('code').value.trim();"
+            + "    if(!m||!c){setMsg('请填写手机号和验证码');return;}"
+            + "    terminalBusy=true;setMsg('正在登录...');"
+            + "    const r=await fetch('/__SESSION__/api/sms_login',{method:'POST',body:'mobile='+encodeURIComponent(m)+'&code='+encodeURIComponent(c)}).then(x=>x.json()).catch(networkError);"
+            + "    if(id===generation){terminalBusy=false;smsResult(r,'登录成功！头显将自动加载你的个人推荐流');}"
+            + "  });"
             + "}"
             + "async function loadQr(){"
-            + "if(pollTimer)clearInterval(pollTimer);setMsg('正在获取二维码...');"
-            + "const r=await fetch('/__SESSION__/api/qr',{method:'POST'}).then(x=>x.json());"
-            + "if(!r.ok||!r.token){setMsg(r.error||'获取二维码失败');return;}"
-            + "qrToken=r.token;"
-            + "const b64=r.qrcodeBase64||'';"
-            + "document.getElementById('qrImg').src=b64.startsWith('data:')?b64:('data:image/png;base64,'+b64);"
-            + "setMsg('用手机抖音扫此二维码（或在电脑打开本页扫码），头显自动登录');"
-            + "pollTimer=setInterval(pollQr,2000);"
+            + "  if(loggedInDone||terminalBusy)return;"
+            + "  resetQr();const id=generation,hint=qrHint;qrHint='';setMsg(hint||'正在获取二维码...');"
+            + "  const r=await fetch('/__SESSION__/api/qr',{method:'POST'}).then(x=>x.json()).catch(networkError);"
+            + "  if(id!==generation||loggedInDone)return;"
+            + "  if(!r.ok||!r.token){setMsg(r.message||r.error||'获取二维码失败');return;}"
+            + "  qrToken=r.token;"
+            + "  const b64=r.qrcodeBase64||'';"
+            + "  el('qrImg').src=b64.startsWith('data:')?b64:('data:image/png;base64,'+b64);"
+            + "  setMsg(hint||'用手机抖音扫此二维码（或在电脑打开本页扫码），头显自动登录');"
+            + "  pollTimer=setInterval(pollQr,2000);"
             + "}"
             + "async function pollQr(){"
-            + "if(!qrToken)return;"
-            + "const r=await fetch('/__SESSION__/api/qr_poll?token='+encodeURIComponent(qrToken)).then(x=>x.json());"
-            + "if(r.loggedIn){clearInterval(pollTimer);setMsg('登录成功！'+(r.nickname?('欢迎 '+r.nickname):'')+' 头显自动同步中');}"
-            + "else if(r.status==='scanned'){setMsg('已扫码，请在手机抖音点击确认登录');}"
-            + "else if(r.mfaRequired){document.getElementById('mfaBox').className='';document.getElementById('mfaHint').innerText='二次短信验证 ('+(r.mfaMobile||'')+')：';setMsg('请在下方完成二次短信验证');}"
-            + "else if(r.status==='expired'){clearInterval(pollTimer);setMsg('二维码已过期，请点击刷新');}"
+            + "  if(loggedInDone||!qrToken||polling||pollTimer===null)return;"
+            + "  const id=generation;polling=true;"
+            + "  const r=await fetch('/__SESSION__/api/qr_poll?token='+encodeURIComponent(qrToken)).then(x=>x.json()).catch(networkError);"
+            + "  if(loggedInDone)return;"
+            + "  if(r.loggedIn){finishLogin();return;}"
+            + "  if(id!==generation)return;"
+            + "  polling=false;showQrResult(r);"
             + "}"
-            + "async function sendMfa(){const r=await fetch('/__SESSION__/api/mfa_send',{method:'POST'}).then(x=>x.json());setMsg(r.ok?'二次短信已发送':(r.error||'发送失败'));}"
-            + "async function verifyMfa(){const c=document.getElementById('mfaCode').value.trim();const r=await fetch('/__SESSION__/api/mfa_verify',{method:'POST',body:'code='+encodeURIComponent(c)}).then(x=>x.json());if(r.loggedIn)clearInterval(pollTimer);setMsg(r.loggedIn?'二次验证通过，登录成功！':(r.error||'验证失败'));}"
+            + "function showQrResult(r){"
+            + "  if(loggedInDone)return;"
+            + "  if(r.loggedIn){finishLogin();}"
+            + "  else if(r.mfaRequired){"
+            + "    stopPoll();mfaVerified=false;el('mfaBox').className='';"
+            + "    el('mfaHint').innerText='二次短信验证 '+(r.mfaMobile||'');setMsg(r.message||'请完成二次短信验证');"
+            + "  }else if(r.verificationRequired&&!r.mfaRequired){"
+            + "    stopPoll();el('mfaBox').className='hide';setMsg(r.message||r.error||'暂不支持此验证方式，请刷新二维码重试');"
+            + "  }else if(r.status==='expired'||r.outcome==='expired'){stopPoll();setMsg(r.message||'二维码已过期，请点击刷新');}"
+            + "  else if(r.errorCode===7){stopPoll();setMsg(r.message||'扫码请求暂时受限，请稍后刷新二维码');}"
+            + "  else if(mfaVerified&&r.outcome==='network_error'){setMsg('验证已通过，正在重试登录确认');}"
+            + "  else if(!r.ok||r.error){stopPoll();setMsg(r.message||r.error||'扫码失败，请刷新二维码重试');}"
+            + "  else if(r.status==='scanned'||r.outcome==='scanned'){setMsg('已扫码，请在手机抖音点击确认登录');}"
+            + "}"
+            + "function sendMfa(){"
+            + "  return submitOnce(async id=>{"
+            + "    const r=await fetch('/__SESSION__/api/mfa_send',{method:'POST'}).then(x=>x.json()).catch(networkError);"
+            + "    if(id!==generation||loggedInDone)return;"
+            + "    if(r.loggedIn){finishLogin();return;}"
+            + "    setMsg(r.ok?'二次短信已发送':(r.message||r.error||'发送失败'));"
+            + "  });"
+            + "}"
+            + "function verifyMfa(){"
+            + "  return submitOnce(async id=>{"
+            + "    terminalBusy=true;const c=el('mfaCode').value.trim();"
+            + "    const r=await fetch('/__SESSION__/api/mfa_verify',{method:'POST',body:'code='+encodeURIComponent(c)}).then(x=>x.json()).catch(networkError);"
+            + "    if(id!==generation||loggedInDone)return;"
+            + "    mfaVerified=!!r.mfaVerified;"
+            + "    if(mfaVerified){el('mfaCode').value='';el('mfaBox').className='hide';}"
+            + "    if(!r.loggedIn&&!r.verificationRequired&&(r.ok||(mfaVerified&&r.outcome==='network_error'))){"
+            + "      el('mfaBox').className='hide';setMsg(r.message||'等待登录确认');stopPoll();pollTimer=setInterval(pollQr,2000);"
+            + "    }"
+            + "    showQrResult(r);"
+            + "  });"
+            + "}"
+            + "loadQr();"
             + "</script></body></html>";
 }

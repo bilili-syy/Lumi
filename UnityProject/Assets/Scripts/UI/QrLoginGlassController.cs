@@ -61,9 +61,11 @@ namespace PhotonVR.UI
                     Ok = resp.ok,
                     LoggedIn = resp.loggedIn,
                     RiskBlocked = resp.riskBlocked,
+                    Outcome = resp.outcome,
                     ErrorCode = resp.errorCode,
                     Nickname = resp.nickname ?? "",
-                    SafeMessage = SanitizeUserMessage(resp.message, resp.error, "发送验证码失败，请稍后重试")
+                    SafeMessage = PhoneLoginFlowController.SanitizeUserMessage(resp.message, resp.error,
+                        "发送验证码失败，请稍后重试", resp.riskBlocked, resp.errorCode)
                 };
             }
 
@@ -83,21 +85,12 @@ namespace PhotonVR.UI
                     Ok = resp.ok,
                     LoggedIn = resp.loggedIn,
                     RiskBlocked = resp.riskBlocked,
+                    Outcome = resp.outcome,
                     ErrorCode = resp.errorCode,
                     Nickname = resp.nickname ?? "",
-                    SafeMessage = SanitizeUserMessage(resp.message, resp.error, "验证码有误或已过期，请重新输入")
+                    SafeMessage = PhoneLoginFlowController.SanitizeUserMessage(resp.message, resp.error,
+                        "验证码有误或已过期，请重新输入", resp.riskBlocked, resp.errorCode)
                 };
-            }
-
-            private static string SanitizeUserMessage(string msg, string err, string fallback)
-            {
-                string chosen = !string.IsNullOrWhiteSpace(msg) ? msg : err;
-                if (string.IsNullOrWhiteSpace(chosen)) return fallback;
-                if (chosen.Length > 48 || chosen.IndexOf("http", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    return fallback;
-                }
-                return chosen.Trim();
             }
         }
 
@@ -552,6 +545,7 @@ namespace PhotonVR.UI
             _phoneFlow.EnterCompanionMode();
 
             _companionFlow = new LoginFlowController(new DouyinCompanionServiceAdapter(_activeSource), () => Time.realtimeSinceStartupAsDouble);
+            _companionFlow.EnableOptionalQr = false;
             _companionFlow.StateChanged += OnCompanionStateChanged;
             _companionFlow.LoginSucceeded += OnAnyLoginSucceeded;
             _companionFlow.Open();

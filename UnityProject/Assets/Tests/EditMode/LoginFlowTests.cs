@@ -23,7 +23,8 @@ namespace PhotonVR.Tests
             CompanionUrl = "http://192.0.2.10:8899";
         }
 
-        public string GetCompanionUrl() { return CompanionUrl; }
+        public Func<string> OnGetCompanionUrl { get; set; }
+        public string GetCompanionUrl() { return OnGetCompanionUrl == null ? CompanionUrl : OnGetCompanionUrl(); }
         public bool CheckIsLoggedIn() { return LoggedInFlag; }
 
         public Task<LoginQrInitResult> RequestOptionalQrAsync(CancellationToken ct)
@@ -102,6 +103,143 @@ namespace PhotonVR.Tests
     [TestFixture]
     public sealed class LoginFlowTests
     {
+        [Test]
+        public void LoginBridgeTimeout_CancelsOnceWithoutUnityContinuation()
+        {
+            using (var signal = new ManualResetEventSlim())
+            {
+                int cancels = 0;
+                Action<string> late = null;
+                var pending = BridgeCall.RunAsync<string>(cb => late = cb, value => value, (kind, msg) => kind,
+                    CancellationToken.None, 100, () => { Interlocked.Increment(ref cancels); signal.Set(); },
+                    cancelImmediately: true);
+                Assert.IsTrue(signal.Wait(3000), "timeout waited for Unity to resume");
+                late("stale");
+                Assert.AreEqual(1, cancels);
+                Assert.IsFalse(pending.IsFaulted);
+            }
+        }
+
+        [Test]
+        public void CompletedLoginCall_IgnoresLateCancellation()
+        {
+            using (var source = new CancellationTokenSource())
+            {
+                int cancels = 0;
+                var result = BridgeCall.RunAsync<string>(cb => cb("done"), value => value, (kind, msg) => kind,
+                    source.Token, 5000, () => cancels++, cancelImmediately: true);
+                source.Cancel();
+                Assert.AreEqual("done", result.Result);
+                Assert.AreEqual(0, cancels);
+            }
+        }
+
+        [Test]
+        public void CompanionOnly_MissingUrlFailsWithoutHiddenQr()
+        {
+            double now = 10;
+            var svc = new FakeLoginFlowService { CompanionUrl = "" };
+            var flow = new LoginFlowController(svc, () => now) { EnableOptionalQr = false };
+            flow.Open();
+            Assert.AreEqual(LoginFlowState.Failed, flow.Snapshot.State);
+            Assert.AreEqual(LoginFailureKind.NetworkError, flow.Snapshot.FailureKind);
+            Assert.AreEqual("伴侣页不可用", flow.Snapshot.StatusText);
+            Assert.AreEqual("无法启动伴侣登录页，请点击「重试连接」", flow.Snapshot.DetailText);
+            now += 3;
+            flow.Tick();
+            Assert.AreEqual(0, svc.InitCalls);
+            Assert.AreEqual(0, svc.PollCalls);
+            svc.CompanionUrl = "http://192.0.2.10:8899";
+            flow.Retry();
+            Assert.AreEqual(LoginFlowState.WaitingPhone, flow.Snapshot.State);
+            Assert.AreEqual(0, svc.InitCalls);
+        }
+
+        [Test]
+        public void CompanionOnly_NeverRequestsOrPollsHiddenQrAndSurvivesQrExpiry()
+        {
+            double now = 10;
+            var svc = new FakeLoginFlowService();
+            var flow = new LoginFlowController(svc, () => now);
+            Assert.IsTrue(flow.EnableOptionalQr);
+            flow.EnableOptionalQr = false;
+            flow.Open();
+            Assert.AreEqual(LoginFlowState.WaitingPhone, flow.Snapshot.State);
+            Assert.AreEqual(0, svc.InitCalls, "hidden QR initialization");
+            now += 3;
+            flow.Tick();
+            now += 125;
+            flow.Tick();
+            Assert.AreEqual(0, svc.PollCalls);
+            Assert.IsFalse(flow.Snapshot.HasOptionalQr);
+            Assert.AreEqual(LoginFlowState.WaitingPhone, flow.Snapshot.State);
+            svc.LoggedInFlag = true;
+            now += 2;
+            flow.Tick();
+            Assert.AreEqual(LoginFlowState.LoggedIn, flow.Snapshot.State);
+        }
+
+        [Test]
+        public void CompanionOnly_UsesLiveAddressUntilServerStops()
+        {
+            double now = 10;
+            var svc = new FakeLoginFlowService();
+            var flow = new LoginFlowController(svc, () => now) { EnableOptionalQr = false };
+            flow.Open();
+            now += 601;
+            flow.Tick();
+            Assert.AreEqual(LoginFlowState.WaitingPhone, flow.Snapshot.State);
+            Assert.AreEqual(0, svc.InitCalls);
+            Assert.AreEqual(0, svc.PollCalls);
+            svc.CompanionUrl = "";
+            flow.Tick();
+            Assert.AreEqual(LoginFlowState.Failed, flow.Snapshot.State);
+            Assert.AreEqual(LoginFailureKind.Expired, flow.Snapshot.FailureKind);
+            Assert.AreEqual("连接已过期", flow.Snapshot.StatusText);
+            Assert.AreEqual("伴侣登录页已超时关闭，请点击「重试连接」", flow.Snapshot.DetailText);
+            Assert.AreEqual("", flow.Snapshot.CompanionUrl);
+            Assert.IsFalse(flow.Snapshot.IsCompanionPlainHttp);
+            Assert.AreEqual(0, svc.InitCalls);
+            Assert.AreEqual(0, svc.PollCalls);
+        }
+
+        [Test]
+        public void CompanionOnly_LoginDuringUrlLookupWinsOverExpiry()
+        {
+            var svc = new FakeLoginFlowService();
+            var flow = new LoginFlowController(svc, () => 10) { EnableOptionalQr = false };
+            int successes = 0;
+            flow.LoginSucceeded += _ => successes++;
+            flow.Open();
+            svc.OnGetCompanionUrl = () =>
+            {
+                svc.LoggedInFlag = true;
+                return "";
+            };
+            flow.Tick();
+            Assert.AreEqual(LoginFlowState.LoggedIn, flow.Snapshot.State);
+            Assert.AreEqual(LoginFailureKind.None, flow.Snapshot.FailureKind);
+            flow.Tick();
+            Assert.AreEqual(1, successes);
+            Assert.AreEqual(0, svc.InitCalls);
+            Assert.AreEqual(0, svc.PollCalls);
+        }
+
+        [Test]
+        public void CompanionOnly_ReflectsRotatedAddress()
+        {
+            var svc = new FakeLoginFlowService();
+            var flow = new LoginFlowController(svc, () => 10) { EnableOptionalQr = false };
+            flow.Open();
+            svc.CompanionUrl = " https://192.0.2.10/new/ ";
+            flow.Tick();
+            Assert.AreEqual("https://192.0.2.10/new/", flow.Snapshot.CompanionUrl);
+            Assert.IsFalse(flow.Snapshot.IsCompanionPlainHttp);
+            Assert.AreEqual(LoginFlowState.WaitingPhone, flow.Snapshot.State);
+            Assert.AreEqual(0, svc.InitCalls);
+            Assert.AreEqual(0, svc.PollCalls);
+        }
+
         [Test]
         public void P0_WaitingAndCompanionSuccess_TransitionsCleanlyOnce()
         {

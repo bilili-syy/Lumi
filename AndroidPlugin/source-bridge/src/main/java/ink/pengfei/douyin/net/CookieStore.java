@@ -15,12 +15,13 @@ import java.util.Set;
 
 /** Persistent cookie jar (name=value only) with auth-cookie & host protection. */
 public final class CookieStore {
-    private static final Set<String> AUTH_COOKIES = new HashSet<>(Arrays.asList(
+    static final Set<String> LOGIN_COOKIES = java.util.Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "sessionid", "sessionid_ss", "sid_tt", "sid_guard",
             "uid_tt", "uid_tt_ss", "sid_ucp_v1", "ssid_ucp_v1",
-            "x_tt_token", "d_ticket", "passport_assist_user"
-    ));
+            "x_tt_token", "d_ticket", "passport_assist_user", "bd_ticket_guard_server_data"
+    )));
 
+    private long authEpoch;
     private final SharedPreferences prefs;
     private final Map<String, String> map = new LinkedHashMap<>();
 
@@ -55,14 +56,31 @@ public final class CookieStore {
         return formatJar();
     }
 
+    public synchronized long authEpoch() { return authEpoch; }
+
+    synchronized String headerFor(String url, long expectedEpoch) throws java.io.IOException {
+        if (authEpoch != expectedEpoch) throw new java.io.IOException("登录状态已变化");
+        return headerFor(url);
+    }
+
     public synchronized String headerFor(String urlOrHost) {
         if (!isDouyinHost(extractHost(urlOrHost))) return "";
         return formatJar();
     }
 
+    synchronized Map<String, String> loginBase() {
+        Map<String, String> base = new LinkedHashMap<>(map);
+        base.keySet().removeAll(LOGIN_COOKIES);
+        return base;
+    }
+
     private String formatJar() {
+        return formatHeader(map);
+    }
+
+    static String formatHeader(Map<String, String> values) {
         StringBuilder sb = new StringBuilder();
-        for (Map.Entry<String, String> e : map.entrySet()) {
+        for (Map.Entry<String, String> e : values.entrySet()) {
             if (sb.length() > 0) sb.append("; ");
             sb.append(e.getKey()).append('=').append(e.getValue());
         }
@@ -112,7 +130,7 @@ public final class CookieStore {
                 continue;
             }
 
-            boolean isAuth = AUTH_COOKIES.contains(name);
+            boolean isAuth = LOGIN_COOKIES.contains(name);
             boolean emptyOrDeleted = value.isEmpty() || "deleted".equalsIgnoreCase(value) || "\"\"".equals(value);
             if (isAuth) {
                 // Never wipe persisted auth cookies on transient empty/expired Set-Cookie headers.
@@ -142,6 +160,25 @@ public final class CookieStore {
         }
     }
 
+    public synchronized boolean mergeResponseHeaders(String url, Map<String, java.util.List<String>> headers,
+                                                       long expectedEpoch) {
+        if (authEpoch != expectedEpoch) return false;
+        mergeResponseHeaders(url, headers);
+        return true;
+    }
+
+    // Publish the complete jar in one write. No request can snapshot a partially replaced account.
+    synchronized void commitStagedLogin(Map<String, String> delta) {
+        authEpoch++;
+        map.keySet().removeAll(LOGIN_COOKIES);
+        for (Map.Entry<String, String> e : delta.entrySet()) {
+            if (e.getValue() == null || e.getValue().isEmpty()) map.remove(e.getKey());
+            else map.put(e.getKey(), e.getValue());
+        }
+        prefs.edit().putString("jar", formatJarInternal()).remove("invalid_session").remove("ticket_guard")
+                .remove("account_sec_uid").apply();
+    }
+
     public synchronized void clear() {
         clearInternal(false);
     }
@@ -152,9 +189,11 @@ public final class CookieStore {
     }
 
     private synchronized void clearInternal(boolean rotateEcKey) {
+        authEpoch++;
         map.clear();
         SharedPreferences.Editor ed = prefs.edit()
                 .remove("jar")
+                .remove("account_sec_uid")
                 .remove("ticket_guard")
                 .remove("invalid_session")
                 .remove("web_bootstrap_ms")
@@ -169,6 +208,8 @@ public final class CookieStore {
         JSONObject snap = new JSONObject();
         try {
             snap.put("jar", formatJarInternal());
+            String secUid = getAccountSecUid();
+            if (!secUid.isEmpty()) snap.put("account_sec_uid", secUid);
             String tg = prefs.getString("ticket_guard", null);
             if (tg != null && !tg.isEmpty()) snap.put("ticket_guard", tg);
             String ec = prefs.getString("ec_key", null);
@@ -184,11 +225,12 @@ public final class CookieStore {
 
     /** 从账号快照无损恢复完整免密登录态。 */
     public synchronized void importSnapshot(JSONObject snap) {
-        map.clear();
         if (snap == null) {
             clearInternal(true);
             return;
         }
+        authEpoch++;
+        map.clear();
         String raw = snap.optString("jar", "");
         if (!raw.isEmpty()) {
             for (String part : raw.split(";;")) {
@@ -201,6 +243,8 @@ public final class CookieStore {
         String inv = snap.optString("invalid_session", "");
         SharedPreferences.Editor ed = prefs.edit();
         ed.putString("jar", formatJarInternal());
+        String secUid = snap.optString("account_sec_uid", "");
+        if (secUid.isEmpty()) ed.remove("account_sec_uid"); else ed.putString("account_sec_uid", secUid);
         if (tg.isEmpty()) ed.remove("ticket_guard"); else ed.putString("ticket_guard", tg);
         if (ec.isEmpty()) ed.remove("ec_key"); else ed.putString("ec_key", ec);
         if (inv.isEmpty()) ed.remove("invalid_session"); else ed.putString("invalid_session", inv);
@@ -277,13 +321,24 @@ public final class CookieStore {
         else prefs.edit().putString("ec_key", value).apply();
     }
 
+    synchronized String getAccountSecUid() {
+        return prefs.getString("account_sec_uid", "");
+    }
+
+    synchronized void setAccountSecUid(String secUid) {
+        prefs.edit().putString("account_sec_uid", secUid).apply();
+    }
+
     synchronized String readInvalidSession() {
         return prefs.getString("invalid_session", null);
     }
 
     synchronized void saveInvalidSession(String value) {
         if (value == null || value.isEmpty()) prefs.edit().remove("invalid_session").apply();
-        else prefs.edit().putString("invalid_session", value).apply();
+        else {
+            authEpoch++;
+            prefs.edit().putString("invalid_session", value).remove("account_sec_uid").apply();
+        }
     }
 
     private void save() {

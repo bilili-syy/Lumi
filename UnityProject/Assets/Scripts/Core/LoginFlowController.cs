@@ -72,6 +72,7 @@ namespace PhotonVR.Core
     /// </summary>
     public sealed class LoginFlowController
     {
+        public bool EnableOptionalQr { get; set; }
         public double InitialConnectTimeoutSeconds { get; set; }
         public double PollTimeoutSeconds { get; set; }
         public double PollIntervalSeconds { get; set; }
@@ -110,6 +111,7 @@ namespace PhotonVR.Core
             _service = service;
             _clockSeconds = clockSeconds ?? (() => DateTime.UtcNow.Ticks / (double)TimeSpan.TicksPerSecond);
 
+            EnableOptionalQr = true;
             InitialConnectTimeoutSeconds = 8.0;
             PollTimeoutSeconds = 5.0;
             PollIntervalSeconds = 1.5;
@@ -176,6 +178,31 @@ namespace PhotonVR.Core
             if (_service != null && _service.IsBridgeAvailable && _service.CheckIsLoggedIn())
             {
                 CompleteSuccess(seq, "");
+                return;
+            }
+
+            // A companion-only session has no QR lifetime. The phone owns the QR and its polling.
+            if (!EnableOptionalQr)
+            {
+                string liveUrl = (_service.GetCompanionUrl() ?? "").Trim();
+                if (string.IsNullOrEmpty(liveUrl))
+                {
+                    _companionUrl = "";
+                    _isPlainHttp = false;
+                    // A successful phone login can close the server between the two service calls.
+                    if (_service.CheckIsLoggedIn())
+                    {
+                        CompleteSuccess(seq, "");
+                        return;
+                    }
+                    FailAttempt(seq, LoginFailureKind.Expired, "连接已过期", "伴侣登录页已超时关闭，请点击「重试连接」");
+                }
+                else if (liveUrl != _companionUrl)
+                {
+                    _companionUrl = liveUrl;
+                    _isPlainHttp = liveUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase);
+                    UpdateSnapshot(LoginFlowState.WaitingPhone, LoginFailureKind.None, "等待手机完成登录", BuildCompanionHint());
+                }
                 return;
             }
 
@@ -287,6 +314,17 @@ namespace PhotonVR.Core
             if (_service.CheckIsLoggedIn())
             {
                 CompleteSuccess(_attemptId, "");
+                return;
+            }
+
+            if (!EnableOptionalQr)
+            {
+                if (string.IsNullOrEmpty(_companionUrl))
+                {
+                    FailAttempt(_attemptId, LoginFailureKind.NetworkError, "伴侣页不可用", "无法启动伴侣登录页，请点击「重试连接」");
+                    return;
+                }
+                UpdateSnapshot(LoginFlowState.WaitingPhone, LoginFailureKind.None, "等待手机完成登录", BuildCompanionHint());
                 return;
             }
 

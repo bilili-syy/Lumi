@@ -10,20 +10,44 @@ namespace PhotonVR.Core
         public const int LoginTimeoutMs = 15000;
         public const int DownloadTimeoutMs = 30000;
 
+        private static void NotifyCancellation(Action onCancel)
+        {
+            try { if (onCancel != null) onCancel(); }
+            catch (Exception) { /* Preserve cancellation even when JNI is unavailable. */ }
+        }
+
         public static async Task<T> RunAsync<T>(Action<Action<string>> invoke, Func<string, T> decode,
-            Func<string, string, T> failure, CancellationToken ct, int timeoutMs, Action onCancel = null)
+            Func<string, string, T> failure, CancellationToken ct, int timeoutMs, Action onCancel = null,
+            bool cancelImmediately = false)
         {
             ct.ThrowIfCancellationRequested();
             var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 timeout.CancelAfter(timeoutMs);
-                using (timeout.Token.Register(() => tcs.TrySetCanceled()))
+                // Only thread-safe cancellation hooks can run on the token's thread. Serialize
+                // dispatch with cancellation so a timeout cannot slip past an unissued JNI call.
+                object dispatch = new object();
+                bool issued = false;
+                using (timeout.Token.Register(() =>
+                {
+                    lock (dispatch)
+                    {
+                        if (tcs.TrySetCanceled() && issued && cancelImmediately)
+                            NotifyCancellation(onCancel);
+                    }
+                }))
                 {
                     try
                     {
-                        ct.ThrowIfCancellationRequested();
-                        invoke(json => tcs.TrySetResult(json));
+                        lock (dispatch)
+                        {
+                            if (!timeout.IsCancellationRequested)
+                            {
+                                issued = true;
+                                invoke(json => tcs.TrySetResult(json));
+                            }
+                        }
                     }
                     catch (Exception)
                     {
@@ -31,13 +55,12 @@ namespace PhotonVR.Core
                         return failure("bridge", "抖音桥接调用失败");
                     }
 
-                    // Resume on the caller's context. Timer callbacks must never call JNI or mutate Unity state.
+                    // Decode and ordinary cleanup still run on the caller's context.
                     string payload;
                     try { payload = await tcs.Task; }
                     catch (OperationCanceledException)
                     {
-                        try { if (onCancel != null) onCancel(); }
-                        catch (Exception) { /* Best effort only. Preserve the original cancellation. */ }
+                        if (issued && !cancelImmediately) NotifyCancellation(onCancel);
                         ct.ThrowIfCancellationRequested();
                         return failure("timeout", "请求超时，请重试");
                     }

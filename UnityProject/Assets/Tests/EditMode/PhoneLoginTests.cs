@@ -14,6 +14,8 @@ namespace PhotonVR.Tests
             public bool LoggedIn { get; set; }
             public string Nickname { get; set; }
             public int SendCalls;
+            public int BridgeCancels;
+            public bool HoldBridgeSubmit;
 
             public FakePhoneLoginService()
             {
@@ -44,9 +46,112 @@ namespace PhotonVR.Tests
             public Task<SmsLoginResult> SubmitSmsLoginAsync(string mobileDigits, string codeDigits, CancellationToken ct)
             {
                 SubmitCalls++;
+                if (HoldBridgeSubmit)
+                    return BridgeCall.RunAsync<SmsLoginResult>(cb => { }, json => new SmsLoginResult { LoggedIn = true },
+                        (kind, msg) => new SmsLoginResult(), ct, BridgeCall.LoginTimeoutMs,
+                        () => Interlocked.Increment(ref BridgeCancels), cancelImmediately: true);
                 PendingSubmitTcs = new TaskCompletionSource<SmsLoginResult>();
                 return PendingSubmitTcs.Task;
             }
+        }
+
+        [Test]
+        public void SubmitTimeoutAndFocusLoss_CancelNativeRequestBeforeReturning()
+        {
+            foreach (bool timeout in new[] { true, false })
+            {
+                double now = 1;
+                var service = new FakePhoneLoginService { HoldBridgeSubmit = true };
+                var flow = new PhoneLoginFlowController(service, () => now);
+                flow.Open();
+                foreach (char c in "13800138000") flow.AppendDigit(c);
+                flow.TriggerPrimaryAction();
+                service.PendingSendTcs.SetResult(new SmsLoginResult { Ok = true });
+                flow.Tick();
+                foreach (char c in "123456") flow.AppendDigit(c);
+                flow.TriggerPrimaryAction();
+                Assert.AreEqual(PhoneLoginStep.Submitting, flow.Snapshot.Step);
+                if (timeout) { now += PhoneLoginFlowController.RequestTimeoutSeconds; flow.Tick(); }
+                else flow.OnFocusLostOrUnmounted();
+                Assert.AreEqual(1, service.BridgeCancels);
+                Assert.AreEqual(timeout ? PhoneLoginStep.CodeEntry : PhoneLoginStep.PhoneEntry, flow.Snapshot.Step);
+                flow.Close();
+                Assert.AreEqual(1, service.BridgeCancels);
+            }
+        }
+
+        [Test]
+        public void SendAndSubmit_RateLimitedNeverShowsSecurityChallenge()
+        {
+            foreach (bool submit in new[] { false, true })
+            {
+                var flow = FailSms(submit, new SmsLoginResult { Outcome = "rate_limited", ErrorCode = 429,
+                    SafeMessage = "安全验证", RiskBlocked = true });
+                Assert.AreEqual("操作过于频繁，请稍后再试", flow.Snapshot.StatusText);
+                Assert.IsFalse(flow.Snapshot.RiskBlockedHint);
+                Assert.IsTrue(flow.Snapshot.IsError);
+            }
+        }
+
+        private const string RiskHint = "触发抖音安全验证（手机抖音不会弹窗），请点「其他方式」扫码登录";
+
+        private static PhoneLoginFlowController FailSms(bool submit, SmsLoginResult failure)
+        {
+            var svc = new FakePhoneLoginService();
+            var ctrl = new PhoneLoginFlowController(svc, () => 1.0);
+            ctrl.Open();
+            foreach (char c in "13800138000") ctrl.AppendDigit(c);
+            ctrl.TriggerPrimaryAction();
+            svc.PendingSendTcs.SetResult(submit ? new SmsLoginResult { Ok = true } : failure);
+            ctrl.Tick();
+            if (submit)
+            {
+                foreach (char c in "123456") ctrl.AppendDigit(c);
+                ctrl.TriggerPrimaryAction();
+                svc.PendingSubmitTcs.SetResult(failure);
+                ctrl.Tick();
+            }
+            Assert.AreEqual(submit ? PhoneLoginStep.CodeEntry : PhoneLoginStep.PhoneEntry, ctrl.Snapshot.Step);
+            Assert.AreEqual(0, ctrl.Snapshot.CodeLength);
+            return ctrl;
+        }
+
+        [Test]
+        public void SendAndSubmit_ChallengeCodesOfferCompanionWithoutRiskFlag()
+        {
+            foreach (bool submit in new[] { false, true })
+            foreach (int code in new[] { 2046, 2032 })
+            {
+                var ctrl = FailSms(submit, new SmsLoginResult { ErrorCode = code });
+                Assert.IsTrue(ctrl.Snapshot.RiskBlockedHint, "challenge " + code);
+                Assert.AreEqual(RiskHint, ctrl.Snapshot.StatusText);
+                ctrl.EnterCompanionMode();
+                Assert.AreEqual(PhoneLoginStep.CompanionMode, ctrl.Snapshot.Step);
+            }
+        }
+
+        [Test]
+        public void SendAndSubmit_ReplaceMisleadingProviderText()
+        {
+            foreach (bool submit in new[] { true, false })
+            foreach (string text in new[] { "为保障你的账号安全，请前往抖音APP完成验证后再进行登录", "抖音app", "安全验证", "完成验证", "前往抖音" })
+            {
+                var ctrl = FailSms(submit, new SmsLoginResult { SafeMessage = text });
+                Assert.AreEqual(RiskHint, ctrl.Snapshot.StatusText);
+                Assert.IsTrue(ctrl.Snapshot.RiskBlockedHint);
+            }
+        }
+
+        [Test]
+        public void OrdinaryErrors_FilterLinksAndLongTextWithoutForcingCompanion()
+        {
+            foreach (string text in new[] { "HTTP://example.invalid", new string('x', 49) })
+            {
+                var ctrl = FailSms(true, new SmsLoginResult { SafeMessage = text, ErrorCode = 7 });
+                Assert.IsFalse(ctrl.Snapshot.RiskBlockedHint);
+                Assert.AreEqual("验证码有误或已过期，请重新输入", ctrl.Snapshot.StatusText);
+            }
+            Assert.AreEqual(RiskHint, FailSms(false, new SmsLoginResult { RiskBlocked = true }).Snapshot.StatusText);
         }
 
         [Test]

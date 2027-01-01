@@ -30,6 +30,14 @@ namespace PhotonVR.Sources
         public bool ok;
         public string status;
         public bool loggedIn;
+        public int errorCode;
+        public bool riskBlocked;
+        public string message;
+        public bool verificationRequired;
+        public bool mfaRequired;
+        public string mfaMobile;
+        public string[] verifyWays;
+        public string outcome;
         public string nickname;
         public string error;
     }
@@ -41,6 +49,11 @@ namespace PhotonVR.Sources
         public bool loggedIn;
         public int errorCode;
         public bool riskBlocked;
+        public bool verificationRequired;
+        public bool mfaRequired;
+        public string mfaMobile;
+        public string[] verifyWays;
+        public string outcome;
         public string nickname;
         public string message;
         public string error;
@@ -169,12 +182,25 @@ namespace PhotonVR.Sources
 
         private Task<T> BridgeCallJsonAsync<T>(Action<JsonCallbackProxy> invoke, Func<string, T> decode,
             Func<string, string, T> failure, CancellationToken ct, int timeoutMs = BridgeCall.DefaultTimeoutMs,
-            Action onCancel = null)
+            Action onCancel = null, bool cancelImmediately = false)
         {
             if (ct.IsCancellationRequested) return Task.FromCanceled<T>(ct);
             if (!EnsureInitialized()) return Task.FromResult(failure("bridge", "抖音桥接未初始化"));
             return BridgeCall.RunAsync<T>(complete => invoke(new JsonCallbackProxy(complete)), decode,
-                failure, ct, timeoutMs, onCancel);
+                failure, ct, timeoutMs, onCancel, cancelImmediately);
+        }
+
+        private Task<T> LoginCallJsonAsync<T>(Action<JsonCallbackProxy> invoke, Func<string, T> decode,
+            Func<string, string, T> failure, CancellationToken ct)
+        {
+            JsonCallbackProxy owner = null;
+            return BridgeCallJsonAsync(cb =>
+            {
+                owner = cb;
+                invoke(cb);
+            }, decode, failure, ct, BridgeCall.LoginTimeoutMs,
+                onCancel: () => AndroidJNI.InvokeAttached(() => _bridge.Call("cancelLoginAttempt", owner)),
+                cancelImmediately: true);
         }
 
         private static MediaPageResult FeedFailure(string kind, string message)
@@ -245,7 +271,7 @@ namespace PhotonVR.Sources
                 try
                 {
                     if (!EnsureInitialized()) return "";
-                    var summary = JsonUtility.FromJson<IdentitySummary>(_bridge.Call<string>("getAccountSummaryJson", true));
+                    var summary = JsonUtility.FromJson<IdentitySummary>(_bridge.Call<string>("getAccountSummaryJson", false));
                     if (summary == null || !summary.loggedIn || string.IsNullOrEmpty(summary.identityHash)) return "";
                     _cachedIdentityKey = "u_" + SanitizeIdentityToken(summary.identityHash);
                     // Never persist the raw secUid or associate a legacy key with a nickname-derived partition.
@@ -510,7 +536,7 @@ namespace PhotonVR.Sources
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
             try
             {
-                string json = EnsureInitialized() ? _bridge.Call<string>("getAccountSummaryJson") : null;
+                string json = EnsureInitialized() ? _bridge.Call<string>("getAccountSummaryJson", false) : null;
                 if (!string.IsNullOrEmpty(json))
                 {
                     var parsed = JsonUtility.FromJson<DouyinAccountSummary>(json);
@@ -525,9 +551,9 @@ namespace PhotonVR.Sources
         public Task<DouyinSmsResponse> SendSmsLoginCodeAsync(string mobileDigits, CancellationToken ct = default)
         {
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            return BridgeCallJsonAsync(cb => _bridge.Call("sendSmsLoginCodeAsync", mobileDigits ?? "", cb),
+            return LoginCallJsonAsync(cb => _bridge.Call("sendSmsLoginCodeAsync", mobileDigits ?? "", cb),
                 json => JsonUtility.FromJson<DouyinSmsResponse>(json) ?? new DouyinSmsResponse { message = "短信服务无响应" },
-                (kind, msg) => new DouyinSmsResponse { message = msg, error = msg }, ct, BridgeCall.LoginTimeoutMs);
+                (kind, msg) => new DouyinSmsResponse { message = msg, error = msg }, ct);
 #else
             return Task.FromResult(new DouyinSmsResponse { message = "仅在 Quest/PICO 真机构建中可用" });
 #endif
@@ -536,9 +562,9 @@ namespace PhotonVR.Sources
         public Task<DouyinSmsResponse> SubmitSmsLoginAsync(string mobileDigits, string codeDigits, CancellationToken ct = default)
         {
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            return BridgeCallJsonAsync(cb => _bridge.Call("submitSmsLoginAsync", mobileDigits ?? "", codeDigits ?? "", cb),
+            return LoginCallJsonAsync(cb => _bridge.Call("submitSmsLoginAsync", mobileDigits ?? "", codeDigits ?? "", cb),
                 json => JsonUtility.FromJson<DouyinSmsResponse>(json) ?? new DouyinSmsResponse { message = "登录服务无响应" },
-                (kind, msg) => new DouyinSmsResponse { message = msg, error = msg }, ct, BridgeCall.LoginTimeoutMs);
+                (kind, msg) => new DouyinSmsResponse { message = msg, error = msg }, ct);
 #else
             return Task.FromResult(new DouyinSmsResponse { message = "仅在 Quest/PICO 真机构建中可用" });
 #endif
@@ -582,9 +608,9 @@ namespace PhotonVR.Sources
         public Task<DouyinQrResponse> RequestQrCodeAsync(CancellationToken ct = default)
         {
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            return BridgeCallJsonAsync(cb => _bridge.Call("requestQrCodeAsync", cb),
+            return LoginCallJsonAsync(cb => _bridge.Call("requestQrCodeAsync", cb),
                 json => JsonUtility.FromJson<DouyinQrResponse>(json) ?? new DouyinQrResponse { error = "二维码响应为空" },
-                (kind, msg) => new DouyinQrResponse { error = msg }, ct, BridgeCall.LoginTimeoutMs);
+                (kind, msg) => new DouyinQrResponse { error = msg }, ct);
 #else
             return Task.FromResult(new DouyinQrResponse { error = "仅在 Quest/PICO 个人自用 Android 构建中可用" });
 #endif
@@ -593,9 +619,9 @@ namespace PhotonVR.Sources
         public Task<DouyinQrStatusResponse> PollQrStatusAsync(string token, CancellationToken ct = default)
         {
 #if UNITY_ANDROID && !UNITY_EDITOR && ENABLE_PERSONAL_DOUYIN
-            return BridgeCallJsonAsync(cb => _bridge.Call("pollQrStatusAsync", token ?? "", "", "", cb),
+            return LoginCallJsonAsync(cb => _bridge.Call("pollQrStatusAsync", token ?? "", "", "", cb),
                 json => JsonUtility.FromJson<DouyinQrStatusResponse>(json) ?? new DouyinQrStatusResponse { error = "二维码状态为空" },
-                (kind, msg) => new DouyinQrStatusResponse { error = msg }, ct, BridgeCall.LoginTimeoutMs);
+                (kind, msg) => new DouyinQrStatusResponse { error = msg }, ct);
 #else
             return Task.FromResult(new DouyinQrStatusResponse { status = "unsupported" });
 #endif

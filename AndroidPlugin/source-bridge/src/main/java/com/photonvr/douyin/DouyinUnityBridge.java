@@ -16,6 +16,7 @@ import ink.pengfei.douyin.model.Friend;
 import ink.pengfei.douyin.model.UserProfile;
 import ink.pengfei.douyin.net.CookieStore;
 import ink.pengfei.douyin.net.DouyinApi;
+import ink.pengfei.douyin.net.DouyinApi.PassportOutcome;
 import ink.pengfei.douyin.net.Http;
 import ink.pengfei.douyin.util.Diag;
 
@@ -37,6 +38,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -89,8 +91,20 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
     private final Map<String, Aweme> awemeCache = new ConcurrentHashMap<String, Aweme>();
     private final AtomicInteger webCookieWarmSession = new AtomicInteger(-1);
     private volatile int feedRefreshIndex = 1;
-    private volatile JSONObject pendingMfaData;
-    private volatile String pendingMfaToken = "";
+    // Serialize passport requests, including the interval between validating a ticket and consuming it.
+    private final ExecutorService loginExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "PhotonVR-Login");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final AtomicLong loginAttemptGen = new AtomicLong();
+    // Only the login worker mutates challenge state. HTTP timeout handlers read the generation and ticket.
+    private volatile long challengeGen = -1;
+    private String activeQrToken = "";
+    private JSONObject pendingMfaData;
+    private String pendingMfaToken = "";
+    private volatile String verifiedMfaTicket = "";
+    private String verifiedMfaWay = "";
 
     private DouyinUnityBridge(Context context) {
         Context appCtx = context.getApplicationContext();
@@ -123,6 +137,11 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
             Thread t = new Thread(r, "PhotonVR-DouyinResolve");
             t.setDaemon(true);
             return t;
+        });
+        // A cold process can use the persisted identity immediately while this refresh runs.
+        final int startupSession = api.loginSessionVersion();
+        if (startupSession != 0) browseExecutor.execute(() -> {
+            if (api.loginSessionVersion() == startupSession) api.selfUser();
         });
         // Round 3 Stage B privacy: NEVER auto-start LAN companion HTTP server at app startup!
         // It starts strictly on-demand via startLoginCompanion() only when user explicitly chooses companion login.
@@ -264,11 +283,11 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
     }
 
     public String getAccountSummaryJson() {
-        return getAccountSummaryJson(false);
+        return getAccountSummaryJson(true);
     }
 
-    // JNI-only lookup for migrating Unity's old Hash128 keys. Keep the public summary anonymous.
-    private String getAccountSummaryJson(boolean forMigration) {
+    // Both paths are cache-only. Only the private Unity migration lookup needs the raw secUid.
+    private String getAccountSummaryJson(boolean anonymous) {
         try {
             JSONObject obj = new JSONObject();
             boolean loggedIn = api.loggedIn();
@@ -278,12 +297,12 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
             obj.put("nickname", name);
             String idSeed = "";
             if (loggedIn) {
-                String secUid = api.selfSecUid();
+                String secUid = api.cachedSelfSecUid();
                 if (secUid != null && !secUid.isEmpty()) {
                     idSeed = "sec:" + secUid;
-                    if (forMigration) obj.put("secUid", secUid);
+                    if (!anonymous) obj.put("secUid", secUid);
                 }
-                else if (name != null && !name.isEmpty()) idSeed = "name:" + name;
+                // Without a stable identity Unity keeps its unconfirmed partition.
             }
             obj.put("identityHash", idSeed.isEmpty() ? "" : sha256Short("photonvr.id:" + idSeed));
             return obj.toString();
@@ -307,6 +326,7 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
     }
 
     public void logout() {
+        cancelLoginAttempt();
         webCookieWarmSession.set(-1);
         liveBridge.onLogout();
         seenFeedIds.clear();
@@ -342,31 +362,101 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
         feedRefreshIndex = 1;
     }
 
-    public void requestQrCodeAsync(final JsonCallback callback) {
-        executor.execute(() -> {
-            JSONObject out = new JSONObject();
-            try {
-                api.bootstrapQuick();
-                JSONObject qr = api.getQrCode();
-                out.put("ok", qr != null && !qr.optString("token", "").isEmpty());
-                if (qr != null) {
-                    out.put("token", qr.optString("token", ""));
-                    out.put("qrcodeUrl", qr.optString("qrcode_index_url", qr.optString("qrcode", "")));
-                    out.put("qrcodeBase64", qr.optString("qrcode", ""));
-                    out.put("expireTime", qr.optLong("expire_time", 120));
-                }
-            } catch (Exception e) {
-                putError(out, "获取二维码失败: " + safeError(e));
-            }
-            deliver(callback, out);
+    // Only outstanding requests hold a proxy. Identity comparison avoids JNI equals/hashCode calls.
+    private final Map<JsonCallback, AtomicBoolean> loginOwners = new java.util.IdentityHashMap<>();
+    private static final int MAX_PENDING_LOGINS = 64;
+
+    public synchronized void cancelLoginAttempt(JsonCallback owner) {
+        AtomicBoolean cancelled = loginOwners.get(owner);
+        if (cancelled != null) api.cancelLoginRequest(cancelled);
+    }
+
+    public synchronized void cancelLoginAttempt() {
+        long gen = api.advanceLoginAttempt(loginAttemptGen);
+        loginExecutor.execute(() -> {
+            if (gen == loginAttemptGen.get()) resetChallenge("");
         });
     }
 
+    private static JSONObject cancelledLogin() {
+        return loginResult(null, PassportOutcome.EXPIRED, 0, "登录已取消，请重新开始");
+    }
+
+    private void enqueueLogin(long gen, JsonCallback callback, String failure,
+                              java.util.concurrent.Callable<JSONObject> action) {
+        if (loginOwners.size() >= MAX_PENDING_LOGINS || loginOwners.containsKey(callback)) {
+            deliver(callback, cancelledLogin());
+            return;
+        }
+        AtomicBoolean cancelled = new AtomicBoolean();
+        loginOwners.put(callback, cancelled);
+        java.util.function.BooleanSupplier current = () -> gen == loginAttemptGen.get() && !cancelled.get();
+        try {
+            loginExecutor.execute(() -> {
+                try {
+                    if (!current.getAsBoolean()) {
+                        deliver(callback, cancelledLogin());
+                        return;
+                    }
+                    api.runLoginAttempt(current, () -> {
+                        JSONObject result;
+                        try {
+                            result = action.call();
+                        } catch (Exception e) {
+                            result = loginFailure(e, failure);
+                        }
+                        // A published login wins over UI teardown. A scoped cancellation leaves siblings intact.
+                        if (result.optBoolean("loggedIn", false)) {
+                            if (api.loggedIn()) loginAttemptGen.compareAndSet(gen, gen + 1);
+                            else result = cancelledLogin();
+                        } else if (!current.getAsBoolean()) {
+                            if (gen != loginAttemptGen.get()) resetChallenge("");
+                            result = cancelledLogin();
+                        }
+                        deliverLogin(callback, result);
+                    });
+                } finally {
+                    synchronized (DouyinUnityBridge.this) { loginOwners.remove(callback); }
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException stopped) {
+            loginOwners.remove(callback);
+            deliver(callback, cancelledLogin());
+        }
+    }
+
+    public synchronized void requestQrCodeAsync(final JsonCallback callback) {
+        long gen = api.advanceLoginAttempt(loginAttemptGen);
+        enqueueLogin(gen, callback, "获取二维码失败，请检查网络后重试", () -> {
+            resetChallenge("");
+            JSONObject out = new JSONObject();
+            api.bootstrapQuick();
+            JSONObject qr = api.getQrCode();
+            activeQrToken = qr == null ? "" : qr.optString("token", "");
+            if (!activeQrToken.isEmpty()) challengeGen = gen;
+            out.put("ok", !activeQrToken.isEmpty());
+            if (activeQrToken.isEmpty()) putError(out, "获取二维码失败，请稍后刷新重试");
+            if (qr != null) {
+                out.put("token", qr.optString("token", ""));
+                out.put("qrcodeUrl", qr.optString("qrcode_index_url", qr.optString("qrcode", "")));
+                out.put("qrcodeBase64", qr.optString("qrcode", ""));
+                out.put("expireTime", qr.optLong("expire_time", 120));
+            }
+            return out;
+        });
+    }
+
+    @Override public void onCompanionSessionRotated() {
+        cancelLoginAttempt();
+    }
+
     public void startLoginCompanion() {
+        cancelLoginAttempt();
         loginCompanion.start();
     }
 
     public void stopLoginCompanion() {
+        cancelLoginAttempt();
         loginCompanion.stop();
     }
 
@@ -378,101 +468,153 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
         return loginCompanion.isRunning() ? loginCompanion.getCompanionUrl() : "";
     }
 
-    public void sendSmsLoginCodeAsync(final String mobile, final JsonCallback callback) {
-        executor.execute(() -> {
-            JSONObject out = new JSONObject();
-            try {
-                api.bootstrapQuick();
-                out = api.sendSmsLoginCode(mobile);
-            } catch (Exception e) {
-                putError(out, "发送验证码失败，请检查网络或稍后重试");
-            }
-            deliver(callback, out);
+    public synchronized void sendSmsLoginCodeAsync(final String mobile, final JsonCallback callback) {
+        enqueueLogin(api.advanceLoginAttempt(loginAttemptGen), callback, "发送验证码失败，请检查网络或稍后重试", () -> {
+            resetChallenge("");
+            api.bootstrapQuick();
+            return api.sendSmsLoginCode(mobile);
         });
     }
 
-    public void submitSmsLoginAsync(final String mobile, final String code, final JsonCallback callback) {
-        executor.execute(() -> {
-            JSONObject out = new JSONObject();
-            try {
-                out = api.submitSmsLogin(mobile, code);
-            } catch (Exception e) {
-                putError(out, "登录验证失败，请核对验证码后重试");
-            }
-            deliverLogin(callback, out);
+    public synchronized void submitSmsLoginAsync(final String mobile, final String code, final JsonCallback callback) {
+        enqueueLogin(loginAttemptGen.get(), callback, "登录验证失败，请核对验证码后重试",
+                () -> api.submitSmsLogin(mobile, code));
+    }
+
+    private void resetChallenge(String token) {
+        challengeGen = -1;
+        activeQrToken = token;
+        pendingMfaData = null;
+        pendingMfaToken = "";
+        verifiedMfaTicket = "";
+        verifiedMfaWay = "";
+    }
+
+    private static JSONObject loginResult(JSONObject data, PassportOutcome outcome, int err, String message) {
+        JSONObject out = new JSONObject();
+        try {
+            boolean sms = outcome == PassportOutcome.MFA_SMS_REQUIRED;
+            boolean ok = sms || outcome == PassportOutcome.SUCCESS || outcome == PassportOutcome.PENDING_SCAN
+                    || outcome == PassportOutcome.SCANNED;
+            JSONArray ways = new JSONArray();
+            for (String name : DouyinApi.verifyWayNames(data)) ways.put(name);
+            out.put("ok", ok).put("loggedIn", false).put("errorCode", err).put("outcome", outcome.wireName())
+                    .put("riskBlocked", outcome == PassportOutcome.RISK_BLOCKED || outcome == PassportOutcome.UNSUPPORTED_CHALLENGE)
+                    .put("verificationRequired", sms || outcome == PassportOutcome.UNSUPPORTED_CHALLENGE)
+                    .put("mfaRequired", sms).put("mfaMobile", sms ? DouyinApi.mfaMobile(data) : "")
+                    .put("verifyWays", ways).put("message", message);
+            if (!ok) out.put("error", message);
+        } catch (Exception ignored) {
+            putError(out, "登录状态解析失败，请重试");
+        }
+        return out;
+    }
+
+    private static JSONObject loginFailure(Exception failure, String fallback) {
+        if (failure instanceof DouyinApi.PassportException) {
+            DouyinApi.PassportException e = (DouyinApi.PassportException) failure;
+            return loginResult(null, e.outcome, e.errorCode, e.getMessage());
+        }
+        return loginResult(null, PassportOutcome.NETWORK_ERROR, -1, fallback);
+    }
+
+    public synchronized void sendPendingMfaCodeAsync(final JsonCallback callback) {
+        enqueueLogin(loginAttemptGen.get(), callback, "二次短信发送失败，请稍后重试", () -> {
+            if (challengeGen != loginAttemptGen.get() || pendingMfaData == null) return cancelledLogin();
+            api.sendMfaCode(pendingMfaData);
+            return loginResult(pendingMfaData, PassportOutcome.MFA_SMS_REQUIRED, 0, "二次短信已发送");
         });
     }
 
-    public void sendPendingMfaCodeAsync(final JsonCallback callback) {
-        executor.execute(() -> {
-            JSONObject out = new JSONObject();
-            try {
-                JSONObject mfa = pendingMfaData;
-                if (mfa == null) throw new IllegalStateException("当前无待完成的二次验证");
-                api.sendMfaCode(mfa);
-                out.put("ok", true);
-            } catch (Exception e) {
-                putError(out, "二次短信发送失败: " + safeError(e));
+    @Override public boolean hasVerifiedMfa() {
+        long gen = loginAttemptGen.get();
+        return challengeGen == gen && !verifiedMfaTicket.isEmpty() && loginAttemptGen.get() == gen;
+    }
+
+    public synchronized void verifyPendingMfaCodeAsync(final String code, final JsonCallback callback) {
+        enqueueLogin(loginAttemptGen.get(), callback, "二次验证失败，请稍后重试", () -> {
+            if (challengeGen != loginAttemptGen.get() || pendingMfaData == null
+                    || !pendingMfaToken.equals(activeQrToken)) return cancelledLogin();
+            String digits = code == null ? "" : code.trim();
+            if (!digits.matches("[0-9]{6}")) {
+                return loginResult(null, PassportOutcome.INVALID_INPUT, 7, "请输入六位短信验证码");
             }
-            deliver(callback, out);
+            verifiedMfaTicket = api.validateMfaCode(pendingMfaData, digits);
+            verifiedMfaWay = "mobile_sms_verify";
+            pendingMfaData = null;
+            pendingMfaToken = "";
+            JSONObject result;
+            try {
+                result = pollQr(activeQrToken, verifiedMfaTicket, verifiedMfaWay);
+            } catch (java.io.IOException transientError) {
+                result = loginFailure(transientError, "验证已通过，正在重试登录确认");
+            }
+            return result.put("mfaVerified", true);
         });
     }
 
-    public void verifyPendingMfaCodeAsync(final String code, final JsonCallback callback) {
-        executor.execute(() -> {
-            JSONObject out = new JSONObject();
-            try {
-                JSONObject mfa = pendingMfaData;
-                String tok = pendingMfaToken;
-                if (mfa == null || tok == null || tok.isEmpty()) throw new IllegalStateException("二次验证会话已失效");
-                String ticket = api.validateMfaCode(mfa, code);
-                JSONObject resp = api.checkQr(tok, ticket, "mobile_sms_verify");
-                String redirectUrl = resp != null ? resp.optString("redirect_url", "") : "";
-                boolean ok = !redirectUrl.isEmpty() && api.completeLogin(redirectUrl);
-                if (ok || api.loggedIn()) {
-                    pendingMfaData = null;
-                    pendingMfaToken = "";
-                }
-                out.put("ok", ok || api.loggedIn());
-                out.put("loggedIn", ok || api.loggedIn());
-                out.put("nickname", api.selfName());
-            } catch (Exception e) {
-                putError(out, "二次验证失败: " + safeError(e));
-            }
-            deliverLogin(callback, out);
-        });
-    }
-
-    public void pollQrStatusAsync(final String token, final String verifyTicket, final String verifyWay,
+    public synchronized void pollQrStatusAsync(final String token, final String verifyTicket, final String verifyWay,
                                   final JsonCallback callback) {
-        executor.execute(() -> {
-            JSONObject out = new JSONObject();
-            try {
-                JSONObject resp = api.checkQr(token, verifyTicket, verifyWay);
-                String status = resp != null ? resp.optString("status", "") : "";
-                String redirectUrl = resp != null ? resp.optString("redirect_url", "") : "";
-                out.put("ok", true);
-                out.put("status", status);
-                if (resp != null && DouyinApi.mfaNeedsSms(resp)) {
-                    pendingMfaData = resp;
-                    pendingMfaToken = token;
-                    out.put("mfaRequired", true);
-                    out.put("mfaMobile", DouyinApi.mfaMobile(resp));
-                }
-                if ("confirmed".equals(status) && !redirectUrl.isEmpty()) {
-                    boolean completed = api.completeLogin(redirectUrl);
-                    pendingMfaData = null;
-                    pendingMfaToken = "";
-                    out.put("loggedIn", completed || api.loggedIn());
-                    out.put("nickname", api.selfName());
-                } else {
-                    out.put("loggedIn", api.loggedIn());
-                }
-            } catch (Exception e) {
-                putError(out, "轮询扫码状态失败: " + safeError(e));
-            }
-            deliverLogin(callback, out);
-        });
+        enqueueLogin(loginAttemptGen.get(), callback, "轮询扫码状态失败，请检查网络后刷新二维码",
+                () -> pollQr(token, verifyTicket, verifyWay));
+    }
+
+    private JSONObject pollQr(String token, String ticket, String way) throws Exception {
+        if (challengeGen != loginAttemptGen.get() || activeQrToken.isEmpty() || !activeQrToken.equals(token)) {
+            return loginResult(null, PassportOutcome.EXPIRED, 0, "二维码已失效，请刷新").put("status", "expired");
+        }
+        if ((ticket == null || ticket.isEmpty()) && !verifiedMfaTicket.isEmpty()) {
+            ticket = verifiedMfaTicket;
+            way = verifiedMfaWay;
+        }
+        JSONObject resp = api.checkQr(token, ticket, way);
+        String status = resp.optString("status", "");
+        String redirectUrl = resp.optString("redirect_url", "");
+        int err = resp.optInt("error_code", 0);
+        boolean hasError = err != 0 || "error".equals(status) || "failed".equals(status) || "expired".equals(status);
+        PassportOutcome outcome;
+        String message;
+        boolean loggedIn = false;
+        if ("expired".equals(status)) {
+            resetChallenge("");
+            outcome = PassportOutcome.EXPIRED;
+            message = "二维码已过期，请点击刷新";
+        } else if (resp.optInt("httpStatus") == 429 || err == 429 || err == 7) {
+            outcome = PassportOutcome.RATE_LIMITED;
+            message = "扫码请求暂时受限，请稍后刷新二维码重试";
+        } else if (DouyinApi.mfaNeedsSms(resp)) {
+            verifiedMfaTicket = verifiedMfaWay = "";
+            pendingMfaData = resp;
+            pendingMfaToken = token;
+            outcome = PassportOutcome.MFA_SMS_REQUIRED;
+            message = "触发安全二次验证，请发送并输入短信验证码";
+        } else if (DouyinApi.requiresVerification(resp)) {
+            resetChallenge("");
+            outcome = PassportOutcome.UNSUPPORTED_CHALLENGE;
+            message = "当前账号触发了暂不支持的抖音安全验证（手机抖音不会弹窗），请刷新二维码重试或改用其他账号";
+        } else if (hasError) {
+            outcome = err == 4031 ? PassportOutcome.RISK_BLOCKED : PassportOutcome.NETWORK_ERROR;
+            message = "扫码登录失败，请刷新二维码重试 (" + err + ")";
+        } else if ("confirmed".equals(status) || "3".equals(status) || !redirectUrl.isEmpty() || resp.optBoolean("_staged_auth")) {
+            loggedIn = api.completeLogin(redirectUrl);
+            if (loggedIn) resetChallenge("");
+            outcome = loggedIn ? PassportOutcome.SUCCESS : PassportOutcome.NETWORK_ERROR;
+            message = loggedIn ? "登录成功" : "未能完成登录，请刷新二维码重试";
+        } else if ("scanned".equals(status) || "2".equals(status)) {
+            outcome = PassportOutcome.SCANNED;
+            message = "已扫码，请在手机抖音点击确认登录";
+        } else if ("unscanned".equals(status) || "new".equals(status) || "waiting".equals(status) || "pending".equals(status)
+                || "0".equals(status) || "1".equals(status)) {
+            outcome = PassportOutcome.PENDING_SCAN;
+            message = "等待扫码";
+        } else {
+            outcome = PassportOutcome.NETWORK_ERROR;
+            message = "无法识别扫码状态，请刷新二维码重试";
+        }
+        DouyinApi.logQrOutcome(resp, outcome);
+        JSONObject out = loginResult(resp, outcome, err, message).put("status", status).put("loggedIn", loggedIn);
+        if (loggedIn) out.put("nickname", api.selfName());
+        return out;
     }
 
     private void deliverLogin(JsonCallback callback, JSONObject result) {
@@ -676,15 +818,24 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
         out.put("nextCursor", String.valueOf(page.nextCursor));
     }
 
+    private static boolean rejectStaleAction(DouyinApi.ActionSession account, JsonCallback callback) {
+        if (account.isCurrent()) return false;
+        JSONObject error = new JSONObject();
+        putError(error, "登录状态已变化，请重试");
+        deliver(callback, error);
+        return true;
+    }
+
     public void setFollowAsync(String secUid, String uid, boolean follow, JsonCallback callback) {
         final String cleanSec = secUid == null ? "" : secUid;
         final String cleanUid = uid == null ? "" : uid;
-        final int session = api.loginSessionVersion();
+        final DouyinApi.ActionSession account = api.actionSession();
         browseExecutor.execute(() -> {
+            if (rejectStaleAction(account, callback)) return;
             JSONObject out = new JSONObject();
             try {
-                boolean ok = session != 0 && session == api.loginSessionVersion() && !cleanSec.isEmpty()
-                    && api.follow(cleanSec, cleanUid, follow) && session == api.loginSessionVersion();
+                boolean ok = !cleanSec.isEmpty() && api.follow(cleanSec, cleanUid, follow, account);
+                if (rejectStaleAction(account, callback)) return;
                 if (ok) {
                     out.put("ok", true);
                 } else {
@@ -826,12 +977,13 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
     }
 
     public void setLikeAsync(final String awemeId, final boolean like, final JsonCallback callback) {
-        final int session = api.loginSessionVersion();
+        final DouyinApi.ActionSession account = api.actionSession();
         executor.execute(() -> {
+            if (rejectStaleAction(account, callback)) return;
             JSONObject out = new JSONObject();
             try {
-                boolean ok = session != 0 && session == api.loginSessionVersion() && api.like(awemeId, like)
-                        && session == api.loginSessionVersion();
+                boolean ok = api.like(awemeId, like, account);
+                if (rejectStaleAction(account, callback)) return;
                 out.put("ok", ok);
                 out.put("liked", like);
                 if (!ok) {
@@ -846,10 +998,13 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
     }
 
     public void setCollectAsync(final String awemeId, final boolean collect, final JsonCallback callback) {
+        final DouyinApi.ActionSession account = api.actionSession();
         executor.execute(() -> {
+            if (rejectStaleAction(account, callback)) return;
             JSONObject out = new JSONObject();
             try {
-                boolean ok = api.collect(awemeId, collect);
+                boolean ok = api.collect(awemeId, collect, account);
+                if (rejectStaleAction(account, callback)) return;
                 out.put("ok", ok);
                 out.put("collected", collect);
                 if (!ok) {
@@ -864,11 +1019,12 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
     }
 
     public void reportWatchAsync(final String awemeId, final long progressMs) {
+        final DouyinApi.ActionSession account = api.actionSession();
         final Aweme cached = awemeCache.get(awemeId);
         if (cached == null) return;
         executor.execute(() -> {
             try {
-                api.reportWatch(cached, progressMs, "", false);
+                if (account.isCurrent()) api.reportWatch(cached, progressMs, "", false, account);
             } catch (Exception ignored) {
             }
         });
@@ -1120,6 +1276,11 @@ public final class DouyinUnityBridge implements LoginCompanionServer.Bridge {
         cancelSearch();
         searchExecutor.shutdownNow();
         browseExecutor.shutdownNow();
+        synchronized (this) {
+            api.advanceLoginAttempt(loginAttemptGen);
+            loginExecutor.shutdownNow();
+            loginOwners.clear();
+        }
         executor.shutdownNow();
         synchronized (IMAGE_EXEC_LOCK) {
             if (imageExecutor != null) {
